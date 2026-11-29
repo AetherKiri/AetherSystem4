@@ -20,6 +20,11 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+/* AliceHub's SDLActivity receives these UI commands. Embedded hosts own their UI. */
+#if defined(__ANDROID__) && !defined(XSYSTEM4_EMBEDDED)
+#define XSYSTEM4_ANDROID_ACTIVITY 1
+#endif
+
 enum resume_save_format {
 	SAVE_FORMAT_JSON,
 	SAVE_FORMAT_RSM,

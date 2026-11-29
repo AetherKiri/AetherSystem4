@@ -199,9 +199,9 @@ static char *previous_title = NULL;
 
 static void SystemService_ShowWaitMessage(bool show)
 {
-#ifdef __ANDROID__
+#ifdef XSYSTEM4_ANDROID_ACTIVITY
 	SDL_AndroidSendMessage(0x8001, show);
-#else
+#elif !defined(__ANDROID__)
 	if (!sdl.window) return;
 	if (show && !previous_title) {
 		previous_title = strdup(SDL_GetWindowTitle(sdl.window));
@@ -546,6 +546,11 @@ static bool SystemService_IsResetOnce_Drapeko(struct string **text)
 	return vm_reset_once;
 }
 
+#if defined(__ANDROID__) && defined(XSYSTEM4_EMBEDDED)
+// The embedded Android host has no local manual viewer.
+static bool SystemService_IsExistPlayingManual(void) { return false; }
+static void SystemService_OpenPlayingManual(void) {}
+#else
 static char *get_manual_filename(void) {
 	char *manual_path = path_join("Manual", "index.html");
 	char *file_path = path_join(config.game_dir, manual_path);
@@ -560,7 +565,7 @@ static bool SystemService_IsExistPlayingManual(void) {
 	return exists;
 }
 
-#if !defined(_WIN32) && !defined(ALICEHUB_IOS)
+#if !defined(_WIN32) && !defined(ALICEHUB_IOS) && !defined(__ANDROID__)
 static char *percent_encode(const char *str) {
 	const char *hex = "0123456789ABCDEF";
 	// Worst case all characters are percent-encoded
@@ -590,7 +595,7 @@ static void SystemService_OpenPlayingManual(void) {
 	if (!SystemService_IsExistPlayingManual()) {
 		return;
 	}
-#ifdef __ANDROID__
+#ifdef XSYSTEM4_ANDROID_ACTIVITY
 	const int COMMAND_OPEN_PLAYING_MANUAL = 0x8000;
 	SDL_AndroidSendMessage(COMMAND_OPEN_PLAYING_MANUAL, 0);
 #elif defined(ALICEHUB_IOS)
@@ -626,6 +631,7 @@ static void SystemService_OpenPlayingManual(void) {
 	free(path_component);
 #endif
 }
+#endif
 
 static bool SystemService_IsExistSystemMessage(void)
 {
