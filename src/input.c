@@ -214,7 +214,7 @@ static bool is_movie_hold_key(enum sact_keycode code)
 
 static void send_movie_skip_ui_state(int mode, uint32_t seq, uint32_t token, int duration_ms, bool force)
 {
-#ifdef __ANDROID__
+#ifdef XSYSTEM4_ANDROID_ACTIVITY
 	static int last_mode = MOVIE_SKIP_UI_HIDDEN;
 	static uint32_t last_seq = 0;
 	static uint32_t last_token = 0;
@@ -1049,9 +1049,9 @@ static void synthetic_mouse_event(SDL_MouseButtonEvent *e)
 			sdl_mouse_down[VK_LBUTTON] = true;
 			key_state[VK_LBUTTON] = true;
 		} else {
-#ifdef __ANDROID__
+#ifdef XSYSTEM4_ANDROID_ACTIVITY
 			SDL_AndroidSendMessage(COMMAND_TOGGLE_CTRL_OVERLAY, 0);
-#else
+#elif !defined(__ANDROID__)
 			release_long_touch_ctrl();
 			sdl_mouse_down[VK_RBUTTON] = true;
 			key_state[VK_RBUTTON] = true;
@@ -1525,7 +1525,7 @@ static struct pad_device_slot *find_pad_by_instance_locked(SDL_JoystickID id)
 
 static void notify_android_controller_count(void)
 {
-#ifdef __ANDROID__
+#ifdef XSYSTEM4_ANDROID_ACTIVITY
 	static int last_notified = -1;
 	int sdl_cnt = 0;
 	pthread_mutex_lock(&gp_mutex);
@@ -1946,7 +1946,7 @@ static void emit_emu_cmd_to_ui(int cmd)
 		}
 		return;
 	}
-#ifdef __ANDROID__
+#ifdef XSYSTEM4_ANDROID_ACTIVITY
 	SDL_AndroidSendMessage(COMMAND_GAMEPAD_UI_EVENT, GAMEPAD_UI_EMU_CMD | (cmd << 8));
 #elif defined(ALICEHUB_IOS)
 	alicehub_ios_gamepad_command(cmd);
@@ -2066,7 +2066,7 @@ static void apply_directional_stick(int mode, float x, float y, float deadzone, 
 
 static void send_cursor_ui_state(bool force)
 {
-#ifdef __ANDROID__
+#ifdef XSYSTEM4_ANDROID_ACTIVITY
 	static int last_param = -1;
 	int dw = 0, dh = 0;
 	if (sdl.window)
