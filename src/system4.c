@@ -49,8 +49,13 @@
 #if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__)
 #include <setjmp.h>
 #endif
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(ALICEHUB_LINUX)
 #include "launcher.h"
+#endif
+#if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
+#include "hub/controller_runtime.h"
+#endif
+#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
 #include "hub/runtime_menu_engines.h"
 #endif
 
@@ -367,37 +372,37 @@ static bool read_config_entries(const char *path)
 		return false;
 
 	for (int i = 0; i < ini_size; i++) {
-		if (!strcmp(ini[i].name->text, "GameName")) {
+		if (!strcasecmp(ini[i].name->text, "GameName")) {
 			char *value = xstrdup(ini_string(&ini[i])->text);
 			free(config.game_name);
 			config.game_name = value;
-		} else if (!strcmp(ini[i].name->text, "BootName")) {
+		} else if (!strcasecmp(ini[i].name->text, "BootName")) {
 			char *value = xstrdup(ini_string(&ini[i])->text);
 			free(config.boot_name);
 			config.boot_name = value;
-		} else if (!strcmp(ini[i].name->text, "CodeName")) {
+		} else if (!strcasecmp(ini[i].name->text, "CodeName")) {
 			char *value = xstrdup(ini_string(&ini[i])->text);
 			free(config.ain_filename);
 			config.ain_filename = value;
-		} else if (!strcmp(ini[i].name->text, "MainVM")) {
+		} else if (!strcasecmp(ini[i].name->text, "MainVM")) {
 			char *value = xstrdup(ini_string(&ini[i])->text);
 			free(config.vm_name);
 			config.vm_name = value;
-		} else if (!strcmp(ini[i].name->text, "SaveFolder")) {
+		} else if (!strcasecmp(ini[i].name->text, "SaveFolder")) {
 			char *value = xstrdup(ini_string(&ini[i])->text);
 			free(config.save_dir);
 			config.save_dir = value;
-		} else if (!strcmp(ini[i].name->text, "ViewWidth")) {
+		} else if (!strcasecmp(ini[i].name->text, "ViewWidth")) {
 			config.view_width = ini_integer(&ini[i]);
 			config.view_width_set = true;
-		} else if (!strcmp(ini[i].name->text, "ViewHeight")) {
+		} else if (!strcasecmp(ini[i].name->text, "ViewHeight")) {
 			config.view_height = ini_integer(&ini[i]);
 			config.view_height_set = true;
-		} else if (!strcmp(ini[i].name->text, "VolumeValancer")) {
+		} else if (!strcasecmp(ini[i].name->text, "VolumeValancer")) {
 			read_mixer_channels(&ini[i]);
-		} else if (!strcmp(ini[i].name->text, "DefaultVolumeRate")) {
+		} else if (!strcasecmp(ini[i].name->text, "DefaultVolumeRate")) {
 			config.default_volume = ini_integer(&ini[i]);
-		} else if (!strcmp(ini[i].name->text, "UseJoypad")) {
+		} else if (!strcasecmp(ini[i].name->text, "UseJoypad")) {
 			config.joypad = ini_boolean(&ini[i]);
 		}
 		ini_free_entry(&ini[i]);
@@ -556,6 +561,17 @@ static char *get_save_path(const char *dir_name, const char *utf8_game_name_over
 	return save_dir;
 }
 
+static bool cstr_has_non_ascii(const char *s)
+{
+	if (!s)
+		return false;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		if (*p >= 0x80)
+			return true;
+	}
+	return false;
+}
+
 static void config_init_with_utf8_codename(const char *utf8_code_name)
 {
 	bool omitted_game_name = !config.game_name;
@@ -583,11 +599,14 @@ static void config_init_with_utf8_codename(const char *utf8_code_name)
 				|| strstr(config.game_name, "\xbf\xa8\xc0\xad\xb1\xa3\xbb\xa4\xd0\xad\xbb\xe1")))
 			|| (config.ain_filename && strstr(config.ain_filename, "\xc6\xde\xa4\xb7\xa4\xdc\xa4\xea"))
 			|| (config.ain_filename && !strcasecmp(config.ain_filename, "Rance10.ain")
-				&& (!config.game_name || !strstr(config.game_name, "\x83\x89\x83\x93\x83\x58")))
+				&& cstr_has_non_ascii(config.game_name)
+				&& !strstr(config.game_name, "\x83\x89\x83\x93\x83\x58"))
 			|| (config.ain_filename && !strcasecmp(config.ain_filename, "dohnadohna.ain")
-				&& (!config.game_name || !strstr(config.game_name, "\x83\x68\x81\x5b\x83\x69")))
+				&& cstr_has_non_ascii(config.game_name)
+				&& !strstr(config.game_name, "\x83\x68\x81\x5b\x83\x69"))
 			|| (config.ain_filename && !strcasecmp(config.ain_filename, "Evenicle.ain")
-				&& (!config.game_name || !strstr(config.game_name, "\x83\x43\x83\x75\x83\x6a\x83\x4e\x83\x8b")))) {
+				&& cstr_has_non_ascii(config.game_name)
+				&& !strstr(config.game_name, "\x83\x43\x83\x75\x83\x6a\x83\x4e\x83\x8b"))) {
 		sys4_set_text_gbk(true);
 	}
 
@@ -1314,6 +1333,12 @@ static void install_crash_signal_handlers(void)
 
 static void error_handler(const char *msg)
 {
+#ifdef ALICEHUB_LINUX
+	if (msg) {
+		const char *reason = !strncmp(msg, "*ERROR*(", 8) ? strstr(msg, "): ") : NULL;
+		alicehub_switch_set_launch_error(reason ? reason + 3 : msg);
+	}
+#endif
 	char saved_path[PATH_MAX];
 	saved_path[0] = 0;
 	write_crash_report("FATAL ERROR", msg, 0, NULL, NULL, false, saved_path, sizeof(saved_path));
@@ -1343,6 +1368,11 @@ static void error_handler(const char *msg)
 			show_box = false;
 		}
 	}
+#endif
+#ifdef ALICEHUB_LINUX
+	const char *err_file = getenv("ALICEHUB_ERROR_FILE");
+	if (err_file && *err_file)
+		show_box = false;
 #endif
 	if (show_box) {
 #ifndef _WIN32
@@ -1475,6 +1505,13 @@ int main(int argc, char *argv[])
 	sys_error_handler = error_handler;
 #endif
 	sys_warning_handler = warning_handler;
+#ifdef ALICEHUB_LINUX
+	{
+		const char *game_dir = getenv("ALICEHUB_GAME_DIR");
+		if (game_dir && *game_dir)
+			switch_controls_load("xsystem4", game_dir);
+	}
+#endif
 #ifdef HAVE_POSIX_CRASH_HANDLER
 	install_crash_signal_handlers();
 #endif
@@ -1638,7 +1675,7 @@ int main(int argc, char *argv[])
 		}
 	}
 	ainfile = resolve_configured_ain_path(native_ain_path);
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(ALICEHUB_LINUX)
 	if (!ainfile || access(ainfile, R_OK) != 0) {
 		free(ainfile);
 		ERROR("Cannot read the AIN named by the game configuration");
@@ -1722,12 +1759,13 @@ int main(int argc, char *argv[])
 		mem_cleanup_registered = true;
 	}
 #endif
-#ifdef __SWITCH__
+#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
 	switch_menu4_load_display(config.save_dir);
 #endif
 	apply_game_specific_hacks(ain);
 	parts_set_mixed_display_text(
-		game_maman
+		game_has_mixed_gbk_sjis_text
+		|| game_maman
 		|| game_haharanman
 		|| game_escalayer_reboot
 		|| game_pascha3

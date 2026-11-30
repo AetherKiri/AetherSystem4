@@ -30,6 +30,7 @@
 #include "xsystem4.h"
 #include "hll.h"
 #include "plugin.h"
+#include "vm.h"
 
 static void ChipmunkSpriteEngine_PreLink(void);
 
@@ -122,9 +123,9 @@ static void ChipmunkSpriteEngine_Sleep(void)
 	int delta = this_time - prev_time;
 	prev_time = this_time;
 
-	if (delta >= 12)
+	if (delta < 0 || delta >= 12)
 		return;
-	SDL_Delay(12 - delta);
+	vm_sleep(12 - delta);
 }
 
 //static bool ChipmunkSpriteEngine_SP_SetCutCG(int sp_no, int cg_no, int cut_x, int cut_y, int cut_w, int cut_h);

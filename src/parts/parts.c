@@ -1559,7 +1559,25 @@ static void parts_common_recalculate_hitbox(struct parts *parts, struct parts_co
 		common->hitbox.x += x + common->origin_offset.x;
 		common->hitbox.y += y + common->origin_offset.y;
 	} else {
-		common->origin_offset = calculate_offset(parts->origin_mode, common->w, common->h);
+		// In PartsEngine v2 (AIN v12+), some low-level effect FLATs (e.g. Rance 10's
+		// RankUpBase::CardEffect / 卡牌发光.flat) record a non-zero editor stage size
+		// (960x540) in the header even though all root graphic timelines are already
+		// center-anchored at (0, 0). When centered (origin_mode == 5), applying
+		// (-hdr.width/2, -hdr.height/2) double-shifts the effect away from its anchor.
+		bool origin_centered_v2_flat = false;
+		if (parts_v2 && ain && ain->version >= 12 && parts->origin_mode == 5 &&
+				!parts->widget && !parts->panel && !parts->scrollbar && !parts->message_box) {
+			for (int i = 0; i < PARTS_NR_STATES; i++) {
+				if (common == &parts->states[i].common) {
+					origin_centered_v2_flat = (parts->states[i].type == PARTS_FLAT &&
+						parts_flat_is_origin_centered(&parts->states[i].flat));
+					break;
+				}
+			}
+		}
+		common->origin_offset = origin_centered_v2_flat
+			? (Point){ 0, 0 }
+			: calculate_offset(parts->origin_mode, common->w, common->h);
 		common->hitbox = (Rectangle) {
 			.x = x + common->origin_offset.x,
 			.y = y + common->origin_offset.y,
@@ -2522,10 +2540,15 @@ static void parts_update_loop(struct parts *parts, int passed_time, bool occlude
 	bool visible = !occluded && parts_is_visible(parts);
 	struct parts_state *display = parts_display_state(parts);
 	bool state_dirty = parts_state_update(display, passed_time);
-	if (display != &parts->states[PARTS_STATE_DEFAULT]
-			&& parts->states[PARTS_STATE_DEFAULT].type == PARTS_FLAT
-			&& parts->states[PARTS_STATE_DEFAULT].flat.needs_advance) {
-		state_dirty |= parts_state_update(&parts->states[PARTS_STATE_DEFAULT], 0);
+	if (display != &parts->states[PARTS_STATE_DEFAULT]) {
+		struct parts_state *def = &parts->states[PARTS_STATE_DEFAULT];
+		if (def->type == PARTS_FLAT && def->flat.needs_advance) {
+			state_dirty |= parts_state_update(def, 0);
+		} else if (def->type == PARTS_FLASH) {
+			state_dirty |= parts_state_update(def, passed_time);
+		} else if (display->type == PARTS_UNINITIALIZED && def->type == PARTS_ANIMATION) {
+			state_dirty |= parts_state_update(def, passed_time);
+		}
 	}
 	bool ui_dirty = false;
 	if (parts->scrollbar) ui_dirty |= parts_scrollbar_update(parts, passed_time);
@@ -3977,10 +4000,20 @@ void PE_ReleaseAll_list(struct page **erase_number_list)
 	parts_release_all();
 }
 
+#define PARTS_SYSTEM_NUMBER_MIN 1000000000
+
 void PE_ReleaseAllPartsWithoutSystem(void)
 {
-	// FIXME: what's the difference?
-	parts_release_all();
+	struct parts *parts = TAILQ_FIRST(&parts_list);
+	while (parts) {
+		struct parts *next = TAILQ_NEXT(parts, parts_list_entry);
+		bool is_system = parts->no >= PARTS_SYSTEM_NUMBER_MIN
+			|| (parts_v2 && parts->controller_no == PARTS_CONTROLLER_SYSTEM_OVERLAY);
+		if (!is_system) {
+			parts_release(parts->no);
+		}
+		parts = next;
+	}
 }
 
 void PE_ReleaseAllWithoutSystem(struct page **erase_number_list)

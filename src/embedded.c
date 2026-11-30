@@ -68,6 +68,13 @@ void xsystem4_host_text_input(int active)
 		embedded_host->text_input(embedded_host->user, active);
 }
 
+int xsystem4_host_message_box(const char *title, const char *message, int yes_no)
+{
+	if (cleanup_stage || !embedded_host || !embedded_host->message_box)
+		return 0;
+	return embedded_host->message_box(embedded_host->user, title, message, yes_no);
+}
+
 const char *xsystem4_host_shader(const char *path)
 {
 	return embedded_host->shader(embedded_host->user, path);
@@ -140,7 +147,7 @@ int xsystem4_host_run(const struct xsystem4_host *host, const char *game,
 		savedir_begin_memory_session();
 		apply_game_specific_hacks(ain);
 		parts_set_mixed_display_text(
-			game_maman || game_haharanman || game_escalayer_reboot
+			game_has_mixed_gbk_sjis_text || game_maman || game_haharanman || game_escalayer_reboot
 			|| game_pascha3 || game_night_remaster || game_evenicle2_rance
 			|| game_rance01 || game_rance8 || game_haniwapetit);
 		init_mai_word_table();

@@ -58,6 +58,7 @@ bool game_dohnadohna = false;
 bool game_evenicle = false;
 bool game_evenicle_rance = false;
 bool game_evenicle_rance_cn = false;
+bool game_has_mixed_gbk_sjis_text = false;
 bool game_evenicle_gaiden = false;
 bool game_bladebriders = false;
 bool game_evenicle2 = false;
@@ -680,6 +681,8 @@ static void apply_maman_cn_speaker_literals(struct ain *ain)
 static bool ain_messages_look_gbk(struct ain *ain)
 {
 	unsigned long gbk_score = 0;
+	unsigned long gbk_low_trail = 0;
+	unsigned long gbk_invalid_a1_a9 = 0;
 	unsigned long sjis_score = 0;
 	if (!ain || ain->nr_messages <= 0 || !ain->messages)
 		return false;
@@ -690,6 +693,8 @@ static bool ain_messages_look_gbk(struct ain *ain)
 		const unsigned char *s = (const unsigned char *)ain->messages[i]->text;
 		if (!s)
 			continue;
+		if (sys4_bytes_look_utf8(s, (size_t)ain->messages[i]->size))
+			continue;
 		for (size_t j = 0; s[j]; ) {
 			unsigned char b0 = s[j];
 			if (b0 < 0x80) {
@@ -699,9 +704,12 @@ static bool ain_messages_look_gbk(struct ain *ain)
 			if (b0 >= 0x81 && b0 <= 0xfe && s[j + 1] >= 0x40 && s[j + 1] <= 0xfe && s[j + 1] != 0x7f) {
 				unsigned char b1 = s[j + 1];
 				if ((b0 >= 0xb0 && b0 <= 0xd7 && b1 >= 0xa1 && b1 <= 0xfe)
-						|| (b0 >= 0xa1 && b0 <= 0xa9 && b1 >= 0xa1 && b1 <= 0xfe)
-						|| (b0 >= 0xaa && b0 <= 0xdf && b1 >= 0x40 && b1 <= 0xa0)) {
+						|| (b0 >= 0xa1 && b0 <= 0xa9 && b1 >= 0xa1 && b1 <= 0xfe)) {
 					gbk_score++;
+				} else if (b0 >= 0xa1 && b0 <= 0xa9 && b1 >= 0x40 && b1 <= 0x7e) {
+					gbk_invalid_a1_a9++;
+				} else if (b0 >= 0xaa && b1 >= 0x40 && b1 <= 0x7e) {
+					gbk_low_trail++;
 				}
 				j += 2;
 				continue;
@@ -729,7 +737,7 @@ static bool ain_messages_look_gbk(struct ain *ain)
 			j++;
 		}
 	}
-	return gbk_score >= 64 && gbk_score > sjis_score * 2;
+	return gbk_score >= 64 && gbk_invalid_a1_a9 * 8 < gbk_score && gbk_low_trail <= gbk_score && gbk_score > sjis_score;
 }
 
 enum ain_text_encoding {
@@ -739,13 +747,22 @@ enum ain_text_encoding {
 };
 
 static void scan_string_array_encoding(struct string **arr, int count,
-		unsigned long *gbk_score_out, unsigned long *sjis_score_out)
+		unsigned long *gbk_score_out, unsigned long *sjis_score_out,
+		unsigned long *gbk_low_trail_out, unsigned long *gbk_invalid_a1_a9_out,
+		unsigned long *mixed_sjis_kana_out)
 {
 	unsigned long gbk_score = 0;
+	unsigned long gbk_low_trail = 0;
+	unsigned long gbk_invalid_a1_a9 = 0;
 	unsigned long sjis_score = 0;
+	unsigned long mixed_sjis_kana = 0;
 	if (!arr || count <= 0) {
 		*gbk_score_out = 0;
 		*sjis_score_out = 0;
+		*gbk_low_trail_out = 0;
+		*gbk_invalid_a1_a9_out = 0;
+		if (mixed_sjis_kana_out)
+			*mixed_sjis_kana_out = 0;
 		return;
 	}
 	int step = count > 8192 ? count / 8192 : 1;
@@ -753,6 +770,11 @@ static void scan_string_array_encoding(struct string **arr, int count,
 		if (!arr[i])
 			continue;
 		const unsigned char *s = (const unsigned char *)arr[i]->text;
+		if (sys4_bytes_look_utf8(s, (size_t)arr[i]->size))
+			continue;
+		// Keep whole-string GBK and Shift-JIS scoring passes completely independent so
+		// neither cursor can skip bytes belonging to the other encoding (e.g. a GBK
+		// character whose trail byte + ']' looks like a CP932 pair before Chinese text).
 		for (size_t j = 0; s[j]; ) {
 			unsigned char b0 = s[j];
 			if (b0 < 0x80) {
@@ -762,9 +784,12 @@ static void scan_string_array_encoding(struct string **arr, int count,
 			if (b0 >= 0x81 && b0 <= 0xfe && s[j + 1] >= 0x40 && s[j + 1] <= 0xfe && s[j + 1] != 0x7f) {
 				unsigned char b1 = s[j + 1];
 				if ((b0 >= 0xb0 && b0 <= 0xd7 && b1 >= 0xa1 && b1 <= 0xfe)
-						|| (b0 >= 0xa1 && b0 <= 0xa9 && b1 >= 0xa1 && b1 <= 0xfe)
-						|| (b0 >= 0xaa && b0 <= 0xdf && b1 >= 0x40 && b1 <= 0xa0)) {
+						|| (b0 >= 0xa1 && b0 <= 0xa9 && b1 >= 0xa1 && b1 <= 0xfe)) {
 					gbk_score++;
+				} else if (b0 >= 0xa1 && b0 <= 0xa9 && b1 >= 0x40 && b1 <= 0x7e) {
+					gbk_invalid_a1_a9++;
+				} else if (b0 >= 0xaa && b1 >= 0x40 && b1 <= 0x7e) {
+					gbk_low_trail++;
 				}
 				j += 2;
 				continue;
@@ -791,25 +816,121 @@ static void scan_string_array_encoding(struct string **arr, int count,
 			}
 			j++;
 		}
+		if (!mixed_sjis_kana_out)
+			continue;
+		bool line_has_gbk_token = false;
+		unsigned long line_strong_sjis_kana = 0;
+		unsigned long line_single_sjis_kana = 0;
+		for (size_t j = 0; s[j]; ) {
+			if (s[j] < 0x80) {
+				j++;
+				continue;
+			}
+			// Walk GBK and Shift-JIS token boundaries independently from tok_start so an
+			// odd half-width katakana prefix followed by high-trail + low-trail CP932 kana
+			// (e.g. ﾃｽﾄをオン) is never split between a CP932 lead and trail byte.
+			size_t tok_start = j;
+			size_t gbk_end = tok_start;
+			unsigned long tok_gbk_pairs = 0;
+			bool tok_has_non_hw_gbk = false;
+			bool tok_gbk_valid = true;
+			while (s[gbk_end] >= 0x80) {
+				unsigned char b0 = s[gbk_end];
+				if (b0 >= 0x81 && b0 <= 0xfe
+						&& s[gbk_end + 1] >= 0x40 && s[gbk_end + 1] <= 0xfe && s[gbk_end + 1] != 0x7f) {
+					unsigned char b1 = s[gbk_end + 1];
+					if ((b0 >= 0xb0 && b0 <= 0xd7 && b1 >= 0xa1 && b1 <= 0xfe)
+							|| (b0 >= 0xa1 && b0 <= 0xa9 && b1 >= 0xa1 && b1 <= 0xfe)) {
+						tok_gbk_pairs++;
+						if (b0 > 0xdf || b1 > 0xdf)
+							tok_has_non_hw_gbk = true;
+					}
+					gbk_end += 2;
+				} else {
+					tok_gbk_valid = false;
+					gbk_end++;
+				}
+			}
+			size_t sjis_end = tok_start;
+			unsigned long tok_sjis_kana = 0;
+			while (s[sjis_end] >= 0x80) {
+				unsigned char b0 = s[sjis_end];
+				if (b0 >= 0xa1 && b0 <= 0xdf) {
+					sjis_end++;
+					continue;
+				}
+				if (((b0 >= 0x81 && b0 <= 0x9f) || (b0 >= 0xe0 && b0 <= 0xfc))
+						&& ((s[sjis_end + 1] >= 0x40 && s[sjis_end + 1] <= 0x7e)
+							|| (s[sjis_end + 1] >= 0x80 && s[sjis_end + 1] <= 0xfc))) {
+					unsigned char b1 = s[sjis_end + 1];
+					if ((b0 == 0x82 && b1 >= 0x9f && b1 <= 0xf1)
+							|| (b0 == 0x83 && b1 >= 0x40 && b1 <= 0x96))
+						tok_sjis_kana++;
+					sjis_end += 2;
+					continue;
+				}
+				sjis_end++;
+			}
+			// A valid GBK token covering the full Shift-JIS span with GB2312 pairs (not just
+			// half-width kana 0xA1..0xDF paired with full-width CP932 kana) is Chinese text,
+			// so embedded GBK/3 kanji (e.g. 備儀 inside 正在進行準備儀式。) must not vote SJIS.
+			bool tok_is_gbk = tok_gbk_valid && (!tok_sjis_kana || gbk_end >= sjis_end)
+				&& tok_gbk_pairs > 0
+				&& (tok_has_non_hw_gbk || tok_gbk_pairs > tok_sjis_kana || tok_sjis_kana < 2);
+			if (tok_is_gbk) {
+				line_has_gbk_token = true;
+				j = gbk_end;
+			} else {
+				if (tok_sjis_kana >= 2)
+					line_strong_sjis_kana += tok_sjis_kana;
+				else if (tok_sjis_kana == 1)
+					line_single_sjis_kana++;
+				j = sjis_end;
+			}
+		}
+		if (!line_has_gbk_token) {
+			unsigned long total = line_strong_sjis_kana + line_single_sjis_kana;
+			if (total >= 2)
+				mixed_sjis_kana += total;
+		} else {
+			mixed_sjis_kana += line_strong_sjis_kana;
+		}
 	}
 	*gbk_score_out = gbk_score;
 	*sjis_score_out = sjis_score;
+	*gbk_low_trail_out = gbk_low_trail;
+	*gbk_invalid_a1_a9_out = gbk_invalid_a1_a9;
+	if (mixed_sjis_kana_out)
+		*mixed_sjis_kana_out = mixed_sjis_kana;
 }
 
-static enum ain_text_encoding ain_detect_text_encoding(struct ain *ain)
+static enum ain_text_encoding ain_detect_text_encoding(struct ain *ain, bool *mixed_gbk_sjis_out)
 {
+	if (mixed_gbk_sjis_out)
+		*mixed_gbk_sjis_out = false;
 	if (!ain)
 		return AIN_ENC_UNKNOWN;
-	unsigned long gbk_score = 0, sjis_score = 0;
-	scan_string_array_encoding(ain->messages, ain->nr_messages, &gbk_score, &sjis_score);
-	if (gbk_score >= 64 && gbk_score > sjis_score * 2)
+	unsigned long gbk_score = 0, sjis_score = 0, gbk_low_trail = 0, gbk_invalid_a1_a9 = 0;
+	unsigned long mixed_sjis_kana = 0;
+	scan_string_array_encoding(ain->messages, ain->nr_messages, &gbk_score, &sjis_score,
+			&gbk_low_trail, &gbk_invalid_a1_a9, &mixed_sjis_kana);
+	if (gbk_score >= 64 && gbk_invalid_a1_a9 * 8 < gbk_score && gbk_low_trail <= gbk_score && gbk_score > sjis_score) {
+		if (mixed_gbk_sjis_out && mixed_sjis_kana >= 32
+				&& (uint64_t)mixed_sjis_kana * 100 >= (uint64_t)gbk_score)
+			*mixed_gbk_sjis_out = true;
 		return AIN_ENC_GBK;
+	}
 	if (sjis_score >= 64 && sjis_score > gbk_score * 16)
 		return AIN_ENC_SJIS;
 	if (gbk_score + sjis_score < 32) {
-		scan_string_array_encoding(ain->strings, ain->nr_strings, &gbk_score, &sjis_score);
-		if (gbk_score >= 64 && gbk_score > sjis_score * 2)
+		scan_string_array_encoding(ain->strings, ain->nr_strings, &gbk_score, &sjis_score,
+				&gbk_low_trail, &gbk_invalid_a1_a9, &mixed_sjis_kana);
+		if (gbk_score >= 64 && gbk_invalid_a1_a9 * 8 < gbk_score && gbk_low_trail <= gbk_score && gbk_score > sjis_score) {
+			if (mixed_gbk_sjis_out && mixed_sjis_kana >= 32
+					&& (uint64_t)mixed_sjis_kana * 100 >= (uint64_t)gbk_score)
+				*mixed_gbk_sjis_out = true;
 			return AIN_ENC_GBK;
+		}
 		if (sjis_score >= 64 && sjis_score > gbk_score * 16)
 			return AIN_ENC_SJIS;
 	}
@@ -1235,6 +1356,46 @@ static bool match_evenicle1_reverse_erase_loop(const struct ain *ain, uint32_t p
 	return true;
 }
 
+// ExecTitle returns zero for New Game. Its caller then fades the title image
+// to black and loads the map before the prologue requests its first BGM.
+static void fade_evenicle_title_music(struct ain *ain)
+{
+	int title = ain_get_function(ain, "T_Title@ExecTitle");
+	int play = ain_get_function(ain, "AFL_BGM_Play");
+	if (title < 0 || play < 0)
+		return;
+	struct ain_function *menu = &ain->functions[title], *bgm = &ain->functions[play];
+	if (menu->nr_args != 1 || menu->return_type.data != AIN_INT || menu->vars[0].type.data != AIN_INT
+			|| bgm->nr_args != 3 || bgm->return_type.data != AIN_VOID
+			|| bgm->vars[0].type.data != AIN_STRING || bgm->vars[1].type.data != AIN_FLOAT
+			|| bgm->vars[2].type.data != AIN_INT)
+		return;
+
+	int original = ain_dup_function(ain, title);
+	struct buffer out;
+	buffer_init(&out, NULL, 0);
+	write_instruction1(&out, FUNC, title);
+	write_instruction0(&out, PUSHSTRUCTPAGE);
+	write_instruction1(&out, SH_LOCALREF, 0);
+	write_instruction1(&out, CALLMETHOD, original);
+	write_instruction0(&out, DUP);
+	size_t branch = out.index + 2;
+	write_instruction1(&out, IFNZ, 0);
+	// AFL_BGM_Play("", 1.0, 500) fades the active script-owned BGM to a stop.
+	write_instruction1(&out, S_PUSH, ain_add_string(ain, ""));
+	write_instruction1(&out, F_PUSH, 0x3f800000);
+	write_instruction1(&out, PUSH, 500);
+	write_instruction1(&out, CALLFUNC, play);
+	buffer_write_int32_at(&out, branch, ain->code_size + out.index);
+	write_instruction0(&out, RETURN);
+	write_instruction1(&out, ENDFUNC, title);
+	ain->functions[title].address = ain->code_size + 6;
+	ain->code = xrealloc(ain->code, ain->code_size + out.index);
+	memcpy(ain->code + ain->code_size, out.buf, out.index);
+	ain->code_size += out.index;
+	free(out.buf);
+}
+
 static void fix_evenicle_reverse_erase_loop(struct ain *ain, const char *func_name)
 {
 	if (!ain || !ain->code || ain->code_size == 0)
@@ -1477,18 +1638,20 @@ void apply_game_specific_hacks(struct ain *ain)
 	// forced into GBK mode, while GBK releases with an unmodified JP/EN GameName still
 	// enable GBK. Fall back to GameName/symbol heuristics only when AIN text is inconclusive.
 	// UTF-8 releases are converted to GBK when loaded.
+	game_has_mixed_gbk_sjis_text = false;
 	enum ain_text_encoding text_enc = sys4_source_is_utf8
 		? AIN_ENC_GBK
-		: ain_detect_text_encoding(ain);
+		: ain_detect_text_encoding(ain, &game_has_mixed_gbk_sjis_text);
 	bool gbk_game_name = config_game_name_has_gbk_marker(config.game_name);
+	bool gbk_msg_evidence = text_enc == AIN_ENC_GBK || gbk_game_name || ain_messages_look_gbk(ain);
 	game_evenicle_rance_cn = game_evenicle_rance
 		&& (ain_has_gbk_string(ain, "\xb4\xcb\xce\xaa\xd2\xbb\xcc\xf5\xb2\xe2\xca\xd4\xce\xc4\xb1\xbe")
 			|| ain_has_gbk_string(ain, "\xc0\xbc\xcb\xb9"));
 	bool gbk_heuristics = gbk_game_name
 		|| ain_get_global(ain, "\xc8\xab\xcc\xe5\xa3\xc3\xa3\xc7\xb1\xa3\xb3\xd6") >= 0
 		|| ain_get_struct(ain, "\xa3\xd3\xb2\xbf\xb6\xd3\xd2\xbb\xc0\xc0") >= 0
-		|| (game_rance10 && ain_get_global(ain, "\x91\x53\x91\xcc\x82\x62\x82\x66\x95\xdb\x8e\x9d") < 0)
-		|| (game_dohnadohna && ain_get_function(ain, "\x91\x53\x83\x81\x83\x62\x83\x5a\x81\x5b\x83\x57\x98\x67\x91\x53\x8f\xc1\x8b\x8e") < 0)
+		|| (game_rance10 && gbk_msg_evidence && ain_get_global(ain, "\x91\x53\x91\xcc\x82\x62\x82\x66\x95\xdb\x8e\x9d") < 0)
+		|| (game_dohnadohna && gbk_msg_evidence && ain_get_function(ain, "\x91\x53\x83\x81\x83\x62\x83\x5a\x81\x5b\x83\x57\x98\x67\x91\x53\x8f\xc1\x8b\x8e") < 0)
 		|| (game_evenicle && (ain_get_global(ain, "g_a\xa5\xad\xa5\xe3\xa5\xe9\xa5\xc7\xa9`\xa5\xbf") >= 0
 			|| ain_get_function(ain, "\xcb\xf9\xb3\xd6\xbd\xf0\xd4O\xb6\xa8") >= 0))
 		|| game_evenicle_rance_cn
@@ -1506,7 +1669,7 @@ void apply_game_specific_hacks(struct ain *ain)
 			|| ain_has_gbk_string(ain, "\xd2\xd1\xb6\xc1\xce\xc4\xb1\xbe\xcc\xf8\xb9\xfd")))
 		|| (game_tsumashibori && (ain_has_gbk_string(ain, "\xc6\xde\xa4\xb7\xa4\xdc\xa4\xea")
 			|| ain_has_gbk_string(ain, "\xba\xda\xcc\xe5")))
-		|| (game_ixseal && ain_get_function(ain, "\x82\x6f\x81\x51\x83\x41\x83\x4e\x83\x65\x83\x42\x83\x72\x83\x65\x83\x42\x8e\xc0\x8d\x73") < 0)
+		|| (game_ixseal && gbk_msg_evidence && ain_get_function(ain, "\x82\x6f\x81\x51\x83\x41\x83\x4e\x83\x65\x83\x42\x83\x72\x83\x65\x83\x42\x8e\xc0\x8d\x73") < 0)
 		|| ain_messages_look_gbk(ain);
 	bool gbk = text_enc == AIN_ENC_GBK || (text_enc != AIN_ENC_SJIS && (sys4_text_is_gbk || gbk_heuristics));
 #ifdef XSYSTEM4_EMBEDDED
@@ -1521,6 +1684,8 @@ void apply_game_specific_hacks(struct ain *ain)
 		apply_maman_cn_speaker_literals(ain);
 	if (game_haharanman && sys4_text_is_gbk && !sys4_source_is_utf8)
 		apply_haharanman_cn_name_plate(ain);
+	if (game_evenicle)
+		fade_evenicle_title_music(ain);
 	if (game_evenicle || game_evenicle_rance || game_evenicle_gaiden)
 		fix_evenicle_reverse_erase_loop(ain, "WaitAllOrderCharaMotionFinish");
 	if (game_evenicle2)

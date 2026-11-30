@@ -47,6 +47,7 @@ int delete_save_file(const char *filename);
 void savedata_set_background_flush_hook(void (*hook)(void));
 void savedata_flush_on_background(void);
 void savedata_reset(void);
+void passregister_set_batch(bool enabled);
 
 bool save_names_equal(const char *a, const char *b);
 bool save_symbols_equal(const char *a, const char *b);

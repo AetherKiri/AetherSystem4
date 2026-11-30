@@ -24,6 +24,7 @@ struct xsystem4_host {
 	// Normal script completion, including nonzero process exit codes.
 	void (*game_exit)(void *user, int code);
 	int fixed_encoding; /* 0 = automatic, 1 = Shift-JIS, 2 = GBK */
+	int (*message_box)(void *user, const char *title, const char *message, int yes_no);
 };
 
 int xsystem4_host_run(const struct xsystem4_host *host, const char *game,
@@ -37,6 +38,7 @@ int xsystem4_host_init_graphics(int width, int height);
 unsigned xsystem4_host_framebuffer(void);
 void xsystem4_host_present(int width, int height);
 void xsystem4_host_text_input(int active);
+int xsystem4_host_message_box(const char *title, const char *message, int yes_no);
 void xsystem4_host_vm_started(void);
 void xsystem4_host_vm_closed(void);
 void xsystem4_host_game_exit(int code);

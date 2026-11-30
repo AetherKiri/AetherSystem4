@@ -38,6 +38,7 @@
 #include "dungeon/dungeon.h"
 #include "xsystem4.h"
 #include "modifier.h"
+#include "vm.h"
 
 static enum sprite_engine_type engine_type = UNINITIALIZED_SPRITE_ENGINE;
 static struct sact_sprite **sprites = NULL;
@@ -45,6 +46,10 @@ static int nr_sprites = 0;
 static int view_mode;
 static bool use_power2_texture;
 static int next_z2 = 0;
+static const struct ain *s_update_view_ain = NULL;
+static bool s_update_view_present = false;
+static uint32_t s_last_update_ms = 0;
+static bool s_has_last_update = false;
 
 static struct sact_sprite *sact_alloc_sprite(int sp)
 {
@@ -178,22 +183,14 @@ void sact_ModuleFini(void)
 {
 	sact_SP_DeleteAll();
 	audio_reset();
-#ifdef XSYSTEM4_EMBEDDED
-	if (sprites) {
-		// The reserved main sprite was allocated before the table was shifted;
-		// its number is 0, so it cannot go through sact_free_sprite's lookup.
-		if (sprites[-1]) {
-			// The texture belongs to gfx_main_surface, including across vm_reset.
-			sprites[-1]->texture = (Texture){0};
-			sprite_free(sprites[-1]);
-			free(sprites[-1]);
-		}
-		free(sprites - 1);
-	}
-	sprites = NULL;
-	nr_sprites = 0;
-	engine_type = UNINITIALIZED_SPRITE_ENGINE;
-#endif
+	// The sprite table and main surface outlive a VM reset. They are freed
+	// by sact_end_session when the graphics context is torn down.
+	s_update_view_ain = NULL;
+	s_update_view_present = false;
+	s_last_update_ms = 0;
+	s_has_last_update = false;
+	StoatSpriteEngine_SYSTEM_SetConfigOverFrameRateSleep(true);
+	StoatSpriteEngine_SYSTEM_SetReadMessageSkipping(false);
 }
 
 #if defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED)
@@ -214,6 +211,12 @@ void sact_end_session(void)
 	engine_type = UNINITIALIZED_SPRITE_ENGINE;
 	view_mode = 0;
 	use_power2_texture = false;
+	s_update_view_ain = NULL;
+	s_update_view_present = false;
+	s_last_update_ms = 0;
+	s_has_last_update = false;
+	StoatSpriteEngine_SYSTEM_SetConfigOverFrameRateSleep(true);
+	StoatSpriteEngine_SYSTEM_SetReadMessageSkipping(false);
 }
 #endif
 
@@ -246,6 +249,18 @@ int sact_GetMainSurfaceNumber(void)
 	return -1;
 }
 
+static bool sact_ain_has_update_view(void)
+{
+	if (!ain)
+		return false;
+	if (ain != s_update_view_ain) {
+		s_update_view_ain = ain;
+		int lib = ain_get_library(ain, "SystemService");
+		s_update_view_present = (lib >= 0 && ain_get_library_function(ain, lib, "UpdateView") >= 0);
+	}
+	return s_update_view_present;
+}
+
 int sact_Update(void)
 {
 	static uint32_t s_last_idle_mod_ms = 0;
@@ -256,13 +271,32 @@ int sact_Update(void)
 		scene_is_dirty = false;
 		gfx_swap();
 		gfx_mark_frame_presented();
-		s_last_idle_mod_ms = SDL_GetTicks();
+		uint32_t now = SDL_GetTicks();
+		s_last_idle_mod_ms = now;
+		s_last_update_ms = now;
+		s_has_last_update = true;
 	} else {
 		gfx_clear_frame_presented();
 		uint32_t now = SDL_GetTicks();
 		if (now - s_last_idle_mod_ms >= 30) {
 			s_last_idle_mod_ms = now;
 			modifier_on_frame();
+			now = SDL_GetTicks();
+		}
+		if (!scene_is_dirty &&
+		    !sact_ain_has_update_view() &&
+		    StoatSpriteEngine_SYSTEM_GetConfigOverFrameRateSleep() &&
+		    !StoatSpriteEngine_SYSTEM_GetReadMessageSkipping() &&
+		    !key_is_down(VK_CONTROL)) {
+			if (s_has_last_update) {
+				uint32_t elapsed = now - s_last_update_ms;
+				if (elapsed < 16) {
+					gfx_idle_frame_sleep(16 - elapsed);
+					now = SDL_GetTicks();
+				}
+			}
+			s_last_update_ms = now;
+			s_has_last_update = true;
 		}
 	}
 	return 1;
@@ -270,28 +304,35 @@ int sact_Update(void)
 
 int sact_Effect(int type, int time, possibly_unused int key)
 {
-	uint32_t start = SDL_GetTicks();
+	uint32_t start = (uint32_t)vm_time();
 	if (!effect_init(type))
 		return 0;
 	scene_render();
+	scene_is_dirty = false;
 	if (time <= 0) {
 		effect_fini();
+		gfx_clear_frame_presented();
+		gfx_swap();
+		gfx_mark_frame_presented();
 		return 1;
 	}
 
-	uint32_t t = SDL_GetTicks() - start;
+	uint32_t t = (uint32_t)vm_time() - start;
 	while (t < (uint32_t)time) {
 		effect_update((float)t / (float)time);
-		uint32_t t2 = SDL_GetTicks() - start;
+		uint32_t t2 = (uint32_t)vm_time() - start;
 		if (t2 < t + 16) {
-			SDL_Delay(t + 16 - t2);
-			t += 16;
+			vm_sleep((int)(t + 16 - t2));
+			t = (uint32_t)vm_time() - start;
 		} else {
 			t = t2;
 		}
 	}
 
 	effect_fini();
+	gfx_clear_frame_presented();
+	gfx_swap();
+	gfx_mark_frame_presented();
 	return 1;
 }
 
@@ -312,14 +353,22 @@ void sact_QuakeScreen(int amp_x, int amp_y, int time, int key)
 	int ax = abs(amp_x);
 	int ay = abs(amp_y);
 
-	for (int i = 0; i < time; i+= 16) {
-		float rate = 1.0f - ((float)i / (float)time);
+	uint32_t start = (uint32_t)vm_time();
+	uint32_t t = 0;
+	while (t < (uint32_t)time) {
+		float rate = 1.0f - ((float)t / (float)time);
 		int delta_x = ax ? (int)((rand() % ax - ax/2) * rate) : 0;
 		int delta_y = ay ? (int)((rand() % ay - ay/2) * rate) : 0;
 		gfx_clear();
 		gfx_copy(dst, delta_x, delta_y, &tex, 0, 0, dst->w, dst->h);
 		gfx_swap();
-		SDL_Delay(16);
+		uint32_t t2 = (uint32_t)vm_time() - start;
+		if (t2 < t + 16) {
+			vm_sleep((int)(t + 16 - t2));
+			t = (uint32_t)vm_time() - start;
+		} else {
+			t = t2;
+		}
 	}
 	gfx_delete_texture(&tex);
 }
@@ -1170,14 +1219,24 @@ int sact_TRANS_Begin(int type)
 int sact_TRANS_Update(float rate)
 {
 	sprite_call_plugins();
-	if (scene_is_dirty)
+	if (scene_is_dirty) {
 		scene_render();
+		scene_is_dirty = false;
+	}
 	return effect_update(rate);
 }
 
 int sact_TRANS_End(void)
 {
-	return effect_fini();
+	int r = effect_fini();
+	if (scene_is_dirty) {
+		scene_render();
+		scene_is_dirty = false;
+	}
+	gfx_clear_frame_presented();
+	gfx_swap();
+	gfx_mark_frame_presented();
+	return r;
 }
 
 bool sact_VIEW_SetMode(int mode)

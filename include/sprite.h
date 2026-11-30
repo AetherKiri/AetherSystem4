@@ -64,6 +64,16 @@ struct sact_sprite {
 	bool suspended;
 	// (optional) Draw plugin bound to this sprite.
 	struct draw_plugin *plugin;
+	// Single-entry hit-test cache for sprite_is_point_in() to avoid repeated
+	// synchronous glReadPixels() calls while the cursor rests on a sprite.
+	struct {
+		GLuint handle;
+		uint32_t ctx_gen;
+		int x;
+		int y;
+		uint8_t alpha;
+		bool valid;
+	} hit_cache;
 };
 
 /*
@@ -79,6 +89,9 @@ void sprite_init_chipmunk(void);
 
 static inline void sprite_dirty(struct sact_sprite *sp)
 {
+	if (!sp)
+		return;
+	sp->hit_cache.valid = false;
 	scene_sprite_dirty(&sp->sp);
 }
 

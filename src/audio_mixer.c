@@ -475,6 +475,15 @@ int channel_play(struct channel *ch)
 		audio_unlock();
 		return 1;
 	}
+	if (!audio_clock_available()) {
+		if (ch->fade.pending) {
+			ch->fade.pending = false;
+			ch->fade.fading = false;
+			ch->volume = ch->fade.end_volume * 100.0f;
+		}
+		audio_unlock();
+		return 0;
+	}
 	ch->stream.sample.length = CHUNK_SIZE * 2;
 	memset(ch->data, 0, sizeof(ch->data));
 	ch->voice = sts_mixer_play_stream(&mixers[ch->mixer_no].mixer, &ch->stream, (float)ch->volume / 100.0f);

@@ -81,6 +81,7 @@ def build_input_harness(body: str) -> str:
         extract_function("src/input.c", "clear_active_touch_fingers"),
         extract_function("src/input.c", "track_touch_finger_down"),
         extract_function("src/input.c", "track_touch_finger_up"),
+        extract_function("src/input.c", "reconcile_stale_touch_fingers"),
         extract_function("src/input.c", "key_is_down"),
         extract_function("src/input.c", "key_clear_flag"),
         extract_function("src/input.c", "mouse_get_pos"),
@@ -283,6 +284,7 @@ static uint32_t two_finger_tap_start_tick = 0;
 #define TWO_FINGER_TAP_MAX_MS 300
 
 static void fire_deferred_events(bool from_parts_poll, bool allow_press);
+static void reconcile_stale_touch_fingers(void);
 static void update_long_touch_ctrl(void);
 
 static void handle_events(void) {{
@@ -298,6 +300,7 @@ static void handle_events(void) {{
         }}
     }}
     fire_deferred_events(false, false);
+    reconcile_stale_touch_fingers();
     update_long_touch_ctrl();
 }}
 
@@ -1508,6 +1511,589 @@ class TouchDragRegressionTests(unittest.TestCase):
     assert(!key_is_down(VK_LBUTTON));
     assert(nr_deferred_synthetic_mouse_events == 0);
 """)
+        compile_and_run(c_code)
+
+    def test_phantom_finger_leak_recovery_when_no_live_touch_fingers(self) -> None:
+        c_code = build_input_harness("""
+    // Case 1: Leaked phantom finger leaves multi_touch_active stuck true after all fingers lift.
+    // handle_touch_mouse_button() must reconcile when SDL_GetNumTouchFingers() == 0 so taps work.
+    reset_test_state();
+    fake_num_touch_fingers = 1;
+    sim_finger_event(1, 501, 0.2f, 0.2f, true);
+    fake_num_touch_fingers = 2;
+    sim_finger_event(1, 502, 0.5f, 0.2f, true);
+    assert(nr_active_touch_fingers == 2 && multi_touch_active);
+
+    // Both FINGERUP events were lost; hardware now reports 0 live fingers.
+    fake_num_touch_fingers = 0;
+    sim_touch_down(640, 360);
+    assert(nr_active_touch_fingers == 0);
+    assert(!multi_touch_active);
+    assert(nr_deferred_synthetic_mouse_events == 1);
+
+    fake_ticks += 60;
+    handle_events();
+    assert(key_is_down(VK_LBUTTON));
+    int mx = 0, my = 0;
+    mouse_get_pos(&mx, &my);
+    assert(mx == 640 && my == 360);
+
+    // Case 2: Single leaked finger cleared at end of handle_events() when SDL reports 0 fingers,
+    // preventing the next single finger from erroneously triggering multi_touch_active.
+    reset_test_state();
+    fake_num_touch_fingers = 1;
+    sim_finger_event(1, 601, 0.3f, 0.3f, true);
+    assert(nr_active_touch_fingers == 1);
+    fake_num_touch_fingers = 0;
+    handle_events();
+    assert(nr_active_touch_fingers == 0 && !multi_touch_active);
+
+    fake_num_touch_fingers = 1;
+    sim_touch_down(420, 280);
+    sim_finger_event(1, 602, 420.0f / 1280.0f, 280.0f / 720.0f, true);
+    assert(nr_active_touch_fingers == 1 && !multi_touch_active);
+    assert(nr_deferred_synthetic_mouse_events == 1);
+
+    // Case 3: Two-finger right-click tap where finger A lifts last and SDL queues
+    // synthetic SDL_MOUSEBUTTONUP(SDL_TOUCH_MOUSEID) BEFORE finger A's SDL_FINGERUP
+    // (with SDL_GetNumTouchFingers() already at 0). Must NOT cancel the right-click!
+    reset_test_state();
+    fake_num_touch_fingers = 1;
+    sim_touch_down(300, 300);
+    sim_finger_event(1, 701, 300.0f / 1280.0f, 300.0f / 720.0f, true);
+    fake_ticks += 20;
+    fake_num_touch_fingers = 2;
+    sim_finger_event(1, 702, 500.0f / 1280.0f, 300.0f / 720.0f, true);
+    assert(multi_touch_active && two_finger_tap_candidate);
+
+    // Finger B lifts first.
+    fake_ticks += 30;
+    fake_num_touch_fingers = 1;
+    sim_finger_event(1, 702, 500.0f / 1280.0f, 300.0f / 720.0f, false);
+    assert(multi_touch_active && two_finger_tap_candidate);
+
+    // Finger A lifts last: SDL removes finger A from its live touch table first, then
+    // sends synthetic SDL_MOUSEBUTTONUP before SDL_FINGERUP(701).
+    fake_ticks += 10;
+    fake_num_touch_fingers = 0;
+    sim_touch_up(300, 300);
+    assert(multi_touch_active && two_finger_tap_candidate);
+    sim_finger_event(1, 701, 300.0f / 1280.0f, 300.0f / 720.0f, false);
+    assert(nr_deferred_synthetic_mouse_events == 2); // queued VK_RBUTTON press + release!
+    assert(deferred_synthetic_mouse_events[0].button == SDL_BUTTON_RIGHT);
+    assert(deferred_synthetic_mouse_events[0].state == SDL_PRESSED);
+    assert(deferred_synthetic_mouse_events[1].button == SDL_BUTTON_RIGHT);
+    assert(deferred_synthetic_mouse_events[1].state == SDL_RELEASED);
+""")
+        compile_and_run(c_code)
+
+    def test_switch_analog_cursor_rendering_and_phantom_finger_guard(self) -> None:
+        input_fns = "\n\n".join([
+            extract_function("src/input.c", "sync_gamepad_cursor_norm_from_window"),
+            extract_function("src/input.c", "sync_gamepad_cursor_from_window"),
+            extract_function("src/input.c", "input_get_switch_cursor"),
+            extract_function("src/input.c", "sync_ctrl_key_state"),
+            extract_function("src/input.c", "input_cancel_long_touch"),
+            extract_function("src/input.c", "release_long_touch_ctrl"),
+            extract_function("src/input.c", "clear_active_touch_fingers"),
+            extract_function("src/input.c", "track_touch_finger_down"),
+            extract_function("src/input.c", "reconcile_stale_touch_fingers"),
+            extract_function("src/input.c", "key_is_down"),
+            extract_function("src/input.c", "mouse_get_pos"),
+            extract_function("src/input.c", "synthetic_mouse_event"),
+            extract_function("src/input.c", "pop_deferred_synthetic_mouse_event"),
+            extract_function("src/input.c", "enqueue_synthetic_mouse_button"),
+            extract_function("src/input.c", "handle_touch_mouse_button"),
+            extract_function("src/input.c", "joyaxis_update"),
+            extract_function("src/input.c", "raw_left_stick_drives_joyaxis_locked"),
+            extract_function("src/input.c", "ensure_gamepad_config_defaults_locked"),
+            extract_function("src/input.c", "remap_abxy_slot"),
+            extract_function("src/input.c", "is_movie_skip_action"),
+            extract_function("src/input.c", "emit_emu_cmd_to_ui"),
+            extract_function("src/input.c", "apply_action_output"),
+            extract_function("src/input.c", "apply_directional_stick"),
+            extract_function("src/input.c", "send_cursor_ui_state"),
+            extract_function("src/input.c", "rebuild_effective_keys"),
+            extract_function("src/input.c", "process_gamepad_frame"),
+        ])
+        video_fns = "\n\n".join([
+            extract_function("src/video.c", "draw_switch_rect"),
+            extract_function("src/video.c", "draw_switch_cursor_span"),
+            extract_function("src/video.c", "draw_switch_cursor"),
+        ])
+        c_code = f"""
+#include <assert.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
+
+enum sact_keycode {{
+    VK_LBUTTON = 0x01,
+    VK_RBUTTON = 0x02,
+    VK_MBUTTON = 0x04,
+    VK_RETURN  = 0x0d,
+    VK_SHIFT   = 0x10,
+    VK_CONTROL = 0x11,
+    VK_ESCAPE  = 0x1b,
+    VK_SPACE   = 0x20,
+    VK_LEFT    = 0x25,
+    VK_UP      = 0x26,
+    VK_RIGHT   = 0x27,
+    VK_DOWN    = 0x28,
+    VK_A       = 0x41,
+    VK_D       = 0x44,
+    VK_S       = 0x53,
+    VK_W       = 0x57,
+    VK_NR_KEYCODES = 256,
+}};
+
+enum input_action_type {{
+    INPUT_ACTION_NONE = 0,
+    INPUT_ACTION_VK = 1,
+    INPUT_ACTION_MOUSE_BTN = 2,
+    INPUT_ACTION_MOUSE_WHEEL = 3,
+    INPUT_ACTION_CTRL_TOGGLE = 4,
+    INPUT_ACTION_JOYPAD_BTN = 5,
+    INPUT_ACTION_COMBO = 6,
+    INPUT_ACTION_EMU_CMD = 7,
+}};
+
+enum input_stick_mode {{
+    STICK_MODE_NONE = 0,
+    STICK_MODE_MOUSE = 1,
+    STICK_MODE_ARROWS = 2,
+    STICK_MODE_WASD = 3,
+    STICK_MODE_WHEEL = 4,
+    STICK_MODE_JOYPAD = 5,
+}};
+
+enum input_emu_cmd {{
+    INPUT_EMU_TOGGLE_VPAD = 1,
+    INPUT_EMU_OPEN_MENU = 2,
+    INPUT_EMU_TOGGLE_CURSOR = 3,
+    INPUT_EMU_SCREENSHOT = 4,
+}};
+
+enum input_pad_slot {{
+    PAD_SLOT_A = 0, PAD_SLOT_B, PAD_SLOT_X, PAD_SLOT_Y,
+    PAD_SLOT_BACK, PAD_SLOT_GUIDE, PAD_SLOT_START,
+    PAD_SLOT_L3, PAD_SLOT_R3, PAD_SLOT_LB, PAD_SLOT_RB,
+    PAD_SLOT_DPAD_UP, PAD_SLOT_DPAD_DOWN, PAD_SLOT_DPAD_LEFT, PAD_SLOT_DPAD_RIGHT,
+    PAD_SLOT_LT, PAD_SLOT_RT, NR_PAD_SLOTS
+}};
+
+enum {{
+    CP_UP = 0, CP_DOWN, CP_LEFT, CP_RIGHT, CP_A, CP_B, CP_X, CP_Y,
+    CP_L, CP_R, CP_ZL, CP_ZR, CP_MINUS, CP_PLUS, CP_LSTICK, CP_RSTICK,
+    CP_BUTTONS
+}};
+
+enum {{
+    SDL_RELEASED = 0, SDL_PRESSED = 1,
+    SDL_BUTTON_LEFT = 1, SDL_BUTTON_MIDDLE = 2, SDL_BUTTON_RIGHT = 3,
+    SDL_MOUSEBUTTONDOWN = 0x401, SDL_MOUSEBUTTONUP = 0x402,
+    SDL_TOUCH_MOUSEID = 0xFFFFFFFFu,
+}};
+
+typedef int64_t SDL_TouchID;
+typedef int64_t SDL_FingerID;
+typedef int32_t SDL_JoystickID;
+typedef struct SDL_GameController SDL_GameController;
+typedef struct SDL_Joystick SDL_Joystick;
+typedef struct {{ int x, y; }} SDL_Point;
+typedef struct {{ int x, y, w, h; }} SDL_Rect;
+typedef struct {{ float x, y, w, h; }} SDL_FRect;
+typedef struct {{ uint8_t r, g, b, a; }} SDL_Color;
+typedef struct {{ SDL_FingerID id; float x, y, pressure; }} SDL_Finger;
+typedef struct {{
+    uint32_t type, timestamp, which;
+    uint8_t button, state, clicks;
+    int x, y;
+}} SDL_MouseButtonEvent;
+
+typedef int GLint;
+typedef float GLfloat;
+typedef unsigned char GLboolean;
+typedef unsigned int GLenum;
+typedef unsigned int GLbitfield;
+enum {{ GL_SCISSOR_TEST = 1, GL_SCISSOR_BOX = 2, GL_COLOR_CLEAR_VALUE = 3, GL_COLOR_BUFFER_BIT = 4 }};
+
+struct sdl_private {{
+    void *window;
+    int w, h;
+    SDL_Rect viewport;
+}};
+
+static struct sdl_private sdl = {{
+    .window = (void *)0x1,
+    .w = 1280,
+    .h = 720,
+    .viewport = {{ 0, 0, 1280, 720 }},
+}};
+
+static uint32_t fake_ticks = 1000;
+static int fake_sdl_mouse_x = 0;
+static int fake_sdl_mouse_y = 0;
+static SDL_Finger fake_live_fingers[4];
+static int fake_num_live_fingers = 0;
+static bool fake_movie_active = false;
+static bool fake_switch_remapping = false;
+static uint32_t fake_switch_mapped_buttons = 0;
+static int gl_clear_calls = 0;
+static bool gl_scissor_enabled = false;
+static GLint gl_scissor_box[4] = {{ 1, 2, 3, 4 }};
+static GLfloat gl_clear_color[4] = {{ 0.1f, 0.2f, 0.3f, 0.4f }};
+
+static uint32_t SDL_GetTicks(void) {{ return fake_ticks; }}
+static void SDL_PumpEvents(void) {{}}
+static uint32_t SDL_GetMouseState(int *x, int *y) {{
+    if (x) *x = fake_sdl_mouse_x;
+    if (y) *y = fake_sdl_mouse_y;
+    return 0;
+}}
+static void SDL_GL_GetDrawableSize(void *w, int *pw, int *ph) {{
+    (void)w; *pw = 1280; *ph = 720;
+}}
+static bool SDL_PointInRect(const SDL_Point *p, const SDL_Rect *r) {{
+    return p->x >= r->x && p->x < r->x + r->w && p->y >= r->y && p->y < r->y + r->h;
+}}
+static int SDL_GetNumTouchFingers(SDL_TouchID tid) {{ (void)tid; return fake_num_live_fingers; }}
+static SDL_Finger *SDL_GetTouchFinger(SDL_TouchID tid, int idx) {{
+    (void)tid;
+    return (idx >= 0 && idx < fake_num_live_fingers) ? &fake_live_fingers[idx] : NULL;
+}}
+static GLboolean glIsEnabled(GLenum cap) {{ return cap == GL_SCISSOR_TEST ? (GLboolean)gl_scissor_enabled : 0; }}
+static void glEnable(GLenum cap) {{ if (cap == GL_SCISSOR_TEST) gl_scissor_enabled = true; }}
+static void glDisable(GLenum cap) {{ if (cap == GL_SCISSOR_TEST) gl_scissor_enabled = false; }}
+static void glGetIntegerv(GLenum p, GLint *out) {{
+    if (p == GL_SCISSOR_BOX) memcpy(out, gl_scissor_box, sizeof(gl_scissor_box));
+}}
+static void glGetFloatv(GLenum p, GLfloat *out) {{
+    if (p == GL_COLOR_CLEAR_VALUE) memcpy(out, gl_clear_color, sizeof(gl_clear_color));
+}}
+static void glScissor(GLint x, GLint y, GLint w, GLint h) {{
+    assert(w >= 0 && h >= 0);
+    gl_scissor_box[0] = x; gl_scissor_box[1] = y; gl_scissor_box[2] = w; gl_scissor_box[3] = h;
+}}
+static void glClearColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) {{
+    gl_clear_color[0] = r; gl_clear_color[1] = g; gl_clear_color[2] = b; gl_clear_color[3] = a;
+}}
+static void glClear(GLbitfield mask) {{
+    assert(mask == GL_COLOR_BUFFER_BIT);
+    assert(gl_scissor_enabled);
+    assert(gl_scissor_box[0] >= 0 && gl_scissor_box[1] >= 0);
+    assert(gl_scissor_box[2] > 0 && gl_scissor_box[3] > 0);
+    assert(gl_scissor_box[0] + gl_scissor_box[2] <= 1280);
+    assert(gl_scissor_box[1] + gl_scissor_box[3] <= 720);
+    gl_clear_calls++;
+}}
+
+static bool movie_has_active_playback(void) {{ return fake_movie_active; }}
+static bool is_movie_skip_suppressed_key(enum sact_keycode code) {{ (void)code; return false; }}
+static void screenshot_save(void) {{}}
+static bool switch_controls_remapping(void) {{ return fake_switch_remapping; }}
+static uint32_t switch_controls_gamecontroller(SDL_GameController *c) {{ (void)c; return 0; }}
+static uint32_t switch_controls_buttons(uint32_t phys) {{ (void)phys; return fake_switch_mapped_buttons; }}
+
+#define MAX_CONTROLLERS 4
+#define MAX_VPAD_SLOTS 32
+#define GAMEPAD_WHEEL_REPEAT_MS 135
+#define GAMEPAD_CURSOR_AUTOHIDE_MS 3500
+#define JOYAXIS_DEADZONE 13500
+#define NR_JOYBUTTON_STATES 32
+#define MAX_DEFERRED_SYNTHETIC_MOUSE_EVENTS 32
+#define MAX_ACTIVE_TOUCH_FINGERS 16
+#define SYNTHETIC_MOUSE_EVENT_DELAY 50
+#define SYNTHETIC_MOUSE_HOVER_MIN_DELAY 16
+#define SYNTHETIC_MOUSE_RELEASE_DROP_MIN_DELAY 16
+#define SYNTHETIC_MOUSE_RELEASE_DOWN_MIN_DELAY 50
+#define SYNTHETIC_MOUSE_RELEASE_OBSERVED_NO_POS_DELAY 80
+#define SYNTHETIC_MOUSE_RELEASE_FALLBACK_DELAY 250
+
+struct input_action_spec {{ uint8_t type; int16_t code; int16_t code2; bool toggle_mode; }};
+struct vpad_ui_slot_state {{ bool phys_down; bool pending_press_edge; struct input_action_spec pending_action; struct input_action_spec active_action; }};
+struct vpad_rt_slot_state {{ bool prev_effective_phys; bool latched; bool movie_suppressed; uint32_t last_wheel_tick; }};
+struct pad_device_slot {{
+    bool active, is_game_controller, has_rumble;
+    SDL_GameController *ctrl;
+    SDL_Joystick *joy;
+    SDL_JoystickID instance_id;
+    char name[128];
+    uint16_t vendor_id, product_id;
+    bool btn_down[NR_PAD_SLOTS];
+    bool face_swapped_at_press[2];
+    bool hat_dir[4];
+    float axes[6];
+    bool trigger_latched[2];
+}};
+struct android_fallback_pad {{
+    bool active; int device_id; bool btn_down[NR_PAD_SLOTS]; float axes[6];
+    bool trigger_latched[2]; float hat_x, hat_y;
+}};
+struct gamepad_config {{
+    bool initialized, phys_enabled, swap_ab_xy;
+    int phys_left_stick_mode, phys_right_stick_mode, phys_dpad_mode;
+    int vpad_left_stick_mode, vpad_right_stick_mode;
+    float deadzone, cursor_speed;
+    bool rumble_enabled;
+    struct input_action_spec phys_bindings[NR_PAD_SLOTS];
+}};
+enum joyaxis_axis {{ JOYAXIS_X, JOYAXIS_Y }};
+enum joyaxis_direction {{ JOYAXIS_DIR_LEFT_UP = -1, JOYAXIS_DIR_NONE = 0, JOYAXIS_DIR_RIGHT_DOWN = 1 }};
+enum joyaxis_state {{ JOYAXIS_STATE_A, JOYAXIS_STATE_B }};
+struct joyaxis {{ enum joyaxis_state state; unsigned long cooldown_expire_time; enum joyaxis_direction real_direction, logical_direction; }};
+struct active_touch_finger {{ SDL_TouchID touch_id; SDL_FingerID finger_id; }};
+
+static pthread_mutex_t gp_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bool key_state[VK_NR_KEYCODES];
+static bool kbd_key_state[VK_NR_KEYCODES];
+static bool vpad_vk_down[VK_NR_KEYCODES];
+static bool pad_vk_down[VK_NR_KEYCODES];
+static bool injected_vk_down[VK_NR_KEYCODES];
+static bool sdl_mouse_down[VK_NR_KEYCODES];
+static bool prev_gamepad_mouse[VK_NR_KEYCODES];
+static bool suppressed_movie_keys[VK_NR_KEYCODES];
+static bool kbd_ctrl_down = false;
+static atomic_bool touch_ctrl_skip = false;
+static atomic_bool long_press_ctrl_enabled = false;
+static bool long_touch_armed = false;
+static bool long_touch_ctrl_down = false;
+static uint64_t next_touch_press_id = 0, touch_press_id = 0;
+static struct vpad_ui_slot_state vpad_ui_slots[MAX_VPAD_SLOTS];
+static struct vpad_rt_slot_state vpad_rt_slots[MAX_VPAD_SLOTS];
+static uint32_t vpad_latch_reset_gen = 0, phys_latch_reset_gen = 0;
+static uint32_t seen_vpad_latch_reset_gen = 0, seen_phys_latch_reset_gen = 0;
+static bool pending_cursor_reset = false, pending_cursor_reset_visible = false;
+static float vpad_stick_x[2] = {{0}}, vpad_stick_y[2] = {{0}};
+static int vpad_dpad_cfg_mode = STICK_MODE_ARROWS;
+static bool vpad_dpad_dir[4] = {{0}};
+static bool gamepad_cursor_active = false, gamepad_cursor_visible = false;
+static float gamepad_cursor_norm_x = 0.5f, gamepad_cursor_norm_y = 0.5f;
+static uint32_t last_cursor_step_tick = 0, last_cursor_move_tick = 0;
+static bool vpad_cursor_btn_down = false;
+static struct pad_device_slot pad_slots[MAX_CONTROLLERS];
+static struct android_fallback_pad android_pad;
+static struct gamepad_config gp_cfg;
+static bool phys_slot_latched[NR_PAD_SLOTS], phys_slot_prev_raw[NR_PAD_SLOTS], phys_slot_movie_suppressed[NR_PAD_SLOTS];
+static bool prev_mapped_joybtn[NR_PAD_SLOTS];
+static bool prev_mapped_joyaxis_active = false, prev_raw_joyaxis_suppressed = false;
+static bool phys_pad_had_any_down = false;
+static uint32_t phys_slot_wheel_tick[NR_PAD_SLOTS];
+static uint32_t stick_wheel_tick = 0;
+static int stick_wheel_prev_dir = 0;
+static uint32_t live_status_buttons_mask = 0;
+static float live_status_axes[6] = {{0}};
+static bool movie_pad_holding = false;
+static uint32_t movie_pad_hold_start_tick = 0, movie_hold_token = 0;
+static bool movie_early_release_hint = false;
+static struct joyaxis joyaxis_state[2] = {{0}};
+static bool joybutton_state[NR_JOYBUTTON_STATES];
+static int wheel_dir = 0;
+static SDL_MouseButtonEvent deferred_synthetic_mouse_events[MAX_DEFERRED_SYNTHETIC_MOUSE_EVENTS];
+static int nr_deferred_synthetic_mouse_events = 0;
+static bool synthetic_mouse_hover_observed = false, synthetic_mouse_down_observed = false;
+static uint32_t synthetic_mouse_hover_tick = 0, synthetic_mouse_down_observed_tick = 0;
+static bool synthetic_mouse_up_observed = true, synthetic_mouse_release_pos_observed = false;
+static int synthetic_mouse_release_pos_obs_count = 0;
+static bool synthetic_mouse_release_queued_before_down_obs = false;
+static uint32_t synthetic_mouse_release_pos_tick = 0;
+static int synthetic_mouse_press_x = 0, synthetic_mouse_press_y = 0;
+static bool has_synthetic_mouse_pos = false;
+static int synthetic_mouse_x = 0, synthetic_mouse_y = 0;
+static bool synthetic_mouse_warped = false;
+static int synthetic_mouse_warp_raw_x = 0, synthetic_mouse_warp_raw_y = 0;
+static bool has_last_touch_down_pos = false;
+static SDL_Point last_touch_down_pos = {{0, 0}};
+static uint32_t last_parts_poll_timestamp = 0;
+static bool in_parts_poll = false;
+static bool mouse_down_unobserved[VK_NR_KEYCODES];
+static uint32_t mouse_down_timestamp[VK_NR_KEYCODES];
+static bool deferred_mouse_release[VK_NR_KEYCODES];
+static struct active_touch_finger active_touch_fingers[MAX_ACTIVE_TOUCH_FINGERS];
+static int nr_active_touch_fingers = 0;
+static bool single_touch_down = false, movie_touch_hold_eligible = false, suppress_touch_until_release = false;
+static bool multi_touch_active = false, two_finger_tap_candidate = false, two_finger_scrolled = false;
+static float scroll_gesture_y = -1.0f;
+
+static void fire_deferred_events(bool from_parts_poll, bool allow_press)
+{{
+    (void)from_parts_poll;
+    (void)allow_press;
+}}
+
+{input_fns}
+
+{video_fns}
+
+int main(void)
+{{
+    // 1. Fresh boot with Switch controller active: pressing A clicks at center (not 0,0).
+    pad_slots[0].active = true;
+    pad_slots[0].btn_down[PAD_SLOT_A] = true;
+    process_gamepad_frame();
+    assert(!raw_left_stick_drives_joyaxis_locked());
+    assert(has_synthetic_mouse_pos);
+    assert(key_is_down(VK_LBUTTON));
+    int mx = 0, my = 0;
+    mouse_get_pos(&mx, &my);
+    assert(mx >= 639 && mx <= 640 && my >= 359 && my <= 360);
+    pad_slots[0].btn_down[PAD_SLOT_A] = false;
+    process_gamepad_frame();
+
+    // 2. Left analog stick moves pointer & makes Switch GL cursor visible; right stick scrolls; D-pad maps to arrows.
+    pad_slots[0].axes[0] = 0.8f;
+    pad_slots[0].axes[1] = -0.6f;
+    pad_slots[0].axes[3] = -0.9f;
+    pad_slots[0].btn_down[PAD_SLOT_DPAD_UP] = true;
+    for (int f = 0; f < 5; f++) {{
+        fake_ticks += 16;
+        process_gamepad_frame();
+    }}
+    float nx = 0.0f, ny = 0.0f;
+    bool clicking = true;
+    assert(input_get_switch_cursor(&nx, &ny, &clicking));
+    assert(nx > 0.52f && ny < 0.48f && !clicking);
+    assert(wheel_dir == 1);
+    assert(key_is_down(VK_UP));
+    mouse_get_pos(&mx, &my);
+    assert(mx > 660 && my < 345);
+
+    // 3. Pressing A clicks at moved coordinates; draw_switch_cursor renders cleanly and restores GL state.
+    pad_slots[0].axes[0] = 0.0f;
+    pad_slots[0].axes[1] = 0.0f;
+    pad_slots[0].btn_down[PAD_SLOT_DPAD_UP] = false;
+    pad_slots[0].btn_down[PAD_SLOT_A] = true;
+    fake_ticks += 16;
+    process_gamepad_frame();
+    assert(key_is_down(VK_LBUTTON));
+    assert(input_get_switch_cursor(&nx, &ny, &clicking) && clicking);
+    int cx = 0, cy = 0;
+    mouse_get_pos(&cx, &cy);
+    assert(cx == mx && cy == my);
+    gl_clear_calls = 0;
+    draw_switch_cursor();
+    assert(gl_clear_calls > 10);
+    assert(!gl_scissor_enabled);
+    assert(gl_scissor_box[0] == 1 && gl_scissor_box[1] == 2 && gl_scissor_box[2] == 3 && gl_scissor_box[3] == 4);
+
+    // Corner clipping test: norm=(1.0, 1.0) must never pass negative or out-of-bounds scissor dims.
+    gamepad_cursor_norm_x = 1.0f;
+    gamepad_cursor_norm_y = 1.0f;
+    gl_clear_calls = 0;
+    draw_switch_cursor();
+    assert(gl_clear_calls >= 1);
+
+    // 4. Touch tap hides Switch cursor and updates pointer cleanly.
+    pad_slots[0].btn_down[PAD_SLOT_A] = false;
+    fake_ticks += 16;
+    process_gamepad_frame();
+    assert(!key_is_down(VK_LBUTTON));
+    SDL_MouseButtonEvent tap = {{
+        .type = SDL_MOUSEBUTTONDOWN, .which = SDL_TOUCH_MOUSEID,
+        .button = SDL_BUTTON_LEFT, .state = SDL_PRESSED, .clicks = 1,
+        .x = 300, .y = 420
+    }};
+    handle_touch_mouse_button(&tap);
+    assert(!input_get_switch_cursor(&nx, &ny, &clicking));
+    assert(!gamepad_cursor_visible);
+    mouse_get_pos(&mx, &my);
+    assert(mx == 300 && my == 420);
+
+    // 5. Virtual button A release during deferred_mouse_release must NOT jump to SDL_GetMouseState().
+    fake_sdl_mouse_x = 1150;
+    fake_sdl_mouse_y = 520;
+    nr_deferred_synthetic_mouse_events = 0;
+    synthetic_mouse_down_observed = true;
+    fake_switch_remapping = true;
+    fake_switch_mapped_buttons = 1u << CP_A;
+    fake_ticks += 16;
+    process_gamepad_frame();
+    assert(key_state[VK_LBUTTON]);
+    fake_switch_mapped_buttons = 0;
+    fake_ticks += 16;
+    process_gamepad_frame(); // enters deferred_mouse_release while unobserved
+    assert(deferred_mouse_release[VK_LBUTTON]);
+    mouse_get_pos(&mx, &my);
+    assert(mx == 300 && my == 420);
+
+    // 6. Switch per-finger reconciliation clears leaked game finger 6 even while virtual button finger 5 stays held!
+    clear_active_touch_fingers();
+    track_touch_finger_down(0, 6);
+    multi_touch_active = true;
+    fake_num_live_fingers = 1;
+    fake_live_fingers[0] = (SDL_Finger){{ .id = 5, .x = 0.9f, .y = 0.7f, .pressure = 1.0f }};
+    reconcile_stale_touch_fingers();
+    assert(nr_active_touch_fingers == 0);
+    assert(!multi_touch_active);
+
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "test_switch_cursor.c"
+            exe = Path(tmp) / "test_switch_cursor"
+            src.write_text(c_code, encoding="utf-8")
+            subprocess.run(
+                ["cc", "-std=c11", "-D__SWITCH__", "-Wall", "-Wextra", "-Werror", "-O2",
+                 str(src), "-o", str(exe), "-lm", "-lpthread"],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+
+    def test_rapid_consecutive_two_finger_right_clicks_preserved(self):
+        c_code = build_input_harness("""
+            reset_test_state();
+            // Tap #1: 2-finger tap enqueues RBUTTON press + release
+            fake_num_touch_fingers = 1;
+            sim_touch_down(300, 360);
+            sim_finger_event(1, 10, 0.3f, 0.5f, true);
+            fake_num_touch_fingers = 2;
+            sim_finger_event(1, 11, 0.7f, 0.5f, true);
+            assert(nr_deferred_synthetic_mouse_events == 0);
+            fake_ticks += 25;
+            fake_num_touch_fingers = 1;
+            sim_finger_event(1, 10, 0.3f, 0.5f, false);
+            fake_num_touch_fingers = 0;
+            sim_finger_event(1, 11, 0.7f, 0.5f, false);
+            assert(nr_deferred_synthetic_mouse_events == 2);
+            assert(deferred_synthetic_mouse_events[0].button == SDL_BUTTON_RIGHT);
+            assert(deferred_synthetic_mouse_events[0].state == SDL_PRESSED);
+            assert(deferred_synthetic_mouse_events[1].button == SDL_BUTTON_RIGHT);
+            assert(deferred_synthetic_mouse_events[1].state == SDL_RELEASED);
+
+            // Tap #2 starts 20ms later BEFORE Tap #1 finished popping:
+            // finger 1 enqueues LBUTTON press, then finger 2 cancels LBUTTON
+            // while PRESERVING Tap #1's queued RBUTTON press + release!
+            fake_ticks += 20;
+            fake_num_touch_fingers = 1;
+            sim_touch_down(320, 360);
+            sim_finger_event(1, 12, 0.3f, 0.5f, true);
+            assert(nr_deferred_synthetic_mouse_events == 3);
+            fake_num_touch_fingers = 2;
+            sim_finger_event(1, 13, 0.7f, 0.5f, true);
+            assert(nr_deferred_synthetic_mouse_events == 2);
+            assert(deferred_synthetic_mouse_events[0].button == SDL_BUTTON_RIGHT);
+            assert(deferred_synthetic_mouse_events[1].button == SDL_BUTTON_RIGHT);
+
+            // Tap #2 finishes: now BOTH right-clicks (4 events) are queued cleanly!
+            fake_ticks += 25;
+            fake_num_touch_fingers = 1;
+            sim_finger_event(1, 12, 0.3f, 0.5f, false);
+            fake_num_touch_fingers = 0;
+            sim_finger_event(1, 13, 0.7f, 0.5f, false);
+            assert(nr_deferred_synthetic_mouse_events == 4);
+            for (int i = 0; i < 4; i++) {
+                assert(deferred_synthetic_mouse_events[i].button == SDL_BUTTON_RIGHT);
+            }
+        """)
         compile_and_run(c_code)
 
 

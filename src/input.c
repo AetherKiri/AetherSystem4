@@ -48,7 +48,11 @@
 #include "debugger.h"
 #ifdef __SWITCH__
 #include "controller.h"
+#endif
+#if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 #include "hub/controller_runtime.h"
+#endif
+#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
 #include "hub/runtime_menu.h"
 #include "hub/runtime_menu_engines.h"
 #endif
@@ -168,6 +172,28 @@ static void sync_gamepad_cursor_from_window(int wx, int wy)
 	gamepad_cursor_active = false;
 	gamepad_cursor_visible = false;
 }
+
+#ifdef __SWITCH__
+static bool prev_switch_cursor_visible = false;
+static int prev_switch_cursor_x = -1;
+static int prev_switch_cursor_y = -1;
+static bool prev_switch_cursor_clicking = false;
+static bool switch_cursor_dirty = false;
+static uint32_t switch_cursor_dirty_gen = 0;
+
+bool input_get_switch_cursor(float *norm_x, float *norm_y, bool *clicking)
+{
+	if (!gamepad_cursor_visible || movie_has_active_playback())
+		return false;
+	if (norm_x)
+		*norm_x = gamepad_cursor_norm_x;
+	if (norm_y)
+		*norm_y = gamepad_cursor_norm_y;
+	if (clicking)
+		*clicking = key_state[VK_LBUTTON] || key_state[VK_RBUTTON];
+	return true;
+}
+#endif
 
 static bool movie_mode_active = false;
 static uint32_t movie_mode_seq = 0;
@@ -687,7 +713,7 @@ static bool multi_touch_active = false;
 static bool two_finger_tap_candidate = false;
 static bool two_finger_scrolled = false;
 static uint32_t two_finger_tap_start_tick = 0;
-#define TWO_FINGER_TAP_MAX_MS 300
+#define TWO_FINGER_TAP_MAX_MS 400
 
 static void clear_active_touch_fingers(void)
 {
@@ -732,6 +758,44 @@ static int track_touch_finger_up(SDL_TouchID touch_id, SDL_FingerID finger_id)
 
 static float scroll_gesture_y;
 #define SCROLL_GESTURE_SENSITIVITY 0.02f  // 2% of screen height
+#define SCROLL_GESTURE_START_THRESHOLD 0.045f  // 4.5% to start scroll without killing 2-finger tap
+
+static void reconcile_stale_touch_fingers(void)
+{
+	if (nr_active_touch_fingers == 0)
+		return;
+	int dst = 0;
+	for (int i = 0; i < nr_active_touch_fingers; i++) {
+		SDL_TouchID tid = active_touch_fingers[i].touch_id;
+		int live = SDL_GetNumTouchFingers(tid);
+		bool still_live = live > 0;
+#if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
+		if (still_live) {
+			still_live = false;
+			for (int k = 0; k < live; k++) {
+				SDL_Finger *f = SDL_GetTouchFinger(tid, k);
+				if (f && f->id == active_touch_fingers[i].finger_id) {
+					still_live = true;
+					break;
+				}
+			}
+		}
+#endif
+		if (still_live)
+			active_touch_fingers[dst++] = active_touch_fingers[i];
+	}
+	if (dst != nr_active_touch_fingers) {
+		nr_active_touch_fingers = dst;
+		if (nr_active_touch_fingers == 0) {
+			single_touch_down = false;
+			movie_touch_hold_eligible = false;
+			multi_touch_active = false;
+			two_finger_tap_candidate = false;
+			two_finger_scrolled = false;
+			scroll_gesture_y = -1.0f;
+		}
+	}
+}
 
 static enum sact_keycode sdl_to_sact_button(int button)
 {
@@ -812,7 +876,8 @@ void mouse_get_pos(int *x, int *y)
 		if (!gamepad_cursor_active && !vpad_cursor_btn_down &&
 		    nr_deferred_synthetic_mouse_events == 0 &&
 		    synthetic_mouse_down_observed &&
-		    (key_state[VK_LBUTTON] || key_state[VK_RBUTTON])) {
+		    ((key_state[VK_LBUTTON] && sdl_mouse_down[VK_LBUTTON]) ||
+		     (key_state[VK_RBUTTON] && sdl_mouse_down[VK_RBUTTON]))) {
 			if (synthetic_mouse_warped &&
 			    (wx != synthetic_mouse_warp_raw_x || wy != synthetic_mouse_warp_raw_y)) {
 				synthetic_mouse_warped = false;
@@ -1675,7 +1740,11 @@ static void close_controller_instance(SDL_JoystickID id)
 
 static bool raw_left_stick_drives_joyaxis_locked(void)
 {
+#ifdef __SWITCH__
+	return gp_cfg.initialized && gp_cfg.phys_enabled && gp_cfg.phys_left_stick_mode == STICK_MODE_JOYPAD;
+#else
 	return !gp_cfg.initialized || !gp_cfg.phys_enabled || gp_cfg.phys_left_stick_mode == STICK_MODE_JOYPAD;
+#endif
 }
 
 static void controller_axis_event(SDL_ControllerAxisEvent *e)
@@ -2192,7 +2261,7 @@ static void process_gamepad_frame(void)
 	float phys_lt = 0.0f, phys_rt = 0.0f;
 	bool has_sdl_pad = false;
 	bool has_android_pad = false;
-#ifdef __SWITCH__
+#if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 	static const int switch_slots[CP_BUTTONS] = {
 		PAD_SLOT_DPAD_UP, PAD_SLOT_DPAD_DOWN, PAD_SLOT_DPAD_LEFT, PAD_SLOT_DPAD_RIGHT,
 		PAD_SLOT_A, PAD_SLOT_B, PAD_SLOT_X, PAD_SLOT_Y,
@@ -2221,7 +2290,7 @@ static void process_gamepad_frame(void)
 		if (pad_slots[i].hat_dir[1]) raw_phys[PAD_SLOT_DPAD_DOWN] = true;
 		if (pad_slots[i].hat_dir[2]) raw_phys[PAD_SLOT_DPAD_LEFT] = true;
 		if (pad_slots[i].hat_dir[3]) raw_phys[PAD_SLOT_DPAD_RIGHT] = true;
-#ifdef __SWITCH__
+#if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 		if (use_switch_profile) {
 			if (pad_slots[i].is_game_controller) {
 				switch_physical |= switch_controls_gamecontroller(pad_slots[i].ctrl);
@@ -2299,7 +2368,7 @@ static void process_gamepad_frame(void)
 	memcpy(vddir, vpad_dpad_dir, sizeof(vddir));
 	pthread_mutex_unlock(&gp_mutex);
 
-#ifdef __SWITCH__
+#if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 	if (use_switch_profile) {
 		uint32_t mapped = switch_controls_buttons(switch_physical);
 		has_sdl_pad |= mapped != 0;
@@ -2487,12 +2556,25 @@ static void process_gamepad_frame(void)
 	} else if (has_sdl_pad && !in_movie) {
 		pad_vk_down[VK_LBUTTON] = raw_phys[PAD_SLOT_A];
 		pad_vk_down[VK_RBUTTON] = raw_phys[PAD_SLOT_B];
-		if (use_switch_profile) {
-			pad_vk_down[VK_UP] = raw_phys[PAD_SLOT_DPAD_UP];
-			pad_vk_down[VK_DOWN] = raw_phys[PAD_SLOT_DPAD_DOWN];
-			pad_vk_down[VK_LEFT] = raw_phys[PAD_SLOT_DPAD_LEFT];
-			pad_vk_down[VK_RIGHT] = raw_phys[PAD_SLOT_DPAD_RIGHT];
+		pad_vk_down[VK_UP] = raw_phys[PAD_SLOT_DPAD_UP];
+		pad_vk_down[VK_DOWN] = raw_phys[PAD_SLOT_DPAD_DOWN];
+		pad_vk_down[VK_LEFT] = raw_phys[PAD_SLOT_DPAD_LEFT];
+		pad_vk_down[VK_RIGHT] = raw_phys[PAD_SLOT_DPAD_RIGHT];
+		if (pad_vk_down[VK_LBUTTON] || pad_vk_down[VK_RBUTTON]) {
+			if ((!has_synthetic_mouse_pos || gamepad_cursor_active) &&
+			    sdl.viewport.w > 0 && sdl.viewport.h > 0) {
+				synthetic_mouse_x = sdl.viewport.x + (int)(gamepad_cursor_norm_x * max(1, sdl.viewport.w - 1));
+				synthetic_mouse_y = sdl.viewport.y + (int)(gamepad_cursor_norm_y * max(1, sdl.viewport.h - 1));
+				has_synthetic_mouse_pos = true;
+				synthetic_mouse_warped = false;
+			}
+			if (gamepad_cursor_visible)
+				last_cursor_move_tick = now;
 		}
+		apply_directional_stick(STICK_MODE_MOUSE, phys_lx, phys_ly, cfg.deadzone,
+				now, pad_vk_down, &mouse_vx, &mouse_vy, &joy_vx, &joy_vy, &has_joy_stick_source);
+		apply_directional_stick(STICK_MODE_WHEEL, phys_rx, phys_ry, cfg.deadzone,
+				now, pad_vk_down, &mouse_vx, &mouse_vy, &joy_vx, &joy_vy, &has_joy_stick_source);
 #endif
 	} else if (!has_sdl_pad && has_android_pad && !in_movie) {
 		// Native Android fallback controller pass-through to SACT joypad when custom mapping is disabled
@@ -2517,7 +2599,11 @@ static void process_gamepad_frame(void)
 	}
 
 	// Update joyaxis_state for STICK_MODE_JOYPAD sticks/D-Pads and reset cleanly to 0 on release.
+#ifdef __SWITCH__
+	bool suppress_raw_joyaxis = !cfg.phys_enabled || cfg.phys_left_stick_mode != STICK_MODE_JOYPAD;
+#else
 	bool suppress_raw_joyaxis = cfg.phys_enabled && cfg.phys_left_stick_mode != STICK_MODE_JOYPAD;
+#endif
 	if (suppress_raw_joyaxis && !prev_raw_joyaxis_suppressed && !has_joy_stick_source) {
 		joyaxis_update(JOYAXIS_X, 0);
 		joyaxis_update(JOYAXIS_Y, 0);
@@ -2692,6 +2778,14 @@ void input_end_session(void)
 
 	gamepad_cursor_active = false;
 	gamepad_cursor_visible = false;
+#ifdef __SWITCH__
+	prev_switch_cursor_visible = false;
+	prev_switch_cursor_x = -1;
+	prev_switch_cursor_y = -1;
+	prev_switch_cursor_clicking = false;
+	switch_cursor_dirty = false;
+	switch_cursor_dirty_gen = 0;
+#endif
 	mouse_focus = true;
 	keyboard_focus = true;
 
@@ -3206,6 +3300,8 @@ static void handle_touch_mouse_button(SDL_MouseButtonEvent *btn)
 		has_last_touch_down_pos = false;
 		return;
 	}
+	if (multi_touch_active && btn->state == SDL_PRESSED)
+		reconcile_stale_touch_fingers();
 	if (multi_touch_active) {
 		has_last_touch_down_pos = false;
 		return;
@@ -3226,6 +3322,7 @@ static void handle_touch_mouse_button(SDL_MouseButtonEvent *btn)
 			}
 			has_last_touch_down_pos = false;
 		}
+		sync_gamepad_cursor_norm_from_window(btn->x, btn->y);
 		if (nr_deferred_synthetic_mouse_events == 0 &&
 		    !key_state[VK_LBUTTON] && !key_state[VK_RBUTTON]) {
 			return;
@@ -3248,21 +3345,28 @@ static void handle_touch_finger_event(const SDL_TouchFingerEvent *tfinger, bool 
 			}
 			release_long_touch_ctrl();
 			touch_press_id = 0;
-			// Multi-touch gesture: cancel single-finger mouse state and
-			// track 2-finger tap (right-click) vs 2-finger scroll.
+			// Multi-touch gesture: cancel single-finger left-click state and
+			// track 2-finger tap (right-click) vs 2-finger scroll, while
+			// preserving any already-queued right-click from a previous rapid tap.
 			multi_touch_active = true;
 			key_state[VK_LBUTTON] = false;
-			key_state[VK_RBUTTON] = false;
 			sdl_mouse_down[VK_LBUTTON] = false;
-			sdl_mouse_down[VK_RBUTTON] = false;
-			nr_deferred_synthetic_mouse_events = 0;
-			synthetic_mouse_hover_observed = false;
-			synthetic_mouse_down_observed = false;
-			synthetic_mouse_up_observed = true;
-			synthetic_mouse_release_pos_observed = false;
-			synthetic_mouse_release_pos_obs_count = 0;
-			synthetic_mouse_release_queued_before_down_obs = false;
-			synthetic_mouse_warped = false;
+			int kept_deferred = 0;
+			for (int i = 0; i < nr_deferred_synthetic_mouse_events; i++) {
+				if (deferred_synthetic_mouse_events[i].button != SDL_BUTTON_LEFT) {
+					deferred_synthetic_mouse_events[kept_deferred++] = deferred_synthetic_mouse_events[i];
+				}
+			}
+			nr_deferred_synthetic_mouse_events = kept_deferred;
+			if (nr_deferred_synthetic_mouse_events == 0) {
+				synthetic_mouse_hover_observed = false;
+				synthetic_mouse_down_observed = false;
+				synthetic_mouse_up_observed = true;
+				synthetic_mouse_release_pos_observed = false;
+				synthetic_mouse_release_pos_obs_count = 0;
+				synthetic_mouse_release_queued_before_down_obs = false;
+				synthetic_mouse_warped = false;
+			}
 			has_last_touch_down_pos = false;
 			scroll_gesture_y = -1.0f;
 			if (num_fingers == 2) {
@@ -3406,7 +3510,7 @@ void handle_window_events(void)
 
 void handle_events(void)
 {
-#ifdef __SWITCH__
+#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
 	// Keep the video clock running normally; do not park the VM in a modal
 	// while a movie is using the game's input/render loop.
 	if (!movie_has_active_playback() && switch_menu4_poll()) {
@@ -3447,12 +3551,12 @@ void handle_events(void)
 
 	bool did_swap = false;
 	bool returned_foreground = false;
-#ifdef __SWITCH__
+#if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 	bool redraw_switch_controls = false;
 #endif
 	SDL_Event e;
 	while (SDL_PollEvent(&e)) {
-#ifdef __SWITCH__
+#if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 		if (switch_controls_gl_touch_event(&e, sdl.window, &redraw_switch_controls))
 			continue;
 #endif
@@ -3574,7 +3678,10 @@ void handle_events(void)
 		case SDL_FINGERMOTION:
 			if ((long_touch_armed || long_touch_ctrl_down) &&
 			    e.tfinger.fingerId == single_touch_finger_id &&
-			    !SDL_PointInFRect(&(SDL_FPoint){ e.tfinger.x, e.tfinger.y }, &long_touch_finger_rect)) {
+			    !(e.tfinger.x >= long_touch_finger_rect.x &&
+			      e.tfinger.x < long_touch_finger_rect.x + long_touch_finger_rect.w &&
+			      e.tfinger.y >= long_touch_finger_rect.y &&
+			      e.tfinger.y < long_touch_finger_rect.y + long_touch_finger_rect.h)) {
 				release_long_touch_ctrl();
 			}
 			if (single_touch_down && e.tfinger.fingerId == single_touch_finger_id && movie_touch_hold_eligible) {
@@ -3594,7 +3701,8 @@ void handle_events(void)
 				if (scroll_gesture_y < 0.0f)
 					scroll_gesture_y = e.mgesture.y;
 				float dy = scroll_gesture_y - e.mgesture.y;
-				if (dy * dy > SCROLL_GESTURE_SENSITIVITY * SCROLL_GESTURE_SENSITIVITY) {
+				float threshold = two_finger_scrolled ? SCROLL_GESTURE_SENSITIVITY : SCROLL_GESTURE_START_THRESHOLD;
+				if (dy * dy > threshold * threshold) {
 					wheel_dir = dy < 0 ? 1 : -1;  // Swipe up to scroll down.
 					scroll_gesture_y = e.mgesture.y;
 					two_finger_scrolled = true;
@@ -3664,14 +3772,49 @@ void handle_events(void)
 			break;
 		}
 	}
-#ifdef __SWITCH__
+#if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 	if (redraw_switch_controls) {
 		gfx_swap();
 		did_swap = true;
 	}
 #endif
 	finish_event_drain(did_swap, returned_foreground);
+	reconcile_stale_touch_fingers();
 	process_gamepad_frame();
+#ifdef __SWITCH__
+	{
+		float cx = 0.0f, cy = 0.0f;
+		bool clicking = false;
+		bool visible = input_get_switch_cursor(&cx, &cy, &clicking);
+		int px = visible && sdl.viewport.w > 0
+			? sdl.viewport.x + (int)(cx * max(1, sdl.viewport.w - 1)) : -1;
+		int py = visible && sdl.viewport.h > 0
+			? sdl.viewport.y + (int)(cy * max(1, sdl.viewport.h - 1)) : -1;
+		bool changed = (visible != prev_switch_cursor_visible) ||
+			(visible && (px != prev_switch_cursor_x || py != prev_switch_cursor_y ||
+			             clicking != prev_switch_cursor_clicking));
+		prev_switch_cursor_visible = visible;
+		prev_switch_cursor_x = px;
+		prev_switch_cursor_y = py;
+		prev_switch_cursor_clicking = clicking;
+		uint32_t swap_gen = gfx_switch_swap_generation();
+		if (changed) {
+			switch_cursor_dirty = true;
+			switch_cursor_dirty_gen = swap_gen;
+		} else if (switch_cursor_dirty && swap_gen != switch_cursor_dirty_gen) {
+			switch_cursor_dirty = false;
+		}
+		if (switch_cursor_dirty && !did_swap && !scene_is_dirty &&
+		    !movie_has_active_playback()) {
+			uint32_t last_scene_swap = gfx_switch_last_scene_swap_tick();
+			if (!last_scene_swap || (SDL_GetTicks() - last_scene_swap) >= 32) {
+				gfx_switch_present_cursor();
+				switch_cursor_dirty = false;
+				did_swap = true;
+			}
+		}
+	}
+#endif
 	update_movie_skip_state();
 	update_long_touch_ctrl();
 	if (movie_has_active_playback()) {

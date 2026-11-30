@@ -752,6 +752,32 @@ static void flat_build_lib_index_cache(struct parts_flat_asset *a)
 	free(buckets);
 }
 
+static bool flat_asset_detect_origin_centered(const struct flat *fl, const int *root_timeline_lib_idx)
+{
+	if (!fl || fl->hdr.width <= 0 || fl->hdr.height <= 0)
+		return false;
+	int nr_graphic = 0;
+	int nr_cg = 0;
+	for (size_t i = 0; i < fl->nr_timelines; i++) {
+		const struct flat_timeline *tl = &fl->timelines[i];
+		if (tl->type != FLAT_TIMELINE_GRAPHIC)
+			continue;
+		if (parts_flat_key_count(tl, 0) == 0)
+			return false;
+		const struct flat_key_data_graphic *k = parts_flat_key(tl, 0, 0);
+		if (!k || k->align != 5 || fabsf(k->pos_x) >= 1.0f || fabsf(k->pos_y) >= 1.0f)
+			return false;
+		int lib_idx = root_timeline_lib_idx ? root_timeline_lib_idx[i] : -1;
+		if (lib_idx >= 0 && (size_t)lib_idx < fl->nr_libraries) {
+			enum flat_library_type ltype = fl->libraries[lib_idx].type;
+			if (ltype == FLAT_LIB_CG || ltype == FLAT_LIB_STOP_MOTION)
+				nr_cg++;
+		}
+		nr_graphic++;
+	}
+	return nr_graphic > 0 && nr_cg > 0;
+}
+
 static struct parts_flat_asset *flat_asset_load(struct string *filename)
 {
 	size_t len = (size_t)filename->size;
@@ -839,9 +865,15 @@ static struct parts_flat_asset *flat_asset_load(struct string *filename)
 	}
 	a->width = max(0, w);
 	a->height = max(0, h);
+	a->origin_centered = flat_asset_detect_origin_centered(fl, a->root_timeline_lib_idx);
 
 	archive_free_data(dfile);
 	return a;
+}
+
+bool parts_flat_is_origin_centered(const struct parts_flat *f)
+{
+	return f && f->asset && f->asset->origin_centered;
 }
 
 static struct parts_flat_asset *flat_asset_acquire(struct string *filename)

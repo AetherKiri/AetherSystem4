@@ -443,6 +443,7 @@ struct parts_flat_asset {
 	int end_frame;
 	int width;
 	int height;
+	bool origin_centered;
 	struct parts_flat_asset *prev;
 	struct parts_flat_asset *next;
 };
@@ -945,6 +946,7 @@ bool parts_flash_seek(struct parts_flash *f, int frame);
 void parts_flat_free(struct parts_flat *f);
 void parts_flat_cache_clear(void);
 bool parts_flat_load(struct parts *parts, struct parts_flat *f, struct string *filename);
+bool parts_flat_is_origin_centered(const struct parts_flat *f);
 void parts_flat_recover_widget_skin(struct parts_flat *f, bool suspended);
 bool parts_flat_update(struct parts_flat *f, int passed_time);
 struct flat_layer_state *parts_flat_layer_state_new(size_t nr_timelines);
