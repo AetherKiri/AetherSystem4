@@ -13,7 +13,6 @@ void xsystem4_vm_shutdown(void);
 void xsystem4_libraries_destroy(void);
 void asset_manager_fini(void);
 void audio_end_session(void);
-void mixer_fini(void);
 void gfx_font_fini(void);
 void input_reset(void);
 
