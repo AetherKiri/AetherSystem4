@@ -1080,9 +1080,10 @@ void mixer_init(void)
 {
 #ifdef XSYSTEM4_EMBEDDED
 	if (!embedded_audio_initialized) {
-#ifdef __ANDROID__
-		// Godot owns the Activity and doesn't run SDL_main or SDL's Java audio bridge.
+		// The host owns the process entry point and does not run SDL_main.
 		SDL_SetMainReady();
+#ifdef __ANDROID__
+		// Godot's Activity does not provide SDL's Java audio bridge.
 		SDL_SetHintWithPriority(SDL_HINT_AUDIODRIVER, "openslES", SDL_HINT_OVERRIDE);
 #endif
 		if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
