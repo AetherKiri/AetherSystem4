@@ -4,6 +4,9 @@ xsystem4
 xsystem4 is an implementation of AliceSoft's System 4 game engine for unix-like
 operating systems.
 
+The Aether fork includes the xsystem4 and bundled libsys4 changes through
+[TomorrowX6/AliceHub 09d9486](https://github.com/TomorrowX6/AliceHub/tree/09d9486435ff2ae45e380129f5325eb934cc19f6/xsystem4).
+
 Compatiblity
 ------------
 

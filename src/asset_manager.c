@@ -81,6 +81,7 @@ struct asset_manager_ald {
 	struct afa_archive **cg_overlays;
 	size_t nr_cg_overlays;
 	struct archive *loose_cg_override;
+	bool loose_cg_guard_ui_dims;
 };
 
 enum afa_archive_priority {
@@ -364,13 +365,34 @@ struct archive_data *asset_get_by_name(enum asset_type type, const char *name, i
 
 static void localize_sengoku_skip_cg(int id, const struct archive_data *data, struct cg *cg)
 {
-	// CG 10005 contains three 36x20 frames of the Japanese skip button.
-	// Match the original graphic, not just its ID, so translated and modded art wins.
+	// CG 10005 contains three 36x20 frames of the Japanese skip button ("早送り").
+	// Match the exact original graphic (vanilla GA.ald or Dai Sengoku GM.ald),
+	// not just its ID, so translated and modded art always wins.
 	if (id != 10005 || !sys4_text_is_gbk
-			|| data->size != 3451 || crc32(0, data->data, data->size) != 0xdd729ed3
 			|| !cg || !cg->pixels || cg->type != ALCG_QNT
 			|| cg->metrics.w != 108 || cg->metrics.h != 20)
 		return;
+
+	static const uint8_t vanilla_bg[] = { 226, 194, 180 };
+	static const uint8_t vanilla_ink[][3] = {
+		{ 177, 103, 68 }, { 206, 158, 135 }, { 177, 103, 68 }
+	};
+	static const uint8_t dsr_bg[] = { 215, 191, 197 };
+	static const uint8_t dsr_ink[][3] = {
+		{ 144, 81, 97 }, { 186, 148, 157 }, { 144, 81, 97 }
+	};
+
+	const uint8_t *background = NULL;
+	const uint8_t (*ink)[3] = NULL;
+	if (data->size == 3451 && crc32(0, data->data, data->size) == 0xdd729ed3) {
+		background = vanilla_bg;
+		ink = vanilla_ink;
+	} else if (data->size == 3473 && crc32(0, data->data, data->size) == 0x163882dc) {
+		background = dsr_bg;
+		ink = dsr_ink;
+	} else {
+		return;
+	}
 
 	// 快进 rasterized from HanaMinA, with two bits of coverage per pixel.
 	static const uint64_t label[] = {
@@ -379,8 +401,6 @@ static void localize_sengoku_skip_cg(int id, const struct archive_data *data, st
 		0x070c280007c070, 0x070a28001dd070, 0x07027d00747470, 0x6aabd782d01d70,
 		0x7ffe02814002a0,
 	};
-	static const uint8_t background[] = { 226, 194, 180 };
-	static const uint8_t ink[][3] = { { 177, 103, 68 }, { 206, 158, 135 }, { 177, 103, 68 } };
 	uint8_t *pixels = cg->pixels;
 	for (int frame = 0; frame < 3; frame++) {
 		int left = 36 * frame + 2 + (frame == 2);
@@ -597,7 +617,594 @@ static struct archive_ops loose_cg_archive_ops = {
 	.free = loose_cg_free,
 };
 
-static struct archive *loose_cg_open_dir(const char *dir_path)
+#define DAISENGOKU_UI_CG_ID_MIN 10001
+#define DAISENGOKU_UI_CG_ID_MAX 10711
+#define NSPIC_JOURNAL_MAX_BYTES (16u * 1024u * 1024u)
+
+enum loose_cg_filter_mode {
+	LOOSE_CG_FILTER_NONE = 0,
+	LOOSE_CG_FILTER_DAISENGOKU_NSPIC,
+	LOOSE_CG_FILTER_VANILLA_WITH_DSR_JOURNAL,
+};
+
+struct nspic_mod_journal {
+	bool found;
+	bool has_daisengoku;
+	bool has_nspic_entry;
+	struct hash_table *nspic_added;
+	struct hash_table *nspic_overwritten;
+};
+
+static const char *path_basename_const(const char *path)
+{
+	if (!path)
+		return "";
+	const char *base = path;
+	for (const char *p = path; *p; p++) {
+		if (*p == '/' || *p == '\\')
+			base = p + 1;
+	}
+	return base;
+}
+
+static bool path_is_daisengoku_save_dir(const char *path)
+{
+	if (!path || !path[0])
+		return false;
+	size_t len = strlen(path);
+	while (len > 0 && (path[len - 1] == '/' || path[len - 1] == '\\'))
+		len--;
+	if (len == 0)
+		return false;
+	size_t start = len;
+	while (start > 0 && path[start - 1] != '/' && path[start - 1] != '\\')
+		start--;
+	size_t base_len = len - start;
+	const char *base = path + start;
+	if (base_len == 11 && !strncasecmp(base, "SaveDataDSR", 11))
+		return true;
+	if (base_len > 13 && !strncasecmp(base + base_len - 13, "__SaveDataDSR", 13))
+		return true;
+	return false;
+}
+
+static bool is_daisengoku_compat_base_nspic_id(int id)
+{
+	// Exact 38 base Sengoku Rance CN NSPic/*.QNT IDs that are byte-identical
+	// in the official Dai Sengoku Rance CN distribution (大战国兰斯汉化版),
+	// including skip/auto/config/back/quit buttons (cg10004..cg10006, cg10082,
+	// cg10083) where GM.ald still contains Japanese graphics.
+	static const int ids[] = {
+		10001, 10002, 10003, 10004, 10005, 10006, 10051, 10052, 10071, 10082,
+		10083, 10090, 10094, 10095, 10096, 10098, 10105, 10107, 10108, 10109,
+		10110, 10119, 10130, 10131, 10138, 10139, 10151, 10155, 10156, 10157,
+		10175, 10199, 10278, 10280, 10295, 10371, 10374, 10381,
+	};
+	size_t lo = 0;
+	size_t hi = sizeof(ids) / sizeof(ids[0]);
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		if (ids[mid] == id)
+			return true;
+		if (ids[mid] < id)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return false;
+}
+
+static bool is_daisengoku_gm_ald_name(const char *base)
+{
+	if (!base || !base[0])
+		return false;
+	static const char * const names[] = {
+		"DaiSengokuGM.ald",
+		"愴崙儔儞僗GM.ald",
+		"戦国ランスGM.ald",
+		"战国兰斯GM.ald",
+		"SengokuRanceGM.ald",
+		"Rance7GM.ald",
+		"AliceCNGM.ald",
+	};
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		if (!strcasecmp(base, names[i]))
+			return true;
+	}
+	return false;
+}
+
+static bool has_daisengoku_cg_ald(char **files, int count, bool has_base_sengoku_files)
+{
+	for (int i = 0; i < count; i++) {
+		if (!files[i])
+			continue;
+		const char *base = path_basename_const(files[i]);
+		if (!strncasecmp(base, "DaiSengoku", 10) || is_daisengoku_gm_ald_name(base))
+			return true;
+		size_t len = strlen(base);
+		if (has_base_sengoku_files && config.view_width == 1280 && config.view_height == 720 &&
+				len > 6 && !strcasecmp(base + len - 6, "GM.ald"))
+			return true;
+	}
+	return false;
+}
+
+static bool is_base_sengoku_file(const char *name)
+{
+	if (!name || !name[0])
+		return false;
+	static const char * const markers[] = {
+		"AliceCN.ain",
+		"Rance7.ain",
+		"SengokuRance.ain",
+		"愴崙儔儞僗.ain",
+		"愴崙儔儞僗GA.ald",
+		"戦国ランス.ain",
+		"戦国ランスGA.ald",
+		"战国兰斯.ain",
+		"战国兰斯GA.ald",
+	};
+	for (size_t i = 0; i < sizeof(markers) / sizeof(markers[0]); i++) {
+		if (!strcasecmp(name, markers[i]))
+			return true;
+	}
+	return false;
+}
+
+static bool is_uppercase_qnt_ext(const char *filename)
+{
+	const char *dot = filename ? strrchr(filename, '.') : NULL;
+	return dot && strcmp(dot + 1, "QNT") == 0;
+}
+
+static char *ascii_tolower_buf(const char *src, size_t len, char *stack_buf, size_t stack_cap)
+{
+	char *dst = (len + 1 <= stack_cap) ? stack_buf : xmalloc(len + 1);
+	for (size_t i = 0; i < len; i++)
+		dst[i] = (char)tolower((unsigned char)src[i]);
+	dst[len] = '\0';
+	return dst;
+}
+
+static void nspic_journal_free(struct nspic_mod_journal *j)
+{
+	if (!j)
+		return;
+	if (j->nspic_added)
+		ht_free(j->nspic_added);
+	if (j->nspic_overwritten)
+		ht_free(j->nspic_overwritten);
+	memset(j, 0, sizeof(*j));
+}
+
+static void nspic_journal_add_entry(struct nspic_mod_journal *j, const char *raw_path, bool is_overwritten)
+{
+	if (!raw_path)
+		return;
+	while (*raw_path == ' ' || *raw_path == '\t' || *raw_path == '\r' || *raw_path == '\n')
+		raw_path++;
+	size_t len = strlen(raw_path);
+	while (len > 0 && (raw_path[len - 1] == ' ' || raw_path[len - 1] == '\t' ||
+			raw_path[len - 1] == '\r' || raw_path[len - 1] == '\n'))
+		len--;
+	if (len == 0)
+		return;
+
+	char stack_norm[512];
+	char *norm = (len + 1 <= sizeof(stack_norm)) ? stack_norm : xmalloc(len + 1);
+	for (size_t i = 0; i < len; i++)
+		norm[i] = (raw_path[i] == '\\') ? '/' : raw_path[i];
+	norm[len] = '\0';
+
+	const char *p = norm;
+	while ((p[0] == '.' && p[1] == '/') || p[0] == '/')
+		p += (p[0] == '.') ? 2 : 1;
+
+	size_t plen = strlen(p);
+	if (!strchr(p, '/')) {
+		if (!strcasecmp(p, "DaiSengoku.ain") ||
+				is_daisengoku_gm_ald_name(p) ||
+				(!strncasecmp(p, "DaiSengoku", 10) && plen >= 14 &&
+				 !strcasecmp(p + plen - 4, ".ald"))) {
+			j->has_daisengoku = true;
+		}
+	} else if (!strncasecmp(p, "NSPicDSR/", 9)) {
+		j->has_daisengoku = true;
+	} else if (!strncasecmp(p, "NSPic/", 6)) {
+		const char *leaf = p + 6;
+		if (*leaf && !strchr(leaf, '/')) {
+			size_t leaf_len = strlen(leaf);
+			bool is_bak = (leaf_len >= 12 && !strcasecmp(leaf + leaf_len - 12, ".vanilla.bak")) ||
+				(leaf_len >= 16 && !strcasecmp(leaf + leaf_len - 16, ".vanilla.bak.tmp"));
+			if (!is_bak) {
+				j->has_nspic_entry = true;
+				char lower_buf[256];
+				char *lower = ascii_tolower_buf(leaf, leaf_len, lower_buf, sizeof(lower_buf));
+				struct hash_table **target = is_overwritten ? &j->nspic_overwritten : &j->nspic_added;
+				if (!*target)
+					*target = ht_create(128);
+				struct ht_slot *slot = ht_put(*target, lower, NULL);
+				slot->value = (void *)1;
+				if (lower != lower_buf)
+					free(lower);
+			}
+		}
+	}
+
+	if (norm != stack_norm)
+		free(norm);
+}
+
+static void nspic_journal_load_text(struct nspic_mod_journal *j, const char *path)
+{
+	ustat st;
+	if (stat_utf8(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+			(uint64_t)st.st_size > NSPIC_JOURNAL_MAX_BYTES)
+		return;
+	size_t size = 0;
+	uint8_t *buf = file_read(path, &size);
+	if (!buf)
+		return;
+	j->found = true;
+	const char *p = (const char *)buf;
+	const char *end = p + size;
+	if (size >= 3 && (unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF)
+		p += 3;
+	while (p < end) {
+		const char *nl = memchr(p, '\n', (size_t)(end - p));
+		size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+		if (line_len > 0) {
+			char line_buf[512];
+			char *line = (line_len + 1 <= sizeof(line_buf)) ? line_buf : xmalloc(line_len + 1);
+			memcpy(line, p, line_len);
+			line[line_len] = '\0';
+			nspic_journal_add_entry(j, line, false);
+			if (line != line_buf)
+				free(line);
+		}
+		if (!nl)
+			break;
+		p = nl + 1;
+	}
+	free(buf);
+}
+
+static const char *json_skip_ws(const char *p, const char *end)
+{
+	while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+		p++;
+	return p;
+}
+
+static bool json_parse_hex4(const char *p, const char *end, uint32_t *out)
+{
+	if (end - p < 4)
+		return false;
+	uint32_t v = 0;
+	for (int i = 0; i < 4; i++) {
+		unsigned char c = (unsigned char)p[i];
+		uint32_t d;
+		if (c >= '0' && c <= '9')
+			d = (uint32_t)(c - '0');
+		else if (c >= 'a' && c <= 'f')
+			d = (uint32_t)(c - 'a' + 10);
+		else if (c >= 'A' && c <= 'F')
+			d = (uint32_t)(c - 'A' + 10);
+		else
+			return false;
+		v = (v << 4) | d;
+	}
+	*out = v;
+	return true;
+}
+
+static void json_append_utf8(char *out, size_t *pos, size_t cap, uint32_t cp)
+{
+	if (!out || cap == 0)
+		return;
+	char tmp[4];
+	size_t n = 0;
+	if (cp <= 0x7Fu) {
+		tmp[n++] = (char)cp;
+	} else if (cp <= 0x7FFu) {
+		tmp[n++] = (char)(0xC0u | (cp >> 6));
+		tmp[n++] = (char)(0x80u | (cp & 0x3Fu));
+	} else if (cp <= 0xFFFFu) {
+		tmp[n++] = (char)(0xE0u | (cp >> 12));
+		tmp[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+		tmp[n++] = (char)(0x80u | (cp & 0x3Fu));
+	} else if (cp <= 0x10FFFFu) {
+		tmp[n++] = (char)(0xF0u | (cp >> 18));
+		tmp[n++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+		tmp[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+		tmp[n++] = (char)(0x80u | (cp & 0x3Fu));
+	}
+	if (*pos + n < cap) {
+		memcpy(out + *pos, tmp, n);
+		*pos += n;
+	}
+}
+
+static bool json_parse_string(const char **pp, const char *end, char *out, size_t out_cap)
+{
+	const char *p = *pp;
+	if (p >= end || *p != '"')
+		return false;
+	p++;
+	size_t pos = 0;
+	while (p < end) {
+		unsigned char c = (unsigned char)*p++;
+		if (c == '"') {
+			if (out && out_cap > 0)
+				out[pos < out_cap ? pos : out_cap - 1] = '\0';
+			*pp = p;
+			return true;
+		}
+		if (c == '\\') {
+			if (p >= end)
+				return false;
+			char esc = *p++;
+			switch (esc) {
+			case '"':  json_append_utf8(out, &pos, out_cap, '"');  break;
+			case '\\': json_append_utf8(out, &pos, out_cap, '\\'); break;
+			case '/':  json_append_utf8(out, &pos, out_cap, '/');  break;
+			case 'b':  json_append_utf8(out, &pos, out_cap, '\b'); break;
+			case 'f':  json_append_utf8(out, &pos, out_cap, '\f'); break;
+			case 'n':  json_append_utf8(out, &pos, out_cap, '\n'); break;
+			case 'r':  json_append_utf8(out, &pos, out_cap, '\r'); break;
+			case 't':  json_append_utf8(out, &pos, out_cap, '\t'); break;
+			case 'u': {
+				uint32_t cp = 0;
+				if (!json_parse_hex4(p, end, &cp))
+					return false;
+				p += 4;
+				if (cp >= 0xD800u && cp <= 0xDBFFu && end - p >= 6 &&
+						p[0] == '\\' && p[1] == 'u') {
+					uint32_t lo = 0;
+					if (json_parse_hex4(p + 2, end, &lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+						cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+						p += 6;
+					}
+				}
+				json_append_utf8(out, &pos, out_cap, cp);
+				break;
+			}
+			default:
+				return false;
+			}
+		} else {
+			if (out && out_cap > 0 && pos + 1 < out_cap)
+				out[pos++] = (char)c;
+		}
+	}
+	return false;
+}
+
+static bool json_skip_value(const char **pp, const char *end, int depth)
+{
+	if (depth > 32)
+		return false;
+	const char *p = json_skip_ws(*pp, end);
+	if (p >= end)
+		return false;
+	if (*p == '"') {
+		if (!json_parse_string(&p, end, NULL, 0))
+			return false;
+		*pp = p;
+		return true;
+	}
+	if (*p == '{') {
+		p = json_skip_ws(p + 1, end);
+		if (p < end && *p == '}') {
+			*pp = p + 1;
+			return true;
+		}
+		for (;;) {
+			if (!json_parse_string(&p, end, NULL, 0))
+				return false;
+			p = json_skip_ws(p, end);
+			if (p >= end || *p != ':')
+				return false;
+			p++;
+			if (!json_skip_value(&p, end, depth + 1))
+				return false;
+			p = json_skip_ws(p, end);
+			if (p >= end)
+				return false;
+			if (*p == '}') {
+				*pp = p + 1;
+				return true;
+			}
+			if (*p != ',')
+				return false;
+			p = json_skip_ws(p + 1, end);
+		}
+	}
+	if (*p == '[') {
+		p = json_skip_ws(p + 1, end);
+		if (p < end && *p == ']') {
+			*pp = p + 1;
+			return true;
+		}
+		for (;;) {
+			if (!json_skip_value(&p, end, depth + 1))
+				return false;
+			p = json_skip_ws(p, end);
+			if (p >= end)
+				return false;
+			if (*p == ']') {
+				*pp = p + 1;
+				return true;
+			}
+			if (*p != ',')
+				return false;
+			p++;
+		}
+	}
+	if (end - p >= 4 && !memcmp(p, "true", 4)) {
+		*pp = p + 4;
+		return true;
+	}
+	if (end - p >= 5 && !memcmp(p, "false", 5)) {
+		*pp = p + 5;
+		return true;
+	}
+	if (end - p >= 4 && !memcmp(p, "null", 4)) {
+		*pp = p + 4;
+		return true;
+	}
+	if (*p == '-' || (*p >= '0' && *p <= '9')) {
+		p++;
+		while (p < end && ((*p >= '0' && *p <= '9') || *p == '.' || *p == 'e' || *p == 'E' || *p == '+' || *p == '-'))
+			p++;
+		*pp = p;
+		return true;
+	}
+	return false;
+}
+
+static bool nspic_journal_parse_switch_files_array(struct nspic_mod_journal *j, const char **pp, const char *end)
+{
+	const char *p = json_skip_ws(*pp, end);
+	if (p >= end || *p != '[')
+		return false;
+	p = json_skip_ws(p + 1, end);
+	if (p < end && *p == ']') {
+		*pp = p + 1;
+		return true;
+	}
+	for (;;) {
+		p = json_skip_ws(p, end);
+		if (p >= end)
+			return false;
+		if (*p == '{') {
+			char entry_path[PATH_MAX] = {0};
+			bool has_original = false;
+			bool is_original = false;
+			p = json_skip_ws(p + 1, end);
+			if (p < end && *p == '}') {
+				p++;
+			} else {
+				for (;;) {
+					char key[64] = {0};
+					if (!json_parse_string(&p, end, key, sizeof(key)))
+						return false;
+					p = json_skip_ws(p, end);
+					if (p >= end || *p != ':')
+						return false;
+					p = json_skip_ws(p + 1, end);
+					if (!strcmp(key, "path") && p < end && *p == '"') {
+						if (!json_parse_string(&p, end, entry_path, sizeof(entry_path)))
+							return false;
+					} else if (!strcmp(key, "original") && end - p >= 4 && !memcmp(p, "true", 4)) {
+						has_original = true;
+						is_original = true;
+						p += 4;
+					} else if (!strcmp(key, "original") && end - p >= 5 && !memcmp(p, "false", 5)) {
+						has_original = true;
+						is_original = false;
+						p += 5;
+					} else {
+						if (!json_skip_value(&p, end, 2))
+							return false;
+					}
+					p = json_skip_ws(p, end);
+					if (p >= end)
+						return false;
+					if (*p == '}') {
+						p++;
+						break;
+					}
+					if (*p != ',')
+						return false;
+					p = json_skip_ws(p + 1, end);
+				}
+			}
+			if (entry_path[0])
+				nspic_journal_add_entry(j, entry_path, has_original && is_original);
+		} else {
+			if (!json_skip_value(&p, end, 1))
+				return false;
+		}
+		p = json_skip_ws(p, end);
+		if (p >= end)
+			return false;
+		if (*p == ']') {
+			*pp = p + 1;
+			return true;
+		}
+		if (*p != ',')
+			return false;
+		p++;
+	}
+}
+
+static void nspic_journal_load_switch_json(struct nspic_mod_journal *j, const char *path)
+{
+	ustat st;
+	if (stat_utf8(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+			(uint64_t)st.st_size > NSPIC_JOURNAL_MAX_BYTES)
+		return;
+	size_t size = 0;
+	uint8_t *buf = file_read(path, &size);
+	if (!buf)
+		return;
+	const char *p = (const char *)buf;
+	const char *end = p + size;
+	if (size >= 3 && (unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF)
+		p += 3;
+	p = json_skip_ws(p, end);
+	if (p < end && *p == '{') {
+		p = json_skip_ws(p + 1, end);
+		bool parsed_files = false;
+		if (p < end && *p != '}') {
+			for (;;) {
+				char key[64] = {0};
+				if (!json_parse_string(&p, end, key, sizeof(key)))
+					break;
+				p = json_skip_ws(p, end);
+				if (p >= end || *p != ':')
+					break;
+				p = json_skip_ws(p + 1, end);
+				if (!strcmp(key, "files") && p < end && *p == '[') {
+					if (!nspic_journal_parse_switch_files_array(j, &p, end))
+						break;
+					parsed_files = true;
+				} else {
+					if (!json_skip_value(&p, end, 1))
+						break;
+				}
+				p = json_skip_ws(p, end);
+				if (p >= end || *p == '}')
+					break;
+				if (*p != ',')
+					break;
+				p = json_skip_ws(p + 1, end);
+			}
+		}
+		if (parsed_files)
+			j->found = true;
+	}
+	free(buf);
+}
+
+static void nspic_journal_load(struct nspic_mod_journal *j)
+{
+	char *txt_path = gamedir_path_icase(".mod_installed_files.txt");
+	if (txt_path && !is_directory(txt_path))
+		nspic_journal_load_text(j, txt_path);
+	free(txt_path);
+
+	char *json_path = gamedir_path_icase(".hub-mod-v1.json");
+	if (json_path && !is_directory(json_path))
+		nspic_journal_load_switch_json(j, json_path);
+	free(json_path);
+}
+
+static struct archive *loose_cg_open_dir_filtered(const char *dir_path,
+		enum loose_cg_filter_mode mode, const struct nspic_mod_journal *journal,
+		bool has_base_sengoku_files)
 {
 	UDIR *dir = opendir_utf8(dir_path);
 	if (!dir)
@@ -606,10 +1213,49 @@ static struct archive *loose_cg_open_dir(const char *dir_path)
 	char **names = NULL;
 	size_t nr_names = 0;
 	size_t cap_names = 0;
+	struct hash_table *bak_by_lower_orig = NULL;
+	bool has_any_vanilla_bak = false;
 	char *d_name;
 	while ((d_name = readdir_utf8(dir))) {
+		if (d_name[0] == '.') {
+			free(d_name);
+			continue;
+		}
+		size_t dlen = strlen(d_name);
+		if (dlen > 12 && !strcasecmp(d_name + dlen - 12, ".vanilla.bak")) {
+			size_t orig_len = dlen - 12;
+			char orig_buf[256];
+			char *orig = (orig_len + 1 <= sizeof(orig_buf)) ? orig_buf : xmalloc(orig_len + 1);
+			memcpy(orig, d_name, orig_len);
+			orig[orig_len] = '\0';
+			int bak_id = 0;
+			if (parse_loose_cg_id(orig, &bak_id)) {
+				char *full_path = path_join(dir_path, d_name);
+				ustat st;
+				bool is_reg = stat_utf8(full_path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+				free(full_path);
+				if (is_reg) {
+					char lower_buf[256];
+					char *lower = ascii_tolower_buf(orig, orig_len, lower_buf, sizeof(lower_buf));
+					if (!bak_by_lower_orig)
+						bak_by_lower_orig = ht_create(64);
+					struct ht_slot *slot = ht_put(bak_by_lower_orig, lower, NULL);
+					if (slot->value)
+						free(slot->value);
+					slot->value = d_name;
+					d_name = NULL;
+					has_any_vanilla_bak = true;
+					if (lower != lower_buf)
+						free(lower);
+				}
+			}
+			if (orig != orig_buf)
+				free(orig);
+			free(d_name);
+			continue;
+		}
 		int id = 0;
-		if (d_name[0] == '.' || !parse_loose_cg_id(d_name, &id)) {
+		if (!parse_loose_cg_id(d_name, &id)) {
 			free(d_name);
 			continue;
 		}
@@ -632,15 +1278,24 @@ static struct archive *loose_cg_open_dir(const char *dir_path)
 
 	if (nr_names == 0) {
 		free(names);
+		if (bak_by_lower_orig) {
+			ht_foreach_value(bak_by_lower_orig, free);
+			ht_free(bak_by_lower_orig);
+		}
 		return NULL;
 	}
 
 	if (nr_names > 1)
 		qsort(names, nr_names, sizeof(*names), compare_cstr_ptr);
 
-	struct loose_cg_archive *ar = xcalloc(1, sizeof(*ar));
-	ar->ar.ops = &loose_cg_archive_ops;
-	ar->by_id = ht_create(max((size_t)64, nr_names * 2));
+	bool mod_only = (mode == LOOSE_CG_FILTER_DAISENGOKU_NSPIC) && journal && journal->found &&
+		(journal->has_daisengoku || journal->has_nspic_entry || has_any_vanilla_bak);
+	bool skip_base_upper_ui = (mode == LOOSE_CG_FILTER_DAISENGOKU_NSPIC) && !mod_only &&
+		has_base_sengoku_files;
+	bool restore_vanilla_view = (mode == LOOSE_CG_FILTER_VANILLA_WITH_DSR_JOURNAL) &&
+		journal && journal->found && journal->has_daisengoku;
+
+	struct loose_cg_archive *ar = NULL;
 
 	for (size_t i = 0; i < nr_names; i++) {
 		int id = 0;
@@ -648,8 +1303,44 @@ static struct archive *loose_cg_open_dir(const char *dir_path)
 			free(names[i]);
 			continue;
 		}
+		const char *disk_name = names[i];
+		if (mod_only || skip_base_upper_ui || restore_vanilla_view) {
+			size_t nlen = strlen(names[i]);
+			char lower_buf[256];
+			char *lower = ascii_tolower_buf(names[i], nlen, lower_buf, sizeof(lower_buf));
+			const char *bak_name = bak_by_lower_orig ? ht_get(bak_by_lower_orig, lower, NULL) : NULL;
+			bool keep = true;
+			if (mod_only) {
+				bool in_added = journal->nspic_added && ht_get(journal->nspic_added, lower, NULL) != NULL;
+				bool in_overwritten = journal->nspic_overwritten && ht_get(journal->nspic_overwritten, lower, NULL) != NULL;
+				keep = in_added || in_overwritten || bak_name != NULL ||
+					is_daisengoku_compat_base_nspic_id(id);
+			} else if (skip_base_upper_ui) {
+				if (id >= DAISENGOKU_UI_CG_ID_MIN && id <= DAISENGOKU_UI_CG_ID_MAX &&
+						is_uppercase_qnt_ext(names[i]) && !bak_name &&
+						!is_daisengoku_compat_base_nspic_id(id))
+					keep = false;
+			} else if (restore_vanilla_view) {
+				if (bak_name) {
+					disk_name = bak_name;
+				} else if (journal->nspic_added && ht_get(journal->nspic_added, lower, NULL) != NULL) {
+					keep = false;
+				}
+			}
+			if (lower != lower_buf)
+				free(lower);
+			if (!keep) {
+				free(names[i]);
+				continue;
+			}
+		}
+		if (!ar) {
+			ar = xcalloc(1, sizeof(*ar));
+			ar->ar.ops = &loose_cg_archive_ops;
+			ar->by_id = ht_create(max((size_t)64, nr_names * 2));
+		}
 		struct loose_cg_entry *entry = xmalloc(sizeof(*entry));
-		entry->path = path_join(dir_path, names[i]);
+		entry->path = path_join(dir_path, disk_name);
 		entry->name = names[i];
 		struct ht_slot *slot = ht_put_int(ar->by_id, id, NULL);
 		if (slot->value)
@@ -657,7 +1348,143 @@ static struct archive *loose_cg_open_dir(const char *dir_path)
 		slot->value = entry;
 	}
 	free(names);
-	return &ar->ar;
+	if (bak_by_lower_orig) {
+		ht_foreach_value(bak_by_lower_orig, free);
+		ht_free(bak_by_lower_orig);
+	}
+	return ar ? &ar->ar : NULL;
+}
+
+static void loose_cg_merge_daisengoku_base_compat(struct archive **target_ar, const char *base_nspic_dir)
+{
+	UDIR *dir = opendir_utf8(base_nspic_dir);
+	if (!dir)
+		return;
+
+	char **names = NULL;
+	size_t nr_names = 0;
+	size_t cap_names = 0;
+	char *d_name;
+	while ((d_name = readdir_utf8(dir))) {
+		int id = 0;
+		if (d_name[0] == '.' || !parse_loose_cg_id(d_name, &id) ||
+				!is_daisengoku_compat_base_nspic_id(id)) {
+			free(d_name);
+			continue;
+		}
+		char *full_path = path_join(base_nspic_dir, d_name);
+		ustat st;
+		bool is_reg = stat_utf8(full_path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+		free(full_path);
+		if (!is_reg) {
+			free(d_name);
+			continue;
+		}
+		if (nr_names == cap_names) {
+			size_t new_cap = cap_names ? cap_names * 2 : 64;
+			names = xrealloc(names, new_cap * sizeof(*names));
+			cap_names = new_cap;
+		}
+		names[nr_names++] = d_name;
+	}
+	closedir_utf8(dir);
+
+	if (nr_names == 0) {
+		free(names);
+		return;
+	}
+	if (nr_names > 1)
+		qsort(names, nr_names, sizeof(*names), compare_cstr_ptr);
+
+	struct loose_cg_archive *ar = (struct loose_cg_archive *)*target_ar;
+	for (size_t i = 0; i < nr_names; i++) {
+		int id = 0;
+		if (!parse_loose_cg_id(names[i], &id)) {
+			free(names[i]);
+			continue;
+		}
+		if (ar && ht_get_int(ar->by_id, id, NULL) != NULL) {
+			free(names[i]);
+			continue;
+		}
+		if (!ar) {
+			ar = xcalloc(1, sizeof(*ar));
+			ar->ar.ops = &loose_cg_archive_ops;
+			ar->by_id = ht_create(max((size_t)64, nr_names * 2));
+			*target_ar = &ar->ar;
+		}
+		struct loose_cg_entry *entry = xmalloc(sizeof(*entry));
+		entry->path = path_join(base_nspic_dir, names[i]);
+		entry->name = names[i];
+		struct ht_slot *slot = ht_put_int(ar->by_id, id, NULL);
+		slot->value = entry;
+	}
+	free(names);
+}
+
+static uint32_t read_u32_le(const uint8_t *b)
+{
+	return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+
+static uint32_t read_u32_be(const uint8_t *b)
+{
+	return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+}
+
+static bool loose_cg_parse_header_dims(const uint8_t *buf, size_t size, int *w_out, int *h_out)
+{
+	if (!buf || size < 24)
+		return false;
+	uint32_t w = 0, h = 0;
+	if (size >= 48 && buf[0] == 'Q' && buf[1] == 'N' && buf[2] == 'T' && buf[3] == 0) {
+		uint32_t rsv0 = read_u32_le(buf + 4);
+		if (rsv0 == 0) {
+			w = read_u32_le(buf + 16);
+			h = read_u32_le(buf + 20);
+		} else {
+			w = read_u32_le(buf + 20);
+			h = read_u32_le(buf + 24);
+		}
+	} else if (size >= 24 && !memcmp(buf, "\x89PNG\r\n\x1a\n", 8) && !memcmp(buf + 12, "IHDR", 4)) {
+		w = read_u32_be(buf + 16);
+		h = read_u32_be(buf + 20);
+	} else if (size >= 32 && buf[0] == 'P' && buf[1] == 'M' && (buf[6] == 8 || buf[6] == 16)) {
+		w = read_u32_le(buf + 24);
+		h = read_u32_le(buf + 28);
+	} else {
+		return false;
+	}
+	if (w == 0 || h == 0 || w > 32768 || h > 32768)
+		return false;
+	*w_out = (int)w;
+	*h_out = (int)h;
+	return true;
+}
+
+static struct archive_data *ald_get_loose_cg(struct asset_manager_ald *manager, int id)
+{
+	if (!manager->loose_cg_override)
+		return NULL;
+	struct archive_data *data = archive_get(manager->loose_cg_override, id - 1);
+	if (!data)
+		return NULL;
+	if (manager->loose_cg_guard_ui_dims &&
+			id >= DAISENGOKU_UI_CG_ID_MIN && id <= DAISENGOKU_UI_CG_ID_MAX &&
+			manager->archive) {
+		struct archive_data *ald_data = archive_get(manager->archive, id - 1);
+		if (ald_data) {
+			int loose_w = 0, loose_h = 0, ald_w = 0, ald_h = 0;
+			if (loose_cg_parse_header_dims(data->data, data->size, &loose_w, &loose_h) &&
+					loose_cg_parse_header_dims(ald_data->data, ald_data->size, &ald_w, &ald_h) &&
+					(abs(loose_w - ald_w) > 1 || abs(loose_h - ald_h) > 1)) {
+				archive_free_data(data);
+				return ald_data;
+			}
+			archive_free_data(ald_data);
+		}
+	}
+	return data;
 }
 
 static bool ald_exists_by_id(struct asset_manager *_manager, int id)
@@ -688,7 +1515,7 @@ static struct archive_data *ald_get_by_id(struct asset_manager *_manager, int id
 				return data;
 		}
 		if (manager->loose_cg_override) {
-			struct archive_data *data = archive_get(manager->loose_cg_override, id - 1);
+			struct archive_data *data = ald_get_loose_cg(manager, id);
 			if (data)
 				return data;
 		}
@@ -744,6 +1571,12 @@ static bool afa_is_mod_archive(const char *filepath)
 {
 	const char *base = strrchr(filepath, '/');
 	base = base ? base + 1 : filepath;
+	static const char ams[] = "rance10amsicons.afa";
+	size_t k = 0;
+	while (ams[k] && base[k] && tolower((unsigned char)base[k]) == ams[k])
+		k++;
+	if (ams[k] == '\0' && base[k] == '\0')
+		return true;
 	for (const char *p = base; p[0] && p[1] && p[2]; p++) {
 		if (tolower((unsigned char)p[0]) == 'm' &&
 		    tolower((unsigned char)p[1]) == 'o' &&
@@ -1500,23 +2333,60 @@ static size_t fallback_ald_prefix_length(const char *name, const char *kinds)
 	return plen;
 }
 
+static bool fallback_ald_has_sibling_ain(const char *prefix, size_t prefix_len)
+{
+	char *ain_name = xmalloc(prefix_len + 5);
+	memcpy(ain_name, prefix, prefix_len);
+	memcpy(ain_name + prefix_len, ".ain", 5);
+	char *path = gamedir_path_icase(ain_name);
+	bool exists = path && file_exists(path) && !is_directory(path);
+	free(path);
+	free(ain_name);
+	return exists;
+}
+
 static void register_fallback_alds(char *ald_filenames[ASSET_TYPE_MAX][ALD_FILEMAX],
 		int ald_count[ASSET_TYPE_MAX], char **names, size_t count, const char *kinds,
-		bool require_unique)
+		bool require_unique, bool deprioritize_daisengoku)
 {
 	const char *prefix = NULL;
 	size_t prefix_len = 0;
-	for (size_t i = 0; i < count; i++) {
-		size_t len = fallback_ald_prefix_length(names[i], kinds);
-		if (!len)
-			continue;
-		if (!prefix) {
-			prefix = names[i];
-			prefix_len = len;
-			if (!require_unique)
-				break;
-		} else if (len != prefix_len || strncasecmp(prefix, names[i], len)) {
-			return;
+	if (require_unique) {
+		for (size_t i = 0; i < count; i++) {
+			size_t len = fallback_ald_prefix_length(names[i], kinds);
+			if (!len)
+				continue;
+			if (!prefix) {
+				prefix = names[i];
+				prefix_len = len;
+			} else if (len != prefix_len || strncasecmp(prefix, names[i], len)) {
+				return;
+			}
+		}
+	} else {
+		int best_tier = 3;
+		for (size_t i = 0; i < count; i++) {
+			size_t len = fallback_ald_prefix_length(names[i], kinds);
+			if (!len)
+				continue;
+			if (prefix && len == prefix_len && !strncasecmp(prefix, names[i], len))
+				continue;
+			bool is_dsr = deprioritize_daisengoku && len == 10 && !strncasecmp(names[i], "DaiSengoku", 10);
+			int tier;
+			if (is_dsr) {
+				tier = 2;
+			} else if (fallback_ald_has_sibling_ain(names[i], len)) {
+				tier = 1;
+			} else {
+				tier = 0;
+			}
+			if (tier < best_tier) {
+				best_tier = tier;
+				prefix = names[i];
+				prefix_len = len;
+				if (best_tier == 0)
+					break;
+			}
 		}
 	}
 	if (!prefix)
@@ -1654,7 +2524,7 @@ static struct cg *asset_cg_load_base_by_id(struct archive *src_ar, int id)
 			}
 			if (!data && manager->loose_cg_override) {
 				if (src_ar != manager->loose_cg_override) {
-					data = archive_get(manager->loose_cg_override, id - 1);
+					data = ald_get_loose_cg(manager, id);
 				} else if (!archive_exists(manager->loose_cg_override, id - 1) && manager->archive) {
 					data = archive_get(manager->archive, id - 1);
 				}
@@ -1742,6 +2612,7 @@ void asset_manager_init(void)
 
 	bool ex_is_canonical = false;
 	bool has_base_ald = false;
+	bool has_base_sengoku_files = false;
 	char **fallback_alds = NULL;
 	size_t nr_fallback_alds = 0;
 	char *fallback_fnl_name = NULL;
@@ -1753,6 +2624,8 @@ void asset_manager_init(void)
 		const char *ext = file_extension(match_name);
 		if (!ext)
 			goto loop_next;
+		if (!has_base_sengoku_files && (is_base_sengoku_file(d_name) || is_base_sengoku_file(match_name)))
+			has_base_sengoku_files = true;
 		if (afa_is_uncensored_archive(d_name)) {
 			afa_uncensored_cgs = xrealloc(afa_uncensored_cgs,
 				(nr_afa_uncensored_cgs + 1) * sizeof(*afa_uncensored_cgs));
@@ -1854,6 +2727,9 @@ void asset_manager_init(void)
 		free(d_name);
 	}
 	closedir_utf8(dir);
+	bool is_daisengoku_ain = !strcasecmp(base, "DaiSengoku") ||
+		(config.ain_filename && !strcasecmp(path_basename_const(config.ain_filename), "DaiSengoku.ain"));
+	bool is_daisengoku_savedir = path_is_daisengoku_save_dir(config.save_dir);
 	free(base_repaired);
 	free(base);
 
@@ -1866,17 +2742,22 @@ void asset_manager_init(void)
 		qsort(fallback_alds, nr_fallback_alds, sizeof(*fallback_alds), compare_cstr_ptr);
 
 	if (!has_base_ald) {
-		register_fallback_alds(ald_filenames, ald_count, fallback_alds, nr_fallback_alds, "BGWD", true);
+		register_fallback_alds(ald_filenames, ald_count, fallback_alds, nr_fallback_alds, "BGWD",
+			!has_base_sengoku_files && !is_daisengoku_ain && !is_daisengoku_savedir,
+			!is_daisengoku_ain && !is_daisengoku_savedir);
 	} else {
 		// A translated script can have matching graphics but keep the original audio.
 		if (!ald_count[ASSET_BGM] && !afa_filenames[ASSET_BGM])
-			register_fallback_alds(ald_filenames, ald_count, fallback_alds, nr_fallback_alds, "B", true);
+			register_fallback_alds(ald_filenames, ald_count, fallback_alds, nr_fallback_alds, "B", true, false);
 		if (!ald_count[ASSET_SOUND] && !afa_filenames[ASSET_SOUND])
-			register_fallback_alds(ald_filenames, ald_count, fallback_alds, nr_fallback_alds, "W", true);
+			register_fallback_alds(ald_filenames, ald_count, fallback_alds, nr_fallback_alds, "W", true, false);
 	}
 	for (size_t i = 0; i < nr_fallback_alds; i++)
 		free(fallback_alds[i]);
 	free(fallback_alds);
+
+	bool is_daisengoku_game = is_daisengoku_ain || is_daisengoku_savedir ||
+		has_daisengoku_cg_ald(ald_filenames[ASSET_CG], ald_count[ASSET_CG], has_base_sengoku_files);
 
 	if (!config.bgi_path && !afa_filenames[ASSET_BGM])
 		config.bgi_path = find_ald_audio_metadata(ald_filenames[ASSET_BGM], ald_count[ASSET_BGM], "bgi");
@@ -1949,12 +2830,47 @@ void asset_manager_init(void)
 
 	if (assets[ASSET_CG] && assets[ASSET_CG]->get_by_id == ald_get_by_id
 			&& (sys4_text_is_gbk || sys4_source_is_utf8)) {
-		char *nspic_dir = gamedir_path_icase("NSPic");
-		if (nspic_dir && is_directory(nspic_dir)) {
-			((struct asset_manager_ald *)assets[ASSET_CG])->loose_cg_override =
-				loose_cg_open_dir(nspic_dir);
+		struct asset_manager_ald *cg_ald = (struct asset_manager_ald *)assets[ASSET_CG];
+		if (is_daisengoku_game) {
+			char *nspic_dsr_dir = gamedir_path_icase("NSPicDSR");
+			if (nspic_dsr_dir && is_directory(nspic_dsr_dir)) {
+				cg_ald->loose_cg_override = loose_cg_open_dir_filtered(
+					nspic_dsr_dir, LOOSE_CG_FILTER_NONE, NULL, false);
+				char *nspic_dir = gamedir_path_icase("NSPic");
+				if (nspic_dir && is_directory(nspic_dir)) {
+					loose_cg_merge_daisengoku_base_compat(
+						&cg_ald->loose_cg_override, nspic_dir);
+				}
+				free(nspic_dir);
+				cg_ald->loose_cg_guard_ui_dims = false;
+			} else {
+				char *nspic_dir = gamedir_path_icase("NSPic");
+				if (nspic_dir && is_directory(nspic_dir)) {
+					struct nspic_mod_journal journal = {0};
+					nspic_journal_load(&journal);
+					cg_ald->loose_cg_override = loose_cg_open_dir_filtered(
+						nspic_dir, LOOSE_CG_FILTER_DAISENGOKU_NSPIC,
+						&journal, has_base_sengoku_files);
+					cg_ald->loose_cg_guard_ui_dims = cg_ald->loose_cg_override != NULL;
+					nspic_journal_free(&journal);
+				}
+				free(nspic_dir);
+			}
+			free(nspic_dsr_dir);
+		} else {
+			char *nspic_dir = gamedir_path_icase("NSPic");
+			if (nspic_dir && is_directory(nspic_dir)) {
+				struct nspic_mod_journal journal = {0};
+				nspic_journal_load(&journal);
+				enum loose_cg_filter_mode mode = (journal.found && journal.has_daisengoku)
+					? LOOSE_CG_FILTER_VANILLA_WITH_DSR_JOURNAL
+					: LOOSE_CG_FILTER_NONE;
+				cg_ald->loose_cg_override = loose_cg_open_dir_filtered(
+					nspic_dir, mode, &journal, has_base_sengoku_files);
+				nspic_journal_free(&journal);
+			}
+			free(nspic_dir);
 		}
-		free(nspic_dir);
 	}
 
 	asset_cg_bump_archive_gen();

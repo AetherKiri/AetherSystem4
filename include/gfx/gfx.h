@@ -89,6 +89,7 @@ void gfx_reset_frame_pacer(void);
 void gfx_android_on_background(void);
 void gfx_android_on_foreground(void);
 void gfx_android_delay(Uint32 ms);
+void gfx_idle_frame_sleep(Uint32 ms);
 bool gfx_android_consume_lifecycle_event(Uint32 event_type);
 float gfx_get_frame_rate(void);
 
@@ -100,6 +101,11 @@ void gfx_set_clear_color(int r, int g, int b, int a);
 void gfx_set_view_offset(int x, int y);
 void gfx_clear(void);
 void gfx_swap(void);
+#ifdef __SWITCH__
+void gfx_switch_present_cursor(void);
+uint32_t gfx_switch_swap_generation(void);
+uint32_t gfx_switch_last_scene_swap_tick(void);
+#endif
 void gfx_mark_frame_presented(void);
 void gfx_clear_frame_presented(void);
 bool gfx_consume_frame_presented(void);

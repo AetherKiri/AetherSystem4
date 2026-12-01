@@ -14,7 +14,9 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <limits.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -57,15 +59,38 @@ struct font *font_fnl[MAX_FNL_FONTS] = {0};
 // Controls whether edge widths are taken into account during text layout.
 bool gfx_text_advance_edges = false;
 
+static struct font *load_bundled_font(const char *rel_path)
+{
+	const char *data_dir = getenv("XSYS4_DATA_DIR");
+	char path[PATH_MAX];
+	if (data_dir && *data_dir) {
+		int n = snprintf(path, sizeof(path), "%s/%s", data_dir, rel_path);
+		if (n > 0 && (size_t)n < sizeof(path)) {
+			struct font *font = ft_font_load(path);
+			if (font)
+				return font;
+		}
+		n = snprintf(path, sizeof(path), "%s/xsystem4/%s", data_dir, rel_path);
+		if (n > 0 && (size_t)n < sizeof(path)) {
+			struct font *font = ft_font_load(path);
+			if (font)
+				return font;
+		}
+	}
+	int n = snprintf(path, sizeof(path), XSYS4_DATA_DIR "/%s", rel_path);
+	if (n > 0 && (size_t)n < sizeof(path)) {
+		struct font *font = ft_font_load(path);
+		if (font)
+			return font;
+	}
+	return ft_font_load(rel_path);
+}
+
 static struct font *load_font(enum font_face type)
 {
 	static const char *local_font_paths[] = {
 		[FONT_GOTHIC] = DEFAULT_FONT_GOTHIC,
 		[FONT_MINCHO] = DEFAULT_FONT_MINCHO
-	};
-	static const char *default_font_paths[] = {
-		[FONT_GOTHIC] = XSYS4_DATA_DIR "/" DEFAULT_FONT_GOTHIC,
-		[FONT_MINCHO] = XSYS4_DATA_DIR "/" DEFAULT_FONT_MINCHO
 	};
 	static const char *gbk_gothic_paths[] = {
 #ifdef __ANDROID__
@@ -89,7 +114,7 @@ static struct font *load_font(enum font_face type)
 #endif
 	};
 
-#if defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED)
+#if defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_LINUX)
 	static const char *const default_font_env[2][2] = {
 		{ [FONT_GOTHIC] = "XSYSTEM4_FONT_GOTHIC", [FONT_MINCHO] = "XSYSTEM4_FONT_MINCHO" },
 		{ [FONT_GOTHIC] = "XSYSTEM4_FONT_GOTHIC_SC", [FONT_MINCHO] = "XSYSTEM4_FONT_MINCHO_SC" },
@@ -101,13 +126,18 @@ static struct font *load_font(enum font_face type)
 	// user specified font
 	if (config.font_paths[type] && (font = ft_font_load(config.font_paths[type])))
 		return font;
-#if defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED)
+#if defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_LINUX)
 	// platform default set by the launcher
 	const char *env_font = getenv(default_font_env[use_sc_fonts][type]);
 	if (env_font && *env_font && (font = ft_font_load(env_font))) {
-		struct font *fallback = ft_font_load(default_font_paths[FONT_MINCHO]);
+		struct font *fallback = NULL;
+#ifdef ALICEHUB_LINUX
+		const char *env_fallback = getenv("XSYSTEM4_FONT_FALLBACK");
+		if (env_fallback && *env_fallback && strcmp(env_fallback, env_font) != 0)
+			fallback = ft_font_load(env_fallback);
+#endif
 		if (!fallback)
-			fallback = ft_font_load(local_font_paths[FONT_MINCHO]);
+			fallback = load_bundled_font(local_font_paths[FONT_MINCHO]);
 		ft_font_set_fallback(font, fallback);
 		return font;
 	}
@@ -118,18 +148,27 @@ static struct font *load_font(enum font_face type)
 			? sizeof(gbk_gothic_paths) / sizeof(gbk_gothic_paths[0])
 			: sizeof(gbk_mincho_paths) / sizeof(gbk_mincho_paths[0]);
 		for (size_t i = 0; i < nr_paths; i++) {
-			if ((font = ft_font_load(paths[i])))
+			if ((font = ft_font_load(paths[i]))) {
+#ifdef ALICEHUB_LINUX
+				const char *env_fallback = getenv("XSYSTEM4_FONT_FALLBACK");
+				if (env_fallback && *env_fallback && strcmp(env_fallback, paths[i]) != 0)
+					ft_font_set_fallback(font, ft_font_load(env_fallback));
+#endif
 				return font;
+			}
 		}
-		if ((font = ft_font_load(default_font_paths[FONT_MINCHO]))) return font;
-		if ((font = ft_font_load(local_font_paths[FONT_MINCHO]))) return font;
+		if ((font = load_bundled_font(local_font_paths[FONT_MINCHO])))
+			return font;
 	}
-	// installed default font
-	if ((font = ft_font_load(default_font_paths[type])))
+	// installed / relocatable / local default font
+	if ((font = load_bundled_font(local_font_paths[type]))) {
+#ifdef ALICEHUB_LINUX
+		const char *env_fallback = getenv("XSYSTEM4_FONT_FALLBACK");
+		if (env_fallback && *env_fallback)
+			ft_font_set_fallback(font, ft_font_load(env_fallback));
+#endif
 		return font;
-	// local default font
-	if ((font = ft_font_load(local_font_paths[type])))
-		return font;
+	}
 	ERROR("Failed to load %s font", type == FONT_GOTHIC ? "gothic" : "mincho");
 }
 
@@ -473,7 +512,8 @@ float gfx_size_char(struct text_style *ts, const char *ch)
 {
 	float w = gfx_size_char_unstyled(ts, ch);
 	if (gfx_text_advance_edges)
-		w += ts->edge_left + ts->edge_right + ceilf(ts->bold_width)*2;
+		w += text_style_side_pad(ts->edge_left, ts->bold_width)
+			+ text_style_side_pad(ts->edge_right, ts->bold_width);
 	return w * ts->scale_x;
 }
 
@@ -497,7 +537,8 @@ float gfx_size_text(struct text_style *ts, const char *text)
 	if (!size)
 		return 0.0f;
 	float edge_advance = gfx_text_advance_edges
-		? ts->edge_left + ts->edge_right + ceilf(ts->bold_width)*2
+		? text_style_side_pad(ts->edge_left, ts->bold_width)
+			+ text_style_side_pad(ts->edge_right, ts->bold_width)
 		: 0.0f;
 	float x = 0.0f;
 	while (*text) {
@@ -534,10 +575,11 @@ float _gfx_render_text(Texture *dst, char *msg, struct text_render_metrics *tm)
 	int pos_y = tm->y + tm->font_size->y_offset;
 
 	while (*msg) {
-		pos_x += tm->edge_spacing;
 		// get glyph for character
 		float scale_x = *msg == ' ' ? tm->space_scale_x : tm->scale_x;
 		float draw_scale_x = scale_x * config.text_x_scale;
+		float edge_spacing = tm->edge_spacing * draw_scale_x;
+		pos_x += edge_spacing;
 		uint32_t code = char_to_code(msg, tm->font_size->font->charmap);
 		msg += (SJIS_2BYTE(*msg) && msg[1] != '\0') ? 2 : 1;
 		struct glyph *glyph = font_get_glyph(tm->font_size, code, tm->weight);
@@ -565,8 +607,8 @@ float _gfx_render_text(Texture *dst, char *msg, struct text_render_metrics *tm)
 		}
 
 		// advance
-		pos_x += glyph->advance * scale_x * config.text_x_scale + tm->font_spacing;
-		pos_x += tm->edge_spacing;
+		pos_x += glyph->advance * draw_scale_x + tm->font_spacing;
+		pos_x += edge_spacing;
 	}
 	return pos_x - tm->x;
 }
@@ -596,10 +638,10 @@ float gfx_render_text_mode(Texture *dst, float x, int y, char *msg, struct text_
 	int fnl_y_pad = gfx_get_fnl_substitute_y_pad(ts->face, ts->size);
 
 	float edge_advance = gfx_text_advance_edges
-		? edge_width + ceilf(ts->bold_width)
+		? text_style_edge_pad(ts)
 		: 0.f;
 	int edge_y = (gfx_text_advance_edges
-		? lroundf(ts->edge_up + ceilf(ts->bold_width))
+		? lroundf(text_style_side_pad(ts->edge_up, ts->bold_width))
 		: 0) + fnl_y_pad;
 
 	if (edge_width > 0.01f) {
@@ -645,10 +687,10 @@ float gfx_render_text_edge_only(Texture *dst, float x, int y, char *msg, struct 
 	struct font_size *font_size = text_style_font_size(ts);
 	int fnl_y_pad = gfx_get_fnl_substitute_y_pad(ts->face, ts->size);
 	float edge_advance = gfx_text_advance_edges
-		? edge_width + ceilf(ts->bold_width)
+		? text_style_edge_pad(ts)
 		: 0.f;
 	int edge_y = (gfx_text_advance_edges
-		? lroundf(ts->edge_up + ceilf(ts->bold_width))
+		? lroundf(text_style_side_pad(ts->edge_up, ts->bold_width))
 		: 0) + fnl_y_pad;
 	struct text_render_metrics metrics = {
 		.x = x,
@@ -670,13 +712,12 @@ float gfx_render_text_core_only(Texture *dst, float x, int y, char *msg, struct 
 {
 	enum font_weight weight = gfx_int_to_font_weight(ts->weight);
 	struct font_size *font_size = text_style_font_size(ts);
-	float edge_width = text_style_edge_width(ts);
 	int fnl_y_pad = gfx_get_fnl_substitute_y_pad(ts->face, ts->size);
 	float edge_advance = gfx_text_advance_edges
-		? edge_width + ceilf(ts->bold_width)
+		? text_style_edge_pad(ts)
 		: 0.f;
 	int edge_y = (gfx_text_advance_edges
-		? lroundf(ts->edge_up + ceilf(ts->bold_width))
+		? lroundf(text_style_side_pad(ts->edge_up, ts->bold_width))
 		: 0) + fnl_y_pad;
 	struct text_render_metrics metrics = {
 		.x = x,
@@ -902,9 +943,18 @@ void gfx_set_font_name(const char *name)
 	static const char gbk_gothic_name[] = { 0xba, 0xda, 0xcc, 0xe5, 0 };
 	static const char gbk_ms_mincho_name[] = { 0xa3, 0xcd, 0xa3, 0xd3, 0x20, 0xc3, 0xf7, 0xb3, 0xaf, 0 };
 	static const char gbk_ms_gothic_name[] = { 0xa3, 0xcd, 0xa3, 0xd3, 0x20, 0xa5, 0xb4, 0xa5, 0xb7, 0xa5, 0xc3, 0xa5, 0xaf, 0 };
-	if (!strcmp(name, mincho_name) || (sys4_text_is_gbk && (!strcmp(name, gbk_mincho_name) || !strcmp(name, gbk_ms_mincho_name)))) {
+	if (!strcmp(name, mincho_name)
+			|| !strcasecmp(name, "MS Mincho")
+			|| !strcasecmp(name, "MS PMincho")
+			|| (sys4_text_is_gbk && (!strcmp(name, gbk_mincho_name) || !strcmp(name, gbk_ms_mincho_name)))) {
 		font_metrics.face = FONT_MINCHO;
-	} else if (!strcmp(name, gothic_name) || (sys4_text_is_gbk && (!strcmp(name, gbk_gothic_name) || !strcmp(name, gbk_ms_gothic_name)))) {
+	} else if (!strcmp(name, gothic_name)
+			|| !strcasecmp(name, "MS Gothic")
+			|| !strcasecmp(name, "MS PGothic")
+			|| !strcasecmp(name, "MS UI Gothic")
+			|| !strcasecmp(name, "Arial")
+			|| !strcasecmp(name, "Meiryo")
+			|| (sys4_text_is_gbk && (!strcmp(name, gbk_gothic_name) || !strcmp(name, gbk_ms_gothic_name)))) {
 		font_metrics.face = FONT_GOTHIC;
 	} else {
 		WARNING("Unhandled font name: \"%s\"", display_sjis0(name));

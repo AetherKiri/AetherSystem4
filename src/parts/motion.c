@@ -14,6 +14,7 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <limits.h>
 #include "system4.h"
 #include "system4/string.h"
 
@@ -635,7 +636,7 @@ void PE_SetMotionTime(int t)
 {
 	if (!is_motion)
 		return;
-	if (motion_t == t)
+	if (motion_t == t && t < motion_end_t)
 		return;
 	motion_t = t;
 	parts_update_all_motion();
@@ -645,19 +646,22 @@ void PE_SetMotionTime(int t)
 
 void PE_SeekEndMotion(void)
 {
-	PE_SetMotionTime(motion_end_t - 1);
+	PE_SetMotionTime(motion_end_t);
 }
 
 static int msgskip_speedup_rate = 1;
 
 void PE_UpdateMotionTime(int time, bool skip)
 {
-	if (is_motion_paused)
+	if (is_motion_paused || !is_motion)
 		return;
-	if (skip)
-		PE_SetMotionTime(motion_t + time * msgskip_speedup_rate);
-	else
-		PE_SetMotionTime(motion_t + time);
+	if (time < 0)
+		time = 0;
+	int64_t delta = skip ? (int64_t)time * (int64_t)msgskip_speedup_rate : (int64_t)time;
+	int64_t next = (int64_t)motion_t + delta;
+	if (next > INT_MAX)
+		next = INT_MAX;
+	PE_SetMotionTime((int)next);
 }
 
 void PE_SetSpeedupRateByMessageSkip(int parts_no, int rate)

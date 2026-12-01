@@ -24,6 +24,13 @@ class SwitchModsTest(unittest.TestCase):
             evenicle = work / "xsystem4/games/Other copy"
             evenicle.mkdir()
             (evenicle / "Evenicle2.ain").write_bytes(b"untranslated")
+            sengoku = work / "xsystem4/games/Sengoku"
+            (sengoku / "NSPic").mkdir(parents=True)
+            (sengoku / "AliceCN.ain").write_bytes(b"vanilla-ain")
+            (sengoku / "愴崙儔儞僗GA.ald").write_bytes(b"vanilla-ga")
+            (sengoku / "System40.ini").write_bytes(b"vanilla-ini")
+            (sengoku / "NSPic/cg10079.QNT").write_bytes(b"vanilla-10079")
+            (sengoku / "NSPic/cg10111.QNT").write_bytes(b"vanilla-10111")
             fixtures = {
                 "base.zip": {
                     "wrapper/RANCE10.AIN": b"mod",
@@ -34,6 +41,14 @@ class SwitchModsTest(unittest.TestCase):
                 "translation.zip": {
                     "wrapper/MAI/SC/Evenicle2.ain": b"translation",
                     "wrapper/Evenicle2CG.afa": b"cg",
+                },
+                "daisengoku.zip": {
+                    "wrapper/System40.ini": b"dsr-ini",
+                    "wrapper/DaiSengoku.ain": b"dsr-ain",
+                    "wrapper/DaiSengokuGA.ald": b"dsr-ga",
+                    "wrapper/DaiSengokuGM.ald": b"dsr-gm",
+                    "wrapper/NSPic/cg10079.qnt": b"dsr-10079",
+                    "wrapper/NSPic/new_dsr.qnt": b"dsr-new",
                 },
                 "bad.zip": {"Rance10.ain": b"bad", "../escaped": b"bad"},
                 "empty-boot.zip": {"Rance10.ain": b""},
@@ -47,7 +62,7 @@ class SwitchModsTest(unittest.TestCase):
                  "-I", str(HUB), "-I", str(ENGINE / "include"),
                  *(str(HUB / f"{s}.c") for s in (
                      "model", "fs_util", "install_transaction", "mods_catalog", "mods_install",
-                     "local_import", "import_zip", "import_iso")),
+                     "local_import", "import_zip", "import_iso", "import_fdi")),
                  str(ENGINE / "src/cJSON.c"), "-x", "c", "-", "-o", str(work / "test"),
                  "-larchive", "-lz", "-Wl,--wrap=rename"],
                 input=r"""
@@ -60,6 +75,7 @@ class SwitchModsTest(unittest.TestCase):
 
 #define GAME "xsystem4/games/My copy"
 #define EVENICLE "xsystem4/games/Other copy"
+#define SENGOKU "xsystem4/games/Sengoku"
 #define SHA "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
 #define RELEASE(ID, NAME, PATCH, GROUP) "{\"fileId\":" ID ",\"version\":\"" NAME "\",\"fileName\":\"" NAME ".zip\"," \
     "\"key\":\"mods/" NAME ".zip\",\"size\":1,\"sha256\":\"" SHA "\",\"isPatch\":" PATCH ",\"group\":\"" GROUP "\"}"
@@ -167,6 +183,23 @@ int main(void)
     expect(EVENICLE "/Evenicle2CG.afa", "cg");
     assert(mods_apply(".", &game, MODS_TRANSLATION, NULL, NULL, NULL, &cb, error));
     expect(EVENICLE "/Evenicle2.ain", "untranslated");
+    assert(!strcmp(mods_game(SENGOKU, HUB_XSYSTEM4)->id, "sengokurance"));
+    assert(hub_game_init(&game, HUB_XSYSTEM4, "Sengoku"));
+    assert(mods_apply(".", &game, MODS_ARCHIVE, NULL, NULL, "daisengoku.zip", &cb, error));
+    expect(SENGOKU "/System40.ini", "dsr-ini");
+    expect(SENGOKU "/DaiSengoku.ain", "dsr-ain");
+    expect(SENGOKU "/NSPicDSR/cg10079.qnt", "dsr-10079");
+    expect(SENGOKU "/NSPicDSR/new_dsr.qnt", "dsr-new");
+    expect(SENGOKU "/NSPic/cg10079.QNT", "vanilla-10079");
+    expect(SENGOKU "/NSPic/cg10111.QNT", "vanilla-10111");
+    assert(access(SENGOKU "/NSPic/cg10079.QNT.vanilla.bak", F_OK));
+    assert(access(SENGOKU "/NSPic/new_dsr.qnt", F_OK));
+    assert(mods_apply(".", &game, MODS_ARCHIVE, NULL, NULL, NULL, &cb, error));
+    expect(SENGOKU "/System40.ini", "vanilla-ini");
+    expect(SENGOKU "/NSPic/cg10079.QNT", "vanilla-10079");
+    expect(SENGOKU "/NSPic/cg10111.QNT", "vanilla-10111");
+    assert(access(SENGOKU "/DaiSengoku.ain", F_OK));
+    assert(access(SENGOKU "/NSPicDSR", F_OK));
     free(catalog.rows);
     free(uncensored.rows);
 }

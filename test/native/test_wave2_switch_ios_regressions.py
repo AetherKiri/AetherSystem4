@@ -404,7 +404,7 @@ int main(void)
 """,
                 sources=[
                     HUB / "model.c", HUB / "fs_util.c", HUB / "install_transaction.c",
-                    HUB / "local_import.c", HUB / "import_zip.c", HUB / "import_iso.c",
+                    HUB / "local_import.c", HUB / "import_zip.c", HUB / "import_iso.c", HUB / "import_fdi.c",
                 ],
                 includes=[HUB],
                 libs=_zlib_flags(),
@@ -469,7 +469,7 @@ enum {
 typedef struct { SDL_TouchID touchId; SDL_FingerID fingerId; float x, y; } SDL_TouchFingerEvent;
 typedef struct { SDL_TouchID touchId; } SDL_MultiGestureEvent;
 typedef struct { uint32_t which; int x, y; } SDL_MouseButtonEvent;
-typedef struct { uint32_t which; } SDL_MouseMotionEvent;
+typedef struct { uint32_t which; int x, y; } SDL_MouseMotionEvent;
 typedef struct {
     uint32_t type;
     SDL_TouchFingerEvent tfinger;

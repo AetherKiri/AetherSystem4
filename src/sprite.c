@@ -591,11 +591,33 @@ bool sprite_is_point_in_rect(struct sact_sprite *sp, int x, int y)
 bool sprite_is_point_in(struct sact_sprite *sp, int x, int y)
 {
 	if (!sprite_is_point_in_rect(sp, x, y))
-		return 0;
+		return false;
+
+	struct texture *t = sprite_get_texture(sp);
+	if (!t || !t->handle)
+		return false;
+
+	int lx = x - sp->rect.x;
+	int ly = y - sp->rect.y;
+	if (lx < 0 || ly < 0 || lx >= t->w || ly >= t->h)
+		return false;
+
+	if (sp->hit_cache.valid &&
+	    sp->hit_cache.handle == t->handle &&
+	    sp->hit_cache.ctx_gen == t->ctx_gen &&
+	    sp->hit_cache.x == lx &&
+	    sp->hit_cache.y == ly) {
+		return !!sp->hit_cache.alpha;
+	}
 
 	// check alpha
-	struct texture *t = sprite_get_texture(sp);
-	SDL_Color c = gfx_get_pixel(t, x - sp->rect.x, y - sp->rect.y);
+	SDL_Color c = gfx_get_pixel(t, lx, ly);
+	sp->hit_cache.handle = t->handle;
+	sp->hit_cache.ctx_gen = t->ctx_gen;
+	sp->hit_cache.x = lx;
+	sp->hit_cache.y = ly;
+	sp->hit_cache.alpha = c.a;
+	sp->hit_cache.valid = true;
 	return !!c.a;
 }
 

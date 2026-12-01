@@ -98,7 +98,7 @@ void screenshot_save(void)
 }
 
 #else
-#if defined(__SWITCH__)
+#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
 #include "hub/runtime_menu_engines.h"
 
 void screenshot_save(void)
@@ -232,5 +232,5 @@ void screenshot_save(void)
 	free(name);
 }
 
-#endif // __ANDROID__ || __SWITCH__
+#endif // __ANDROID__ || ALICEHUB_RUNTIME_MENU || __SWITCH__
 #endif // _WIN32

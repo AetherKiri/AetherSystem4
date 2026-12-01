@@ -156,6 +156,10 @@ static struct { int waittype, waitkey; bool zhiding; } sact;
 static struct { bool is_quit; } engine, *nact = &engine;
 struct markinfo { int interval, sp, cg; };
 static bool RawKeyInfo[NUM_KEYCODES], skip, last_down;
+static bool touch_phase_active, touch_phase_observed;
+static int touch_applied_button;
+static int mouse_to_rawkey(int button) { (void)button; return 0; }
+static void reset_touch_input_state(bool emit_release) { (void)emit_release; }
 static int waits, input_polls;
 static bool switch_menu35_ctrl_skip(void) { return skip; }
 static bool msgskip_isSkipping(void) { return false; }
@@ -290,7 +294,8 @@ int main(void)
 #include "modifier_api.h"
 #define SDL_arraysize(a) (sizeof(a) / sizeof((a)[0]))
 #define SDL_strlcpy(out, in, size) snprintf(out, size, "%s", in)
-typedef struct { const char *label; int action; bool enabled; char value[32]; } SwitchMenuRow;
+#define SWITCH_MENU_ROWS 16
+typedef struct { const char *label; int action; bool adjustable; char value[24]; bool confirm; } SwitchMenuRow;
 static bool supported;
 bool modifier_api_has_streamer_mode(void) { return supported; }
 bool modifier_api_get_ctrl_skip(void) { return false; }
@@ -311,13 +316,599 @@ int main(void)
     for (int i = 0; i < 11; i++)
         assert(rows[i].action == LOCK_BASE + i);
     assert(!strcmp(rows[10].value, "On"));
+    assert(!rows[10].confirm);
+    assert(rows[8].confirm && rows[9].confirm && !rows[0].confirm);
     supported = true;
     assert(options(NULL, true, rows) == 12);
-    assert(!strcmp(rows[11].label, "Streamer mode") && rows[11].action == LOCK_BASE + 11);
+    assert(!strcmp(rows[11].label, "Streamer mode") && rows[11].action == LOCK_BASE + 11 && !rows[11].confirm);
 }
 """, text=True, check=True,
             )
             subprocess.run([str(executable)], check=True)
+
+    def test_runtime_menu_two_step_confirmation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mock = root / "mock"
+            mock.mkdir()
+            (mock / "SDL.h").write_text(
+                r"""#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#define SDLCALL
+#define SDL_arraysize(a) (sizeof(a) / sizeof((a)[0]))
+#define SDL_strlcpy(out, in, size) snprintf(out, size, "%s", in)
+#define SDL_PIXELFORMAT_RGBA32 1
+typedef uint8_t Uint8;
+typedef uint32_t Uint32;
+typedef int16_t Sint16;
+typedef int64_t SDL_TouchID;
+typedef int64_t SDL_FingerID;
+typedef int32_t SDL_JoystickID;
+typedef struct SDL_Window SDL_Window;
+typedef struct SDL_Renderer SDL_Renderer;
+typedef struct SDL_Texture SDL_Texture;
+typedef struct SDL_GameController SDL_GameController;
+typedef int SDL_GameControllerButton;
+typedef int SDL_GameControllerAxis;
+typedef struct { int x, y, w, h; } SDL_Rect;
+typedef struct { uint8_t r, g, b, a; } SDL_Color;
+typedef struct { SDL_TouchID touchId; SDL_FingerID fingerId; float x, y; } SDL_TouchFingerEvent;
+typedef struct { uint32_t format; } SDL_PixelFormat;
+typedef struct { int w, h, pitch; void *pixels; SDL_PixelFormat *format; } SDL_Surface;
+typedef struct { Uint32 type; } SDL_Event;
+typedef int (*SDL_EventFilter)(void *userdata, SDL_Event *event);
+enum {
+    SDL_QUIT = 1, SDL_APP_WILLENTERBACKGROUND, SDL_APP_DIDENTERBACKGROUND,
+    SDL_RENDER_DEVICE_RESET, SDL_KEYDOWN = 100, SDL_MOUSEWHEEL = 110,
+    SDL_JOYAXISMOTION = 200, SDL_JOYBUTTONUP = 210,
+    SDL_CONTROLLERAXISMOTION = 300, SDL_CONTROLLERBUTTONUP = 310,
+    SDL_FINGERDOWN = 400, SDL_FINGERMOTION = 410
+};
+enum {
+    SDL_SCANCODE_UP = 1, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT,
+    SDL_SCANCODE_RETURN, SDL_SCANCODE_ESCAPE, SDL_SCANCODE_F1, SDL_NUM_SCANCODES = 16
+};
+const Uint8 *SDL_GetKeyboardState(int *numkeys);
+Uint32 SDL_GetMouseState(int *x, int *y);
+int SDL_GetNumTouchDevices(void);
+SDL_TouchID SDL_GetTouchDevice(int index);
+int SDL_GetNumTouchFingers(SDL_TouchID touchID);
+bool SDL_HasEvent(Uint32 type);
+void SDL_PumpEvents(void);
+void SDL_FilterEvents(SDL_EventFilter filter, void *userdata);
+void SDL_Delay(Uint32 ms);
+SDL_Surface *SDL_CreateRGBSurfaceWithFormat(Uint32 flags, int w, int h, int d, Uint32 fmt);
+void SDL_FreeSurface(SDL_Surface *s);
+Uint32 SDL_MapRGBA(const SDL_PixelFormat *fmt, Uint8 r, Uint8 g, Uint8 b, Uint8 a);
+int SDL_FillRect(SDL_Surface *dst, const SDL_Rect *rect, Uint32 color);
+SDL_Texture *SDL_CreateTextureFromSurface(SDL_Renderer *r, SDL_Surface *s);
+int SDL_RenderCopy(SDL_Renderer *r, SDL_Texture *t, const SDL_Rect *s, const SDL_Rect *d);
+void SDL_RenderPresent(SDL_Renderer *r);
+void SDL_DestroyTexture(SDL_Texture *t);
+""",
+                encoding="utf-8",
+            )
+            (mock / "switch.h").write_text(
+                r"""#pragma once
+#include <stdint.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef struct { int unused; } PadState;
+enum {
+    HidNpadButton_A = 1ULL << 0,
+    HidNpadButton_B = 1ULL << 1,
+    HidNpadButton_X = 1ULL << 2,
+    HidNpadButton_L = 1ULL << 6,
+    HidNpadButton_R = 1ULL << 7,
+    HidNpadButton_Left = 1ULL << 12,
+    HidNpadButton_Up = 1ULL << 13,
+    HidNpadButton_Right = 1ULL << 14,
+    HidNpadButton_Down = 1ULL << 15,
+    HidNpadButton_StickLLeft = 1ULL << 16,
+    HidNpadButton_StickLUp = 1ULL << 17,
+    HidNpadButton_StickLRight = 1ULL << 18,
+    HidNpadButton_StickLDown = 1ULL << 19,
+    HidNpadButton_StickRLeft = 1ULL << 20,
+    HidNpadButton_StickRUp = 1ULL << 21,
+    HidNpadButton_StickRRight = 1ULL << 22,
+    HidNpadButton_StickRDown = 1ULL << 23,
+    HidNpadButton_LeftSL = 1ULL << 24,
+    HidNpadButton_LeftSR = 1ULL << 25,
+    HidNpadButton_RightSL = 1ULL << 26,
+    HidNpadButton_RightSR = 1ULL << 27,
+    HidNpadStyleTag_NpadJoyLeft = 1,
+    HidNpadStyleTag_NpadJoyRight = 2
+};
+void padInitializeDefault(PadState *pad);
+void padUpdate(PadState *pad);
+u64 padGetButtons(const PadState *pad);
+u32 padGetStyleSet(const PadState *pad);
+""",
+                encoding="utf-8",
+            )
+            (mock / "ft2build.h").write_text('#pragma once\n#define FT_FREETYPE_H "ft_mock.h"\n', encoding="utf-8")
+            (mock / "ft_mock.h").write_text(
+                r"""#pragma once
+#include <stddef.h>
+#define FT_LOAD_RENDER 0
+typedef struct { unsigned rows, width; int pitch; unsigned char *buffer; } FT_Bitmap;
+typedef struct { int x, y; } FT_Vector;
+typedef struct { FT_Bitmap bitmap; int bitmap_left, bitmap_top; FT_Vector advance; } FT_GlyphSlotRec, *FT_GlyphSlot;
+typedef struct { FT_GlyphSlot glyph; } FT_FaceRec, *FT_Face;
+typedef void *FT_Library;
+int FT_Init_FreeType(FT_Library *lib);
+int FT_Done_FreeType(FT_Library lib);
+int FT_New_Face(FT_Library lib, const char *path, long idx, FT_Face *face);
+int FT_Done_Face(FT_Face face);
+int FT_Set_Pixel_Sizes(FT_Face face, unsigned w, unsigned h);
+int FT_Load_Char(FT_Face face, unsigned long code, int flags);
+""",
+                encoding="utf-8",
+            )
+            exe = root / "test_runtime_menu"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                 '-DALICEHUB_ENGINE="xsystem4"',
+                 "-I", str(mock), "-I", str(HUB),
+                 str(HUB / "runtime_menu.c"),
+                 "-x", "c", "-", "-o", str(exe)],
+                input=r"""
+#include "runtime_menu.h"
+#include "runtime_capture.h"
+#include "controller_runtime.h"
+#include <switch.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const u64 script[] = {
+    /* 0: poll entry open chord */
+    HidNpadButton_L | HidNpadButton_R,
+    /* 1: neutral latch */
+    0,
+    /* 2..4: navigate from Resume(0) -> Capture(1) -> Live modifiers(2) and open */
+    HidNpadButton_Down, 0, HidNpadButton_Down, 0, HidNpadButton_A, 0,
+    /* Low-risk adjustable row 0: RIGHT activates immediately on 1 press */
+    HidNpadButton_Right, 0,
+    /* Move to high-risk adjustable lock row 1 (currently Off, confirm=true) */
+    HidNpadButton_Down, 0,
+    /* First RIGHT arms without calling activate */
+    HidNpadButton_Right, 0,
+    /* Second RIGHT and LEFT while armed must NOT activate */
+    HidNpadButton_Right, 0, HidNpadButton_Left, 0,
+    /* B cancels armed confirmation WITHOUT leaving Live modifiers page */
+    HidNpadButton_B, 0,
+    /* First A re-arms on row 1 (proves we stayed on modifiers page) */
+    HidNpadButton_A, 0,
+    /* UP while armed disarms and moves to row 0 */
+    HidNpadButton_Up, 0,
+    /* Move back DOWN to row 1 and press A -> only arms, does NOT activate */
+    HidNpadButton_Down, 0, HidNpadButton_A, 0,
+    /* Second A confirms -> activates lock (turns ON) */
+    HidNpadButton_A, 0,
+    /* Lock is now ON (confirm=false) -> LEFT disables immediately on 1 press */
+    HidNpadButton_Left, 0,
+    /* Move DOWN to high-risk one-shot action row 2 (action=0, adjustable=false, confirm=true) */
+    HidNpadButton_Down, 0,
+    /* LEFT/RIGHT on non-adjustable row ignored */
+    HidNpadButton_Right, 0,
+    /* First A arms */
+    HidNpadButton_A, 0,
+    /* DOWN at last row still disarms */
+    HidNpadButton_Down, 0,
+    /* First A re-arms (would have fired immediately if DOWN hadn't disarmed!) */
+    HidNpadButton_A, 0,
+    /* Second A confirms -> fires one-shot action */
+    HidNpadButton_A, 0,
+    /* Arm again, then OPEN (L+R) closes without firing */
+    HidNpadButton_A, 0, HidNpadButton_L | HidNpadButton_R, 0,
+};
+static size_t script_pos;
+static u64 current_buttons;
+static Uint8 key_state[SDL_NUM_SCANCODES];
+static FT_GlyphSlotRec mock_glyph;
+static FT_FaceRec mock_face = { .glyph = &mock_glyph };
+static SDL_PixelFormat mock_fmt;
+
+void padInitializeDefault(PadState *pad) { (void)pad; }
+void padUpdate(PadState *pad)
+{
+    (void)pad;
+    current_buttons = script_pos < SDL_arraysize(script) ? script[script_pos++] : 0;
+}
+u64 padGetButtons(const PadState *pad) { (void)pad; return current_buttons; }
+u32 padGetStyleSet(const PadState *pad) { (void)pad; return 0; }
+const Uint8 *SDL_GetKeyboardState(int *n) { if (n) *n = SDL_NUM_SCANCODES; return key_state; }
+Uint32 SDL_GetMouseState(int *x, int *y) { (void)x; (void)y; return 0; }
+int SDL_GetNumTouchDevices(void) { return 0; }
+SDL_TouchID SDL_GetTouchDevice(int i) { (void)i; return 0; }
+int SDL_GetNumTouchFingers(SDL_TouchID t) { (void)t; return 0; }
+bool SDL_HasEvent(Uint32 type) { (void)type; return false; }
+void SDL_PumpEvents(void) {}
+void SDL_FilterEvents(SDL_EventFilter f, void *u) { (void)f; (void)u; }
+void SDL_Delay(Uint32 ms) { (void)ms; }
+SDL_Surface *SDL_CreateRGBSurfaceWithFormat(Uint32 fl, int w, int h, int d, Uint32 fm)
+{
+    (void)fl; (void)d; (void)fm;
+    SDL_Surface *s = calloc(1, sizeof(*s));
+    s->w = w; s->h = h; s->pitch = w * 4; s->format = &mock_fmt;
+    s->pixels = calloc((size_t)w * (size_t)h, 4);
+    return s;
+}
+void SDL_FreeSurface(SDL_Surface *s) { if (s) { free(s->pixels); free(s); } }
+Uint32 SDL_MapRGBA(const SDL_PixelFormat *fmt, Uint8 r, Uint8 g, Uint8 b, Uint8 a)
+{
+    (void)fmt;
+    return ((Uint32)a << 24) | ((Uint32)r << 16) | ((Uint32)g << 8) | b;
+}
+int SDL_FillRect(SDL_Surface *dst, const SDL_Rect *rc, Uint32 col) { (void)dst; (void)rc; (void)col; return 0; }
+SDL_Texture *SDL_CreateTextureFromSurface(SDL_Renderer *r, SDL_Surface *s) { (void)r; (void)s; return NULL; }
+int SDL_RenderCopy(SDL_Renderer *r, SDL_Texture *t, const SDL_Rect *s, const SDL_Rect *d) { (void)r;(void)t;(void)s;(void)d; return 0; }
+void SDL_RenderPresent(SDL_Renderer *r) { (void)r; }
+void SDL_DestroyTexture(SDL_Texture *t) { (void)t; }
+static char frame_text[4096];
+static size_t frame_text_len;
+static bool saw_armed_value, saw_confirm_prompt, saw_cancelled;
+
+int FT_Init_FreeType(FT_Library *lib) { *lib = (void *)1; return 0; }
+int FT_Done_FreeType(FT_Library lib) { (void)lib; return 0; }
+int FT_New_Face(FT_Library lib, const char *p, long i, FT_Face *f) { (void)lib;(void)p;(void)i; *f = &mock_face; return 0; }
+int FT_Done_Face(FT_Face f) { (void)f; return 0; }
+int FT_Set_Pixel_Sizes(FT_Face f, unsigned w, unsigned h)
+{
+    (void)f; (void)w; (void)h;
+    if (frame_text_len + 1 < sizeof(frame_text))
+        frame_text[frame_text_len++] = '\n';
+    return 0;
+}
+int FT_Load_Char(FT_Face f, unsigned long c, int fl)
+{
+    (void)f; (void)fl;
+    if (frame_text_len + 1 < sizeof(frame_text))
+        frame_text[frame_text_len++] = (char)c;
+    return 1;
+}
+bool switch_capture_write(const char *d, const char *e, time_t t,
+                          bool (*fn)(void *, const char *), void *c, char *f, size_t sz)
+{ (void)d;(void)e;(void)t;(void)fn;(void)c;(void)f;(void)sz; return true; }
+void switch_controls_release_touch(void) {}
+
+typedef struct {
+    bool low_lock;
+    bool high_lock;
+    int low_calls;
+    int high_on_calls;
+    int high_off_calls;
+    int oneshot_calls;
+    int present_calls;
+} Harness;
+
+static bool h_present(void *ctx, SDL_Surface *panel)
+{
+    Harness *h = ctx;
+    (void)panel;
+    frame_text[frame_text_len] = 0;
+    if (strstr(frame_text, "[A] Confirm"))
+        saw_armed_value = true;
+    if (strstr(frame_text, "Confirm: Infinite gold? Press A again to apply, B to cancel"))
+        saw_confirm_prompt = true;
+    if (strstr(frame_text, "Cancelled."))
+        saw_cancelled = true;
+    frame_text_len = 0;
+    h->present_calls++;
+    return true;
+}
+
+static bool h_capture(void *ctx, const char *path) { (void)ctx; (void)path; return true; }
+
+static size_t h_options(void *ctx, bool modifiers, SwitchMenuRow rows[SWITCH_MENU_ROWS])
+{
+    Harness *h = ctx;
+    if (!modifiers)
+        return 0;
+    rows[0] = (SwitchMenuRow){.label = "Lock HP", .action = 10, .adjustable = true, .confirm = false};
+    snprintf(rows[0].value, sizeof(rows[0].value), "%s", h->low_lock ? "On" : "Off");
+    rows[1] = (SwitchMenuRow){.label = "Infinite gold", .action = 11, .adjustable = true, .confirm = !h->high_lock};
+    snprintf(rows[1].value, sizeof(rows[1].value), "%s", h->high_lock ? "On" : "Off");
+    rows[2] = (SwitchMenuRow){.label = "Max gold", .action = 0, .adjustable = false, .confirm = true};
+    return 3;
+}
+
+static void h_activate(void *ctx, int action, int direction, char status[SWITCH_MENU_STATUS])
+{
+    Harness *h = ctx;
+    (void)direction;
+    if (action == 10) {
+        h->low_lock = !h->low_lock;
+        h->low_calls++;
+    } else if (action == 11) {
+        h->high_lock = !h->high_lock;
+        if (h->high_lock) h->high_on_calls++;
+        else h->high_off_calls++;
+    } else if (action == 0) {
+        h->oneshot_calls++;
+        snprintf(status, SWITCH_MENU_STATUS, "Applied");
+    } else {
+        assert(false);
+    }
+}
+
+int main(void)
+{
+    Harness h = {0};
+    SwitchMenu menu = {
+        .font = "mock.ttf", .capture_extension = "png",
+        .present = h_present, .capture = h_capture,
+        .options = h_options, .activate = h_activate,
+    };
+    assert(switch_menu_poll(&menu, &h));
+    assert(script_pos == SDL_arraysize(script));
+    assert(h.low_calls == 1 && h.low_lock);
+    assert(h.high_on_calls == 1 && h.high_off_calls == 1 && !h.high_lock);
+    assert(h.oneshot_calls == 1);
+    assert(saw_armed_value && saw_confirm_prompt && saw_cancelled);
+    assert(h.present_calls > 10);
+    return 0;
+}
+""",
+                text=True, check=True,
+            )
+            subprocess.run([str(exe)], cwd=root, check=True)
+
+    def test_runtime_menu_high_risk_flags_system4_and_system35(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mock = root / "mock"
+            mock.mkdir()
+            (mock / "SDL.h").write_text(
+                r"""#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#define SDL_arraysize(a) (sizeof(a) / sizeof((a)[0]))
+#define SDL_strlcpy(out, in, size) snprintf(out, size, "%s", in)
+typedef struct SDL_Surface SDL_Surface;
+typedef struct SDL_Renderer SDL_Renderer;
+""",
+                encoding="utf-8",
+            )
+            (mock / "escalayer_modifier.h").write_text(
+                r"""#pragma once
+const char *xsystem35_modifier_current_game(void);
+int xsystem35_modifier_get_locks(void);
+void xsystem35_modifier_set_locks(int mask);
+void xsystem35_modifier_apply_action(const char *spec);
+""",
+                encoding="utf-8",
+            )
+            (mock / "gfx.h").write_text("#pragma once\n#include <stdbool.h>\nbool save_screenshot(const char *p);\n", encoding="utf-8")
+            (mock / "savedata.h").write_text(
+                r"""#pragma once
+#include <stdbool.h>
+#include <stdio.h>
+FILE *atomic_save_open(const char *path, const char *mode, char **tmp_out);
+bool atomic_save_commit(FILE *fp, const char *path, char *tmp, bool backup);
+void atomic_save_abort(FILE *fp, char *tmp);
+""",
+                encoding="utf-8",
+            )
+            # Also verify runtime_menu_system3.cpp still compiles cleanly against runtime_menu.h.
+            (mock / "ags.h").write_text(
+                "#pragma once\nclass AGS { public: bool save_screenshot(const char *); void update_screen(); };\n",
+                encoding="utf-8",
+            )
+            (mock / "msgskip.h").write_text(
+                "#pragma once\nclass MsgSkip { public: bool is_activated() const; void activate(bool); };\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["c++", "-std=c++17", "-Wall", "-I", str(mock), "-I", str(HUB),
+                 "-c", str(HUB / "runtime_menu_system3.cpp"), "-o", str(root / "sys3.o")],
+                check=True,
+            )
+
+            exe = root / "test_high_risk_flags"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(mock), "-I", str(HUB), "-I", str(ENGINE / "include"),
+                 str(HUB / "runtime_menu_system4.c"),
+                 str(HUB / "runtime_menu_system35.c"),
+                 str(ENGINE / "src/cJSON.c"),
+                 "-x", "c", "-", "-o", str(exe)],
+                input=r"""
+#include "runtime_menu.h"
+#include "runtime_menu_engines.h"
+#include "modifier_api.h"
+#include "escalayer_modifier.h"
+#include "savedata.h"
+#include <assert.h>
+#include <string.h>
+
+static const SwitchMenu *captured_menu;
+static const char *s4_game = "";
+static int s4_mask = 0;
+static bool s4_streamer = true;
+static const char *s35_game = "";
+static int s35_locks = 0;
+
+bool switch_menu_poll(const SwitchMenu *menu, void *context) { (void)context; captured_menu = menu; return true; }
+bool switch_menu_capture(const SwitchMenu *menu, void *context, char *f, size_t s) { (void)menu;(void)context;(void)f;(void)s; return true; }
+bool switch_menu_present_sdl(SDL_Renderer *r, SDL_Surface *p) { (void)r;(void)p; return true; }
+bool gfx_switch_menu_present(void *c, SDL_Surface *p) { (void)c;(void)p; return true; }
+bool gfx_switch_menu_capture(void *c, const char *p) { (void)c;(void)p; return true; }
+bool save_screenshot(const char *p) { (void)p; return true; }
+FILE *atomic_save_open(const char *p, const char *m, char **t) { (void)p;(void)m;(void)t; return NULL; }
+bool atomic_save_commit(FILE *fp, const char *p, char *t, bool b) { (void)fp;(void)p;(void)t;(void)b; return false; }
+void atomic_save_abort(FILE *fp, char *t) { (void)fp;(void)t; }
+
+const char *modifier_api_current_game(void) { return s4_game; }
+bool modifier_api_has_streamer_mode(void) { return s4_streamer; }
+bool modifier_api_get_ctrl_skip(void) { return false; }
+void modifier_api_set_ctrl_skip(bool v) { (void)v; }
+int modifier_api_get_font_scale(void) { return 100; }
+int modifier_api_get_scrollbar_scale(void) { return 100; }
+void modifier_api_set_ui_scale(int f, int s) { (void)f;(void)s; }
+static char s4_last_action[128];
+int modifier_api_get_game_lock_mask(const char *g) { assert(!strcmp(g, s4_game)); return s4_mask; }
+void modifier_api_set_game_lock_mask(const char *g, int m) { assert(!strcmp(g, s4_game)); s4_mask = m; }
+void modifier_api_apply_live_action(const char *json) { snprintf(s4_last_action, sizeof(s4_last_action), "%s", json ? json : ""); }
+
+const char *xsystem35_modifier_current_game(void) { return s35_game; }
+int xsystem35_modifier_get_locks(void) { return s35_locks; }
+void xsystem35_modifier_set_locks(int m) { s35_locks = m; }
+void xsystem35_modifier_apply_action(const char *s) { (void)s; }
+
+static void check_sys4_game(const SwitchMenu *m, const char *game, unsigned expected_high_risk)
+{
+    SwitchMenuRow rows[SWITCH_MENU_ROWS];
+    s4_game = game;
+    s4_mask = 0;
+    size_t n = m->options(NULL, true, rows);
+    assert(n > 0);
+    size_t n_locks = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (rows[i].adjustable) {
+            bool want = (expected_high_risk & (1u << n_locks)) != 0;
+            assert(rows[i].confirm == want);
+            n_locks++;
+        } else {
+            /* One-shot global/destructive System 4 actions always require confirmation. */
+            assert(rows[i].confirm);
+        }
+    }
+    /* When all high-risk lock bits are enabled (ON), turning them OFF must not require confirm;
+       one-shot actions stay confirmed. */
+    s4_mask = (int)expected_high_risk;
+    size_t n2 = m->options(NULL, true, rows);
+    assert(n2 == n);
+    for (size_t i = 0; i < n2; ++i) {
+        if (rows[i].adjustable)
+            assert(!rows[i].confirm);
+        else
+            assert(rows[i].confirm);
+    }
+}
+
+static void check_sys35_game(const SwitchMenu *m, const char *game, size_t n_actions,
+                             unsigned action_confirm_mask, size_t n_locks, unsigned lock_confirm_mask)
+{
+    SwitchMenuRow rows[SWITCH_MENU_ROWS];
+    s35_game = game;
+    s35_locks = 0;
+    size_t n = m->options(NULL, true, rows);
+    assert(n == n_actions + n_locks);
+    for (size_t i = 0; i < n_actions; ++i)
+        assert(rows[i].confirm == ((action_confirm_mask & (1u << i)) != 0));
+    for (size_t i = 0; i < n_locks; ++i)
+        assert(rows[n_actions + i].confirm == ((lock_confirm_mask & (1u << i)) != 0));
+    /* When locks are ON, turning them OFF must bypass confirm; one-shot actions stay confirmed. */
+    s35_locks = (int)lock_confirm_mask;
+    assert(m->options(NULL, true, rows) == n);
+    for (size_t i = 0; i < n_actions; ++i)
+        assert(rows[i].confirm == ((action_confirm_mask & (1u << i)) != 0));
+    for (size_t i = 0; i < n_locks; ++i)
+        assert(!rows[n_actions + i].confirm);
+}
+
+int main(void)
+{
+    /* Capture System 4 menu */
+    assert(switch_menu4_poll());
+    const SwitchMenu *s4 = captured_menu;
+    assert(s4);
+    SwitchMenuRow base[SWITCH_MENU_ROWS] = {0};
+    size_t bn = s4->options(NULL, false, base);
+    assert(bn == 3);
+    for (size_t i = 0; i < bn; ++i)
+        assert(!base[i].confirm);
+
+    static const struct { const char *game; unsigned high_risk; } sys4_cases[] = {
+        {"rance10", (1u << 8) | (1u << 9) | (1u << 10)},
+        {"dohnadohna", (1u << 4) | (1u << 5) | (1u << 6)},
+        {"evenicle", (1u << 5)},
+        {"eveniclerance", (1u << 5)},
+        {"eveniclegaiden", (1u << 5)},
+        {"evenicle2", (1u << 5)},
+        {"evenicle2rance", (1u << 5)},
+        {"sengokurance", (1u << 0) | (1u << 2)},
+        {"rance01", (1u << 2)},
+        {"rance02", (1u << 2) | (1u << 3)},
+        {"rance03", (1u << 2)},
+        {"rance06", (1u << 0) | (1u << 3) | (1u << 4)},
+        {"rance08", (1u << 4)},
+        {"rance09", (1u << 4)},
+        {"daibanchou", (1u << 0) | (1u << 2) | (1u << 3)},
+        {"daiteikoku", (1u << 0) | (1u << 1) | (1u << 4)},
+        {"galzoo", (1u << 0) | (1u << 4)},
+        {"toushin3", (1u << 0) | (1u << 4)},
+        {"bladebriders", (1u << 0) | (1u << 4)},
+        {"yorugakuru", (1u << 0) | (1u << 3)},
+        {"waidonyo", (1u << 1)},
+        {"sanbiki", (1u << 0) | (1u << 2) | (1u << 3)},
+        {"dorapeko", (1u << 1)},
+        {"haruurare", (1u << 0) | (1u << 2)},
+        {"oyakorankan", (1u << 1)},
+        {"tsumashibori", (1u << 0) | (1u << 2) | (1u << 4)},
+        {"okusamajun", (1u << 0)},
+        {"okusamantr", (1u << 0)},
+        {"escalayerreboot", (1u << 1) | (1u << 3)},
+        {"ixseal", (1u << 2) | (1u << 3)},
+        {"pascha3", (1u << 0) | (1u << 3) | (1u << 4)},
+        {"haharanman", (1u << 2)},
+        {"tsumamigui3", (1u << 0) | (1u << 3)},
+        {"maman", (1u << 0) | (1u << 2)},
+    };
+    for (size_t i = 0; i < SDL_arraysize(sys4_cases); ++i)
+        check_sys4_game(s4, sys4_cases[i].game, sys4_cases[i].high_risk);
+
+    /* Verify Sengoku Rance one-shot NG+ and Gallery actions require confirm and dispatch JSON. */
+    {
+        SwitchMenuRow sr_rows[SWITCH_MENU_ROWS];
+        s4_game = "sengokurance";
+        s4_mask = 0;
+        size_t sr_n = s4->options(NULL, true, sr_rows);
+        assert(sr_n == 8);
+        assert(!sr_rows[6].adjustable && sr_rows[6].confirm);
+        assert(!sr_rows[7].adjustable && sr_rows[7].confirm);
+        char status[SWITCH_MENU_STATUS] = {0};
+        s4_last_action[0] = 0;
+        s4->activate(NULL, sr_rows[6].action, 0, status);
+        assert(!strcmp(s4_last_action, "{\"srUnlockNgPlus\":true}"));
+        assert(strstr(status, "NG+") != NULL);
+        s4_last_action[0] = 0;
+        status[0] = 0;
+        s4->activate(NULL, sr_rows[7].action, 0, status);
+        assert(!strcmp(s4_last_action, "{\"srUnlockGallery\":true}"));
+        assert(strstr(status, "CG") != NULL);
+    }
+
+    /* Capture System 3.5 menu */
+    captured_menu = NULL;
+    assert(switch_menu35_poll((SDL_Renderer *)1));
+    const SwitchMenu *s35 = captured_menu;
+    assert(s35);
+    memset(base, 0, sizeof(base));
+    assert(s35->options(NULL, false, base) == 1 && !base[0].confirm);
+
+    check_sys35_game(s35, "escalayer", 3, 0, 4, (1u << 3));
+    check_sys35_game(s35, "daiakuji", 4, 0x0Fu, 4, (1u << 0) | (1u << 1) | (1u << 3));
+    check_sys35_game(s35, "rance5d", 4, (1u << 1) | (1u << 2) | (1u << 3), 4, (1u << 2) | (1u << 3));
+    check_sys35_game(s35, "tsumamigui", 3, 0x07u, 2, (1u << 0) | (1u << 1));
+    check_sys35_game(s35, "kichikuou", 3, (1u << 1), 2, (1u << 0));
+    check_sys35_game(s35, "kaerunyo", 3, (1u << 1) | (1u << 2), 2, (1u << 0) | (1u << 1));
+    return 0;
+}
+""",
+                text=True, check=True,
+            )
+            subprocess.run([str(exe)], cwd=root, check=True)
 
 
 class SwitchSaveTest(unittest.TestCase):
@@ -560,6 +1151,409 @@ int main(void)
 """, extra=["-DMODIFIER_OFFLINE_ONLY", str(HUB / "save_presets.c"), str(ENGINE / "src/modifier.c"),
                str(ENGINE / "src/cJSON.c"), *(str(SYS4 / f"src/{s}.c") for s in sources)],
             libraries=["-lz", "-lm"], setup=assets)
+
+    def test_save_editor_high_risk_confirmation_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mock = root / "mock"
+            mock.mkdir()
+            (mock / "switch.h").write_text(
+                r"""#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef int32_t Result;
+#define R_SUCCEEDED(r) ((r) == 0)
+#define R_FAILED(r) ((r) != 0)
+typedef enum { AppletHookType_OnExitRequest = 1 } AppletHookType;
+typedef void (*AppletHookFn)(AppletHookType hook, void *param);
+typedef struct { int unused; } AppletHookCookie;
+typedef struct { int unused; } SwkbdConfig;
+void appletHook(AppletHookCookie *cookie, AppletHookFn fn, void *param);
+Result appletLockExit(void);
+void appletUnlockExit(void);
+Result swkbdCreate(SwkbdConfig *c, int n);
+void swkbdConfigMakePresetDefault(SwkbdConfig *c);
+void swkbdConfigSetHeaderText(SwkbdConfig *c, const char *s);
+void swkbdConfigSetSubText(SwkbdConfig *c, const char *s);
+void swkbdConfigSetInitialText(SwkbdConfig *c, const char *s);
+void swkbdConfigSetStringLenMax(SwkbdConfig *c, size_t len);
+Result swkbdShow(SwkbdConfig *c, char *out, size_t out_size);
+void swkbdClose(SwkbdConfig *c);
+""",
+                encoding="utf-8",
+            )
+            exe = root / "test_save_editor_confirm"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(mock), "-I", str(HUB), "-I", str(ENGINE / "include"),
+                 str(HUB / "save_editor.c"), str(HUB / "save_presets.c"),
+                 str(HUB / "model.c"), str(ENGINE / "src/cJSON.c"),
+                 "-x", "c", "-", "-lpthread", "-lm", "-o", str(exe)],
+                input=r"""
+#include "hub.h"
+#include "platform.h"
+#include "save_presets.h"
+#include "save_storage.h"
+#include "modifier_api.h"
+#include "cJSON.h"
+#include <switch.h>
+#include <assert.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void hub_register_save_editor(HubApp *app);
+
+struct HubApp {
+    const HubScreen *screens[16];
+    size_t screen_count;
+    const HubScreen *stack[12];
+    size_t focus[12];
+    HubGame games[12];
+    bool has_game[12];
+    size_t depth;
+    char heading_title[128];
+    char heading_subtitle[256];
+    char list_titles[8][128];
+    char list_subtitles[8][128];
+    size_t list_count;
+    char dialog_title[128];
+    char toast[128];
+};
+
+static bool progress_active;
+static int local_writes, global_writes;
+static char last_write_json[2048];
+static const char *swkbd_next_value = "0";
+static char local_summary_json[1024];
+static char global_summary_json[1024];
+
+void appletHook(AppletHookCookie *c, AppletHookFn fn, void *p) { (void)c;(void)fn;(void)p; }
+Result appletLockExit(void) { return 0; }
+void appletUnlockExit(void) {}
+Result swkbdCreate(SwkbdConfig *c, int n) { (void)c;(void)n; return 0; }
+void swkbdConfigMakePresetDefault(SwkbdConfig *c) { (void)c; }
+void swkbdConfigSetHeaderText(SwkbdConfig *c, const char *s) { (void)c;(void)s; }
+void swkbdConfigSetSubText(SwkbdConfig *c, const char *s) { (void)c;(void)s; }
+void swkbdConfigSetInitialText(SwkbdConfig *c, const char *s) { (void)c;(void)s; }
+void swkbdConfigSetStringLenMax(SwkbdConfig *c, size_t len) { (void)c;(void)len; }
+Result swkbdShow(SwkbdConfig *c, char *out, size_t out_size)
+{
+    (void)c;
+    snprintf(out, out_size, "%s", swkbd_next_value);
+    return 0;
+}
+void swkbdClose(SwkbdConfig *c) { (void)c; }
+
+const char *hub_root(void) { return "/tmp/alicehub-save-editor-test"; }
+bool hub_asset_path(char out[HUB_PATH_SIZE], const char *rel)
+{
+    return (size_t)snprintf(out, HUB_PATH_SIZE, "romfs:/%s", rel ? rel : "") < HUB_PATH_SIZE;
+}
+void hub_exit_lock(void) {}
+void hub_exit_unlock(void) {}
+void hub_lifecycle_register(HubLifecycleNode *node, HubLifecycleCallback cb, void *userdata)
+{
+    (void)node; (void)cb; (void)userdata;
+}
+bool hub_text_prompt(HubApp *app, const char *header, const char *guide,
+                     const char *initial, bool numeric, char *out, size_t cap)
+{
+    (void)app; (void)header; (void)guide; (void)initial; (void)numeric;
+    snprintf(out, cap, "%s", swkbd_next_value);
+    return true;
+}
+
+bool hub_register_screen(HubApp *app, const HubScreen *s)
+{
+    app->screens[app->screen_count++] = s;
+    return true;
+}
+bool hub_register_action(HubApp *app, HubActionGroup g, const HubActionEntry *e) { (void)app;(void)g;(void)e; return true; }
+bool hub_push(HubApp *app, const char *id, const HubGame *game)
+{
+    for (size_t i = 0; i < app->screen_count; ++i) {
+        if (!strcmp(app->screens[i]->id, id)) {
+            size_t d = app->depth++;
+            app->stack[d] = app->screens[i];
+            app->focus[d] = (size_t)-1;
+            app->has_game[d] = game != NULL;
+            if (game) app->games[d] = *game;
+            return true;
+        }
+    }
+    return false;
+}
+bool hub_pop(HubApp *app) { if (app->depth == 0) return false; --app->depth; return true; }
+void hub_wait_for_release(HubApp *app) { (void)app; }
+void hub_dialog(HubApp *app, const char *t, const char *d) { (void)d; snprintf(app->dialog_title, sizeof(app->dialog_title), "%s", t); }
+void hub_toast(HubApp *app, const char *m) { snprintf(app->toast, sizeof(app->toast), "%s", m); }
+void hub_heading(HubApp *app, const char *t, const char *s)
+{
+    snprintf(app->heading_title, sizeof(app->heading_title), "%s", t ? t : "");
+    snprintf(app->heading_subtitle, sizeof(app->heading_subtitle), "%s", s ? s : "");
+}
+void hub_list(HubApp *app, size_t count, size_t focus, HubItems items, const void *data)
+{
+    (void)focus;
+    app->list_count = count;
+    for (size_t i = 0; i < count && i < 8; ++i) {
+        HubItem it = items(data, i);
+        snprintf(app->list_titles[i], sizeof(app->list_titles[i]), "%s", it.title ? it.title : "");
+        snprintf(app->list_subtitles[i], sizeof(app->list_subtitles[i]), "%s", it.subtitle ? it.subtitle : "");
+    }
+}
+void hub_hints(HubApp *app, const char *a, const char *b, const char *x) { (void)app;(void)a;(void)b;(void)x; }
+void hub_hints_extra(HubApp *app, const char *a, const char *b, const char *x, const char *y, bool p) { (void)app;(void)a;(void)b;(void)x;(void)y;(void)p; }
+bool hub_move_focus(size_t *focus, size_t count, size_t columns, size_t page, HubInput event)
+{
+    (void)columns; (void)page;
+    if (!count) return false;
+    if (event == HUB_DOWN && *focus + 1 < count) { ++*focus; return true; }
+    if (event == HUB_UP && *focus > 0) { --*focus; return true; }
+    return false;
+}
+bool hub_progress_publish(const HubProgress *p) { (void)p; progress_active = true; return true; }
+void hub_progress_remove(const char *id) { (void)id; progress_active = false; }
+
+bool hub_save_supported(const char *game_dir) { (void)game_dir; return true; }
+bool hub_save_recover(const char *save_dir) { (void)save_dir; return true; }
+bool hub_save_scan(const char *save_dir, HubSaveSlots *slots)
+{
+    (void)save_dir;
+    slots->paths = calloc(1, sizeof(*slots->paths));
+    strcpy(slots->paths[0], "LocalSave1.asd");
+    slots->count = 1;
+    return true;
+}
+bool hub_save_join(HubSavePath out, const char *a, const char *b) { snprintf(out, HUB_PATH_SIZE, "%s/%s", a, b); return true; }
+bool hub_save_global_paths(const char *dir, HubSavePath g, HubSavePath c)
+{
+    snprintf(g, HUB_PATH_SIZE, "%s/GlobalSave.asd", dir);
+    snprintf(c, HUB_PATH_SIZE, "%s/Collection.asd", dir);
+    return true;
+}
+bool hub_save_has_backup(const char *path, HubSaveBackup kind) { (void)path;(void)kind; return false; }
+bool hub_save_has_set_backup(const char *dir, HubSaveBackup kind) { (void)dir;(void)kind; return false; }
+bool hub_save_install_unlock(const char *dir, const char *assets) { (void)dir;(void)assets; return true; }
+bool hub_save_restore(const char *path, HubSaveBackup kind) { (void)path;(void)kind; return true; }
+bool hub_save_restore_set(const char *dir, HubSaveBackup kind) { (void)dir;(void)kind; return true; }
+
+char *modifier_api_read_local_save_summary(const char *path) { (void)path; return strdup(local_summary_json); }
+char *modifier_api_read_global_save_summary(const char *g, const char *c) { (void)g;(void)c; return strdup(global_summary_json); }
+bool modifier_api_write_local_save_mod(const char *path, const char *json)
+{
+    (void)path;
+    ++local_writes;
+    snprintf(last_write_json, sizeof(last_write_json), "%s", json);
+    return true;
+}
+bool modifier_api_write_global_save_mod(const char *g, const char *c, const char *json)
+{
+    (void)g; (void)c;
+    ++global_writes;
+    snprintf(last_write_json, sizeof(last_write_json), "%s", json);
+    return true;
+}
+
+static void draw_top(HubApp *app)
+{
+    size_t d = app->depth - 1;
+    app->stack[d]->draw(app, &app->focus[d], app->has_game[d] ? &app->games[d] : NULL);
+}
+
+static bool send_input(HubApp *app, HubInput in)
+{
+    size_t d = app->depth - 1;
+    bool handled = app->stack[d]->input(app, &app->focus[d], app->has_game[d] ? &app->games[d] : NULL, in);
+    if (!handled && in == HUB_BACK)
+        hub_pop(app);
+    return handled;
+}
+
+static void drain_worker(HubApp *app)
+{
+    for (int i = 0; i < 100000; ++i) {
+        draw_top(app);
+        if (!progress_active)
+            return;
+        sched_yield();
+    }
+    assert(false && "worker timed out");
+}
+
+static const char *top_id(const HubApp *app) { return app->stack[app->depth - 1]->id; }
+
+static void open_slot(HubApp *app, const HubGame *game, bool global_slot)
+{
+    app->depth = 0;
+    assert(hub_push(app, "save-editor.menu", game));
+    drain_worker(app);
+    assert(!strcmp(top_id(app), "save-editor.menu"));
+    /* Row 0 = Global save, Row 1 = Install full unlock, Row 2 = LocalSave1.asd */
+    app->focus[app->depth - 1] = global_slot ? 0 : 2;
+    send_input(app, HUB_CONFIRM);
+    assert(!strcmp(top_id(app), "save-editor.fields"));
+    drain_worker(app);
+}
+
+int main(void)
+{
+    snprintf(local_summary_json, sizeof(local_summary_json),
+        "{\"valid\":true,\"foodTicket\":10,\"cardCount\":5,\"charCount\":4}");
+    snprintf(global_summary_json, sizeof(global_summary_json),
+        "{\"hasGlobal\":true,\"hasCollection\":true,\"hasCommonSystemData\":true,"
+        "\"totalClearPoint\":10,\"CollectionClearB\":0,\"OpenMonsterpedia\":0,"
+        "\"TrophyComplete\":0,\"CardComplete\":0,\"charRankCount\":3,\"takeOverCardCount\":3}");
+
+    HubApp app = {0};
+    hub_register_save_editor(&app);
+    HubGame game;
+    assert(hub_game_init(&game, HUB_XSYSTEM4, "Rance10"));
+
+    /* --- Part 1: ALL 4 local presets require save-editor.confirm (default Cancel at index 0) --- */
+    open_slot(&app, &game, false);
+    for (size_t p = 0; p < hub_save_preset_count(false); ++p) {
+        /* Enter presets screen (row 0 on fields screen) */
+        app.focus[app.depth - 1] = 0;
+        send_input(&app, HUB_CONFIRM);
+        assert(!strcmp(top_id(&app), "save-editor.presets"));
+        draw_top(&app);
+        app.focus[app.depth - 1] = p;
+
+        int before = local_writes;
+        send_input(&app, HUB_CONFIRM);
+        assert(!strcmp(top_id(&app), "save-editor.confirm"));
+        assert(local_writes == before);
+
+        /* Default focus must be 0 ("Cancel"), subtitle must name preset */
+        draw_top(&app);
+        assert(app.focus[app.depth - 1] == 0);
+        assert(!strcmp(app.list_titles[0], "Cancel"));
+        assert(!strcmp(app.list_titles[1], "Apply preset"));
+        assert(strstr(app.heading_subtitle, hub_save_preset_label(false, p)) != NULL);
+
+        /* Cancel via row 0 -> stays on presets, zero writes */
+        send_input(&app, HUB_CONFIRM);
+        assert(!strcmp(top_id(&app), "save-editor.presets"));
+        assert(local_writes == before);
+
+        /* Re-open confirm and cancel via B (HUB_BACK) -> stays on presets, zero writes */
+        send_input(&app, HUB_CONFIRM);
+        assert(!strcmp(top_id(&app), "save-editor.confirm"));
+        send_input(&app, HUB_BACK);
+        assert(!strcmp(top_id(&app), "save-editor.presets"));
+        assert(local_writes == before);
+
+        /* Re-open confirm, move Down to index 1, press A -> applies preset and pops back to fields */
+        send_input(&app, HUB_CONFIRM);
+        draw_top(&app);
+        send_input(&app, HUB_DOWN);
+        assert(app.focus[app.depth - 1] == 1);
+        send_input(&app, HUB_CONFIRM);
+        assert(!strcmp(top_id(&app), "save-editor.fields"));
+        drain_worker(&app);
+        assert(local_writes == before + 1);
+    }
+
+    /* --- Part 2: Local ordinary edit saves directly on X; ALL 5 local bulk fields require confirm --- */
+    /* Available local rows: 0=Presets, 1=foodTicket, 2=setCardCount, 3=cardAtkBonus, 4=cardHpBonus, 5=setCharStar, 6=setCharExp */
+    swkbd_next_value = "77";
+    app.focus[app.depth - 1] = 1; /* foodTicket (ordinary) */
+    send_input(&app, HUB_CONFIRM);
+    int writes_before = local_writes;
+    send_input(&app, HUB_ACTION);
+    assert(!strcmp(top_id(&app), "save-editor.fields"));
+    drain_worker(&app);
+    assert(local_writes == writes_before + 1);
+    assert(strstr(last_write_json, "\"foodTicket\":77") != NULL);
+
+    for (size_t row = 2; row <= 6; ++row) {
+        swkbd_next_value = "5";
+        app.focus[app.depth - 1] = row;
+        send_input(&app, HUB_CONFIRM);
+        writes_before = local_writes;
+        send_input(&app, HUB_ACTION);
+        assert(!strcmp(top_id(&app), "save-editor.confirm"));
+        draw_top(&app);
+        assert(app.focus[app.depth - 1] == 0 && !strcmp(app.list_titles[0], "Cancel"));
+        /* Cancel preserves pending edits without writing */
+        send_input(&app, HUB_CONFIRM);
+        assert(!strcmp(top_id(&app), "save-editor.fields"));
+        assert(local_writes == writes_before);
+        /* Press X again, Down + A confirms and writes */
+        send_input(&app, HUB_ACTION);
+        assert(!strcmp(top_id(&app), "save-editor.confirm"));
+        draw_top(&app);
+        send_input(&app, HUB_DOWN);
+        send_input(&app, HUB_CONFIRM);
+        assert(!strcmp(top_id(&app), "save-editor.fields"));
+        drain_worker(&app);
+        assert(local_writes == writes_before + 1);
+    }
+
+    /* --- Part 3: Global preset + all 4 completion flags + 2 global bulk fields require confirm --- */
+    open_slot(&app, &game, true);
+    /* Global preset */
+    app.focus[app.depth - 1] = 0;
+    send_input(&app, HUB_CONFIRM);
+    assert(!strcmp(top_id(&app), "save-editor.presets"));
+    draw_top(&app);
+    send_input(&app, HUB_CONFIRM);
+    assert(!strcmp(top_id(&app), "save-editor.confirm"));
+    draw_top(&app);
+    assert(app.focus[app.depth - 1] == 0);
+    assert(strstr(app.heading_subtitle, hub_save_preset_label(true, 0)) != NULL);
+    send_input(&app, HUB_DOWN);
+    send_input(&app, HUB_CONFIRM);
+    assert(!strcmp(top_id(&app), "save-editor.fields"));
+    drain_worker(&app);
+    assert(global_writes == 1);
+
+    /* Available global rows: 0=Presets, 1=totalClearPoint (ordinary),
+       2=CollectionClearB, 3=OpenMonsterpedia, 4=TrophyComplete, 5=CardComplete,
+       6=setAllCharRank, 7=setTakeOverCardCount */
+    swkbd_next_value = "42";
+    app.focus[app.depth - 1] = 1; /* totalClearPoint (ordinary) */
+    send_input(&app, HUB_CONFIRM);
+    send_input(&app, HUB_ACTION);
+    assert(!strcmp(top_id(&app), "save-editor.fields"));
+    drain_worker(&app);
+    assert(global_writes == 2);
+
+    for (size_t row = 2; row <= 7; ++row) {
+        swkbd_next_value = "1";
+        app.focus[app.depth - 1] = row;
+        send_input(&app, HUB_CONFIRM);
+        int gb = global_writes;
+        send_input(&app, HUB_ACTION);
+        assert(!strcmp(top_id(&app), "save-editor.confirm"));
+        draw_top(&app);
+        assert(app.focus[app.depth - 1] == 0 && !strcmp(app.list_titles[0], "Cancel"));
+        send_input(&app, HUB_BACK);
+        assert(!strcmp(top_id(&app), "save-editor.fields"));
+        assert(global_writes == gb);
+        send_input(&app, HUB_ACTION);
+        assert(!strcmp(top_id(&app), "save-editor.confirm"));
+        draw_top(&app);
+        send_input(&app, HUB_DOWN);
+        send_input(&app, HUB_CONFIRM);
+        assert(!strcmp(top_id(&app), "save-editor.fields"));
+        drain_worker(&app);
+        assert(global_writes == gb + 1);
+    }
+
+    /* Cleanly exit fields & menu */
+    send_input(&app, HUB_BACK);
+    send_input(&app, HUB_BACK);
+    return 0;
+}
+""",
+                text=True, check=True,
+            )
+            subprocess.run([str(exe)], cwd=root, check=True)
 
 
 class SwitchHubTest(unittest.TestCase):
@@ -993,6 +1987,167 @@ int main(void)
                 check=True,
             )
             subprocess.run([str(Path(tmp) / "test")], cwd=tmp, check=True)
+
+    def test_switch_touch_mouse_hint_enabled_before_sdl_init(self):
+        video = (ENGINE / "src/video.c").read_text(encoding="utf-8")
+        gfx_init = re.search(r"^int gfx_init\(void\)\s*\r?\n\{.*?^\}", video, re.M | re.S)
+        self.assertIsNotNone(gfx_init)
+        body = gfx_init.group()
+        hint_match = re.search(
+            r"#if defined\(ALICEHUB_IOS\) \|\| defined\(__SWITCH__\)\s*"
+            r"(?://[^\n]*\r?\n\s*)*"
+            r'SDL_SetHint\(SDL_HINT_TOUCH_MOUSE_EVENTS,\s*"1"\);',
+            body,
+        )
+        sdl_init_match = re.search(r"SDL_Init\(flags\)", body)
+        self.assertIsNotNone(hint_match, "gfx_init must set SDL_HINT_TOUCH_MOUSE_EVENTS=1 for __SWITCH__")
+        self.assertIsNotNone(sdl_init_match)
+        self.assertLess(hint_match.start(), sdl_init_match.start())
+
+    def test_controller_runtime_gl_touch_event_filters_virtual_button_motion_and_clicks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mock = root / "mock"
+            mock.mkdir()
+            (mock / "SDL.h").write_text(
+                r"""#pragma once
+#include <stdint.h>
+#define SDL_arraysize(a) (sizeof(a) / sizeof((a)[0]))
+#define SDL_MOUSE_TOUCHID ((SDL_TouchID)-1)
+#define SDL_TOUCH_MOUSEID ((uint32_t)-1)
+typedef int32_t SDL_JoystickID;
+typedef int64_t SDL_TouchID;
+typedef int64_t SDL_FingerID;
+typedef struct SDL_Joystick SDL_Joystick;
+typedef struct SDL_GameController SDL_GameController;
+typedef struct SDL_Window { int w, h; } SDL_Window;
+typedef struct SDL_Renderer SDL_Renderer;
+typedef struct { int x, y, w, h; } SDL_Rect;
+typedef struct { uint8_t r, g, b, a; } SDL_Color;
+typedef int SDL_BlendMode;
+enum { SDL_BLENDMODE_BLEND = 1 };
+typedef enum {
+    SDL_CONTROLLER_BUTTON_A = 0, SDL_CONTROLLER_BUTTON_B, SDL_CONTROLLER_BUTTON_X, SDL_CONTROLLER_BUTTON_Y,
+    SDL_CONTROLLER_BUTTON_BACK, SDL_CONTROLLER_BUTTON_GUIDE, SDL_CONTROLLER_BUTTON_START,
+    SDL_CONTROLLER_BUTTON_LEFTSTICK, SDL_CONTROLLER_BUTTON_RIGHTSTICK,
+    SDL_CONTROLLER_BUTTON_LEFTSHOULDER, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,
+    SDL_CONTROLLER_BUTTON_DPAD_UP, SDL_CONTROLLER_BUTTON_DPAD_DOWN,
+    SDL_CONTROLLER_BUTTON_DPAD_LEFT, SDL_CONTROLLER_BUTTON_DPAD_RIGHT
+} SDL_GameControllerButton;
+typedef enum {
+    SDL_CONTROLLER_AXIS_LEFTX = 0, SDL_CONTROLLER_AXIS_LEFTY,
+    SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY,
+    SDL_CONTROLLER_AXIS_TRIGGERLEFT, SDL_CONTROLLER_AXIS_TRIGGERRIGHT
+} SDL_GameControllerAxis;
+enum {
+    SDL_APP_WILLENTERBACKGROUND = 1, SDL_APP_DIDENTERBACKGROUND,
+    SDL_MULTIGESTURE, SDL_FINGERDOWN, SDL_FINGERMOTION, SDL_FINGERUP,
+    SDL_MOUSEBUTTONDOWN, SDL_MOUSEBUTTONUP, SDL_MOUSEMOTION
+};
+typedef struct { SDL_TouchID touchId; SDL_FingerID fingerId; float x, y; } SDL_TouchFingerEvent;
+typedef struct { SDL_TouchID touchId; } SDL_MultiGestureEvent;
+typedef struct { uint32_t which; int x, y; } SDL_MouseButtonEvent;
+typedef struct { uint32_t which; int x, y; } SDL_MouseMotionEvent;
+typedef struct {
+    uint32_t type;
+    SDL_TouchFingerEvent tfinger;
+    SDL_MultiGestureEvent mgesture;
+    SDL_MouseButtonEvent button;
+    SDL_MouseMotionEvent motion;
+} SDL_Event;
+static inline uint8_t SDL_GameControllerGetButton(SDL_GameController *c, SDL_GameControllerButton b) { (void)c; (void)b; return 0; }
+static inline int16_t SDL_GameControllerGetAxis(SDL_GameController *c, SDL_GameControllerAxis a) { (void)c; (void)a; return 0; }
+static inline int SDL_GetNumTouchFingers(SDL_TouchID t) { (void)t; return 0; }
+static inline void SDL_GetWindowSize(SDL_Window *w, int *pw, int *ph) { *pw = w->w; *ph = w->h; }
+static inline void SDL_SetRenderDrawColor(SDL_Renderer *r, uint8_t a, uint8_t b, uint8_t c, uint8_t d) { (void)r;(void)a;(void)b;(void)c;(void)d; }
+static inline void SDL_RenderFillRect(SDL_Renderer *r, const SDL_Rect *rc) { (void)r;(void)rc; }
+static inline void SDL_RenderGetLogicalSize(SDL_Renderer *r, int *w, int *h) { (void)r; *w = 1280; *h = 720; }
+static inline void SDL_GetRendererOutputSize(SDL_Renderer *r, int *w, int *h) { (void)r; *w = 1280; *h = 720; }
+static inline void SDL_GetRenderDrawColor(SDL_Renderer *r, uint8_t *a, uint8_t *b, uint8_t *c, uint8_t *d) { (void)r; *a=*b=*c=*d=0; }
+static inline void SDL_GetRenderDrawBlendMode(SDL_Renderer *r, SDL_BlendMode *m) { (void)r; *m = 0; }
+static inline void SDL_SetRenderDrawBlendMode(SDL_Renderer *r, SDL_BlendMode m) { (void)r; (void)m; }
+""",
+                encoding="utf-8",
+            )
+            (root / "sdmc:/switch/alicehub").mkdir(parents=True)
+            exe = root / "test_gl_touch"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(mock), "-I", str(HUB),
+                 str(HUB / "model.c"), str(HUB / "controller_profile.c"),
+                 str(HUB / "controller_runtime.c"),
+                 "-x", "c", "-", "-o", str(exe)],
+                input=r"""
+#include "controller_runtime.h"
+#include <assert.h>
+
+int main(void)
+{
+    ControllerProfile profile;
+    controller_profile_defaults(&profile);
+    profile.touch_enabled = true;
+    assert(controller_profile_save(HUB_ROOT, NULL, &profile));
+    switch_controls_load("xsystem4", "xsystem4/games/Rance10");
+    assert(switch_controls_touch_enabled());
+
+    SDL_Window win = { .w = 1280, .h = 720 };
+    bool redraw = false;
+
+    // Default CP_A is cell (col=14, row=6) -> pixels [1120..1199] x [480..559] on 1280x720.
+    // 1. SDL2 sends SDL_MOUSEMOTION(SDL_TOUCH_MOUSEID) BEFORE SDL_MOUSEBUTTONDOWN!
+    SDL_Event motion_btn = { .type = SDL_MOUSEMOTION, .motion = { .which = SDL_TOUCH_MOUSEID, .x = 1120, .y = 480 } };
+    assert(switch_controls_gl_touch_event(&motion_btn, &win, &redraw));
+
+    SDL_Event down_btn = { .type = SDL_MOUSEBUTTONDOWN, .button = { .which = SDL_TOUCH_MOUSEID, .x = 1120, .y = 480 } };
+    assert(switch_controls_gl_touch_event(&down_btn, &win, &redraw));
+
+    SDL_Event fdown_btn = { .type = SDL_FINGERDOWN, .tfinger = { .touchId = 0, .fingerId = 1, .x = 1120.5f / 1280.0f, .y = 480.5f / 720.0f } };
+    redraw = false;
+    assert(switch_controls_gl_touch_event(&fdown_btn, &win, &redraw));
+    assert(redraw);
+    assert(switch_controls_buttons(0) & (1u << CP_A));
+
+    // Dragging off the button onto the game area stays suppressed while overlay_mouse is active.
+    SDL_Event drag_off = { .type = SDL_MOUSEMOTION, .motion = { .which = SDL_TOUCH_MOUSEID, .x = 640, .y = 360 } };
+    assert(switch_controls_gl_touch_event(&drag_off, &win, &redraw));
+
+    // Release clears overlay_mouse and consumes the synthetic mouse up.
+    SDL_Event up_btn = { .type = SDL_MOUSEBUTTONUP, .button = { .which = SDL_TOUCH_MOUSEID, .x = 640, .y = 360 } };
+    assert(switch_controls_gl_touch_event(&up_btn, &win, &redraw));
+    SDL_Event fup_btn = { .type = SDL_FINGERUP, .tfinger = { .touchId = 0, .fingerId = 1, .x = 0.5f, .y = 0.5f } };
+    redraw = false;
+    assert(switch_controls_gl_touch_event(&fup_btn, &win, &redraw));
+    assert(redraw);
+
+    // 2. Game-area touch-mouse motion, press, and release pass straight through to xsystem4.
+    SDL_Event motion_game = { .type = SDL_MOUSEMOTION, .motion = { .which = SDL_TOUCH_MOUSEID, .x = 640, .y = 360 } };
+    SDL_Event down_game = { .type = SDL_MOUSEBUTTONDOWN, .button = { .which = SDL_TOUCH_MOUSEID, .x = 640, .y = 360 } };
+    SDL_Event fdown_game = { .type = SDL_FINGERDOWN, .tfinger = { .touchId = 0, .fingerId = 2, .x = 0.5f, .y = 0.5f } };
+    SDL_Event up_game = { .type = SDL_MOUSEBUTTONUP, .button = { .which = SDL_TOUCH_MOUSEID, .x = 640, .y = 360 } };
+    SDL_Event fup_game = { .type = SDL_FINGERUP, .tfinger = { .touchId = 0, .fingerId = 2, .x = 0.5f, .y = 0.5f } };
+    assert(!switch_controls_gl_touch_event(&motion_game, &win, &redraw));
+    assert(!switch_controls_gl_touch_event(&down_game, &win, &redraw));
+    assert(!switch_controls_gl_touch_event(&fdown_game, &win, &redraw));
+    assert(!switch_controls_gl_touch_event(&up_game, &win, &redraw));
+    assert(!switch_controls_gl_touch_event(&fup_game, &win, &redraw));
+
+    // 3. Real mouse events (which != SDL_TOUCH_MOUSEID) are never suppressed.
+    SDL_Event real_motion = { .type = SDL_MOUSEMOTION, .motion = { .which = 0, .x = 1150, .y = 520 } };
+    assert(!switch_controls_gl_touch_event(&real_motion, &win, &redraw));
+
+    // 4. Docked 1080p cell boundaries (col=14 -> [1680..1799], row=6 -> [720..839]).
+    SDL_Window docked = { .w = 1920, .h = 1080 };
+    SDL_Event docked_edge = { .type = SDL_MOUSEMOTION, .motion = { .which = SDL_TOUCH_MOUSEID, .x = 1799, .y = 839 } };
+    SDL_Event docked_outside = { .type = SDL_MOUSEMOTION, .motion = { .which = SDL_TOUCH_MOUSEID, .x = 1800, .y = 839 } };
+    assert(switch_controls_gl_touch_event(&docked_edge, &docked, &redraw));
+    assert(!switch_controls_gl_touch_event(&docked_outside, &docked, &redraw));
+    return 0;
+}
+""",
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], cwd=root, check=True)
 
     def test_model_and_handoff(self):
         hub = Path(__file__).resolve().parents[3] / "cmake/switch/hub"
