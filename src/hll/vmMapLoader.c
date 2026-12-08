@@ -93,10 +93,12 @@ static int vmMapLoader_New(int map_no)
 	map_data = file_read(path, &map_size);
 	if (!map_data) {
 		WARNING("Cannot read %s", path);
-	} else if (memcmp(map_data, "Map", 4)) {
+		map_size = 0;
+	} else if (map_size < 32 || memcmp(map_data, "Map", 4)) {
 		WARNING("%s: Wrong magic bytes", path);
 		free(map_data);
 		map_data = NULL;
+		map_size = 0;
 	} else {
 		mt19937_xorcode(map_data + 4, map_size - 4, 12753);
 	}
@@ -110,6 +112,7 @@ void vmMapLoader_Release(void)
 	if (map_data) {
 		free(map_data);
 		map_data = NULL;
+		map_size = 0;
 	}
 }
 
@@ -146,14 +149,17 @@ static int vmMapLoader_GetNumofBaseCG(void)
 
 static int vmMapLoader_IsMove(int x, int y)
 {
-	if (!map_data)
+	if (!map_data || map_size < 32)
 		return -1;
 	int w = LittleEndian_getDW(map_data, 4);
 	int h = LittleEndian_getDW(map_data, 8);
-	if (x < 0 || x >= w || y < 0 || y > h)
+	if (w <= 0 || h <= 0 || x < 0 || x >= w || y < 0 || y >= h)
 		return 0;
-	uint8_t *table = map_data + LittleEndian_getDW(map_data, 16);
-	return table[y * w + x];
+	uint32_t offset = LittleEndian_getDW(map_data, 16);
+	size_t idx = (size_t)y * (size_t)w + (size_t)x;
+	if (offset > map_size || idx >= map_size - offset)
+		return 0;
+	return map_data[offset + idx];
 }
 
 static int vmMapLoader_GetFigure(int x, int y)

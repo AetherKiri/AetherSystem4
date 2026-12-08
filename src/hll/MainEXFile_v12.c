@@ -1,5 +1,7 @@
 /* AIN v12 name-based EX readers, GPL-2.0-or-later. */
 #include <ctype.h>
+#include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "system4/ain.h"
@@ -310,9 +312,28 @@ static bool mainex_exists(struct string *name, int id)
 static bool mainex_aexists(struct string *name, int index, int id) { return avalue(name, index, id); }
 static bool mainex_a2exists(struct string *name, int row, int col, int id) { return a2value(name, row, col, id); }
 
+static bool ex_value_to_int(const struct ex_value *v, int *out)
+{
+	if (!v || !out)
+		return false;
+	if (v->type == EX_INT) {
+		*out = v->i;
+		return true;
+	}
+	if (v->type == EX_FLOAT) {
+		double d = (double)v->f;
+		if (isfinite(d) && d >= (double)INT_MIN && d <= (double)INT_MAX) {
+			*out = (int)d;
+			return true;
+		}
+	}
+	return false;
+}
+
 static int int_value(struct ex_value *v, int fallback)
 {
-	return v && v->type == EX_INT ? v->i : fallback;
+	int out;
+	return ex_value_to_int(v, &out) ? out : fallback;
 }
 
 static float float_value(struct ex_value *v, float fallback)
@@ -577,8 +598,8 @@ static bool mainex_save(struct page **out)
 		}
 	}
 
-	struct ain_type type = { .data = AIN_INT, .struc = -1 };
-	struct page *page = v12_array_new(&type, nr_ints, false);
+	union vm_value dim = { .i = nr_ints };
+	struct page *page = alloc_array(1, &dim, AIN_ARRAY_INT, -1, false);
 	for (int i = 0; i < nr_ints; i++)
 		page->values[i].i = LittleEndian_getDW(buf, i * 4);
 	free(buf);
@@ -680,7 +701,7 @@ static struct string *child_name_cstr(struct ex *ex, const char *path, bool leaf
 		return NULL;
 	int n = 0;
 	struct string *found = NULL;
-	if (!*path) {
+	if (!*path || (path[0] == '.' && !path[1])) {
 		for (unsigned i = 0; i < ex->nr_blocks; i++) {
 			if ((ex->blocks[i].val.type != EX_TREE) != leaf)
 				continue;
@@ -747,7 +768,8 @@ static bool name_list(struct string *path, struct page **out, int id, bool leaf)
 
 	struct ex_tree *tree = NULL;
 	int count = 0;
-	if (!*subpath) {
+	bool is_root = !*subpath || (subpath[0] == '.' && !subpath[1]);
+	if (is_root) {
 		for (unsigned i = 0; i < ex->nr_blocks; i++) {
 			if ((ex->blocks[i].val.type != EX_TREE) == leaf)
 				count++;
@@ -767,7 +789,7 @@ static bool name_list(struct string *path, struct page **out, int id, bool leaf)
 	struct page *page = alloc_array(1, &dim, AIN_ARRAY_STRING, -1, false);
 	if (count > 0) {
 		int idx = 0;
-		if (!*subpath) {
+		if (is_root) {
 			for (unsigned i = 0; i < ex->nr_blocks; i++) {
 				if ((ex->blocks[i].val.type != EX_TREE) != leaf)
 					continue;
@@ -808,8 +830,8 @@ static bool mainex_format_names(struct string *name, struct page **out, int id)
 	if (!v || v->type != EX_TABLE || !v->t)
 		return false;
 	int count = (int)v->t->nr_fields;
-	struct ain_type type = { .data = AIN_STRING, .struc = -1 };
-	struct page *page = v12_array_new(&type, count, false);
+	union vm_value dim = { .i = count };
+	struct page *page = alloc_array(1, &dim, AIN_ARRAY_STRING, -1, false);
 	for (int i = 0; i < count; i++) {
 		int slot = page->values[i].i;
 		free_string(heap[slot].s);
@@ -852,10 +874,7 @@ static struct ex_value *ra2value(struct string *name, int row, struct string *fi
 
 static bool out_int(struct ex_value *v, int *out)
 {
-	if (!out || !v || v->type != EX_INT)
-		return false;
-	*out = v->i;
-	return true;
+	return ex_value_to_int(v, out);
 }
 
 static bool out_float(struct ex_value *v, float *out)

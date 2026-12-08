@@ -187,7 +187,7 @@ void skybox_free(struct skybox *s)
 
 void skybox_render(struct skybox *s, const mat4 view_transform, const mat4 proj_transform)
 {
-	if (!s || !glIsVertexArray(s->vao) || !glIsTexture(s->texture))
+	if (!s || !s->vao || !s->texture)
 		return;
 	glDepthFunc(GL_LEQUAL);
 	glUseProgram(s->shader.program);

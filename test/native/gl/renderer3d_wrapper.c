@@ -310,6 +310,7 @@ static void setup_reign_normal_test_program(GLuint prog, GLuint white_tex)
     glUniform4f(glGetUniformLocation(prog, "uv_tiling"), 1.0f, 1.0f, 1.0f, 1.0f);
     glUniform1i(glGetUniformLocation(prog, "use_normal_map"), GL_FALSE);
     glUniform1i(glGetUniformLocation(prog, "use_blend_texture"), GL_FALSE);
+    glUniform1i(glGetUniformLocation(prog, "use_vertex_color"), GL_FALSE);
     glUniform1i(glGetUniformLocation(prog, "use_specular_map"), GL_FALSE);
     glUniform1f(glGetUniformLocation(prog, "alpha_mod"), 1.0f);
     glUniform3f(glGetUniformLocation(prog, "global_ambient"), 0.0f, 0.0f, 0.0f);
@@ -590,6 +591,7 @@ void test_re_renderer_assert_valid(void *ptr, int cg_no)
 {
     struct RE_renderer *r = ptr;
     assert(r->program && glIsProgram(r->program));
+    assert(r->use_vertex_color >= 0);
     assert(r->depth_buffer && glIsRenderbuffer(r->depth_buffer));
     assert(r->shadow.program && glIsProgram(r->shadow.program));
     assert(r->shadow.fbo && glIsFramebuffer(r->shadow.fbo));
@@ -597,8 +599,170 @@ void test_re_renderer_assert_valid(void *ptr, int cg_no)
     assert(r->outline.program && glIsProgram(r->outline.program));
     assert(r->billboard_particle_vao && glIsVertexArray(r->billboard_particle_vao));
     assert(r->billboard_instance_vao && glIsVertexArray(r->billboard_instance_vao));
+    GLint normal_enabled = 0;
+    glBindVertexArray(r->billboard_particle_vao);
+    glGetVertexAttribiv(VATTR_NORMAL, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &normal_enabled);
+    assert(normal_enabled == GL_TRUE);
+    normal_enabled = 0;
+    glBindVertexArray(r->billboard_instance_vao);
+    glGetVertexAttribiv(VATTR_NORMAL, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &normal_enabled);
+    assert(normal_enabled == GL_TRUE);
+    glBindVertexArray(0);
     struct billboard_texture *bt = ht_get_int(r->billboard_textures_by_no, cg_no, NULL);
     assert(bt && bt->texture && glIsTexture(bt->texture));
+}
+
+void test_reign_disabled_vertex_color_and_billboard_gles3(void)
+{
+    GLint orig_draw_fbo = 0, orig_read_fbo = 0, orig_vp[4];
+    GLboolean orig_depth = glIsEnabled(GL_DEPTH_TEST);
+    GLboolean orig_cull = glIsEnabled(GL_CULL_FACE);
+    GLboolean orig_blend = glIsEnabled(GL_BLEND);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &orig_draw_fbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &orig_read_fbo);
+    glGetIntegerv(GL_VIEWPORT, orig_vp);
+
+    GLuint rt = 0, fbo = 0;
+    glGenTextures(1, &rt);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, rt);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 32, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt, 0);
+    assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+
+    glViewport(0, 0, 32, 16);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    GLuint white_tex = create_white_1x1_texture();
+    GLuint prog = load_shader("shaders/reign.v.glsl", "shaders/reign.f.glsl", RE_SEAL_PLUGIN);
+    mat4 ident = GLM_MAT4_IDENTITY_INIT;
+    mat3 ident3 = GLM_MAT3_IDENTITY_INIT;
+    glUseProgram(prog);
+    glUniformMatrix4fv(glGetUniformLocation(prog, "local_transform"), 1, GL_FALSE, ident[0]);
+    glUniformMatrix4fv(glGetUniformLocation(prog, "view_transform"), 1, GL_FALSE, ident[0]);
+    glUniformMatrix4fv(glGetUniformLocation(prog, "proj_transform"), 1, GL_FALSE, ident[0]);
+    glUniformMatrix3fv(glGetUniformLocation(prog, "normal_transform"), 1, GL_FALSE, ident3[0]);
+    glUniformMatrix4fv(glGetUniformLocation(prog, "shadow_transform"), 1, GL_FALSE, ident[0]);
+    glUniform3f(glGetUniformLocation(prog, "camera_pos"), 0.0f, 0.0f, 2.0f);
+    glUniform4f(glGetUniformLocation(prog, "uv_tiling"), 1.0f, 1.0f, 1.0f, 1.0f);
+    glUniform2f(glGetUniformLocation(prog, "uv_scroll"), 0.0f, 0.0f);
+    glUniform1i(glGetUniformLocation(prog, "has_bones"), GL_FALSE);
+    glUniform1i(glGetUniformLocation(prog, "use_normal_map"), GL_FALSE);
+    glUniform1i(glGetUniformLocation(prog, "use_blend_texture"), GL_FALSE);
+    glUniform1i(glGetUniformLocation(prog, "use_specular_map"), GL_FALSE);
+    glUniform1i(glGetUniformLocation(prog, "nolighting"), GL_TRUE);
+    glUniform1f(glGetUniformLocation(prog, "grayscale_rate"), 0.0f);
+    glUniform1f(glGetUniformLocation(prog, "alpha_mod"), 1.0f);
+    glUniform3f(glGetUniformLocation(prog, "instance_ambient"), 0.0f, 0.0f, 0.0f);
+    glUniform3f(glGetUniformLocation(prog, "diffuse_mod"), 1.0f, 1.0f, 1.0f);
+    glUniform1i(glGetUniformLocation(prog, "diffuse_type"), DIFFUSE_EMISSIVE);
+    glUniform1f(glGetUniformLocation(prog, "shadow_darkness"), 0.0f);
+    glUniform1i(glGetUniformLocation(prog, "alpha_mode"), ALPHA_TEST);
+    glUniform1i(glGetUniformLocation(prog, "fog_type"), 0);
+    glUniform3f(glGetUniformLocation(prog, "specular_color"), 0.0f, 0.0f, 0.0f);
+    glUniform1f(glGetUniformLocation(prog, "specular_shininess"), 0.0f);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, white_tex);
+    glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+
+    // Left quad: VAO WITH VATTR_COLOR enabled (green).
+    struct colored_vert { float pos[3]; float nrm[3]; float uv[2]; float col[4]; };
+    const struct colored_vert left_verts[6] = {
+        { { -1.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 0.5f }, { 0.0f, 1.0f, 0.0f, 1.0f } },
+        { {  0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 0.5f }, { 0.0f, 1.0f, 0.0f, 1.0f } },
+        { {  0.0f,  1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 0.5f }, { 0.0f, 1.0f, 0.0f, 1.0f } },
+        { { -1.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 0.5f }, { 0.0f, 1.0f, 0.0f, 1.0f } },
+        { {  0.0f,  1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 0.5f }, { 0.0f, 1.0f, 0.0f, 1.0f } },
+        { { -1.0f,  1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 0.5f }, { 0.0f, 1.0f, 0.0f, 1.0f } },
+    };
+    GLuint vao_col = 0, vbo_col = 0;
+    glGenVertexArrays(1, &vao_col);
+    glBindVertexArray(vao_col);
+    glGenBuffers(1, &vbo_col);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_col);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(left_verts), left_verts, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(VATTR_POS);
+    glVertexAttribPointer(VATTR_POS, 3, GL_FLOAT, GL_FALSE, sizeof(struct colored_vert), (void *)offsetof(struct colored_vert, pos));
+    glEnableVertexAttribArray(VATTR_NORMAL);
+    glVertexAttribPointer(VATTR_NORMAL, 3, GL_FLOAT, GL_FALSE, sizeof(struct colored_vert), (void *)offsetof(struct colored_vert, nrm));
+    glEnableVertexAttribArray(VATTR_UV);
+    glVertexAttribPointer(VATTR_UV, 2, GL_FLOAT, GL_FALSE, sizeof(struct colored_vert), (void *)offsetof(struct colored_vert, uv));
+    glEnableVertexAttribArray(VATTR_COLOR);
+    glVertexAttribPointer(VATTR_COLOR, 4, GL_FLOAT, GL_FALSE, sizeof(struct colored_vert), (void *)offsetof(struct colored_vert, col));
+
+    glUniform1i(glGetUniformLocation(prog, "use_vertex_color"), GL_TRUE);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    // Right quad: VAO WITHOUT VATTR_COLOR (like Evenicle m_01_07 terrain & Chara models).
+    // Deliberately poison generic VATTR_COLOR=(0,0,0,0) to emulate Adreno/Mali/PowerVR GLES3 bugs.
+    struct plain_vert { float pos[3]; float nrm[3]; float uv[2]; };
+    const struct plain_vert right_verts[6] = {
+        { { 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 0.5f } },
+        { { 1.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 0.5f } },
+        { { 1.0f,  1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 0.5f } },
+        { { 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 0.5f } },
+        { { 1.0f,  1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 0.5f } },
+        { { 0.0f,  1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 0.5f } },
+    };
+    GLuint vao_plain = 0, vbo_plain = 0;
+    glGenVertexArrays(1, &vao_plain);
+    glBindVertexArray(vao_plain);
+    glGenBuffers(1, &vbo_plain);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_plain);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(right_verts), right_verts, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(VATTR_POS);
+    glVertexAttribPointer(VATTR_POS, 3, GL_FLOAT, GL_FALSE, sizeof(struct plain_vert), (void *)offsetof(struct plain_vert, pos));
+    glEnableVertexAttribArray(VATTR_NORMAL);
+    glVertexAttribPointer(VATTR_NORMAL, 3, GL_FLOAT, GL_FALSE, sizeof(struct plain_vert), (void *)offsetof(struct plain_vert, nrm));
+    glEnableVertexAttribArray(VATTR_UV);
+    glVertexAttribPointer(VATTR_UV, 2, GL_FLOAT, GL_FALSE, sizeof(struct plain_vert), (void *)offsetof(struct plain_vert, uv));
+    glDisableVertexAttribArray(VATTR_COLOR);
+
+    glVertexAttrib4f(VATTR_COLOR, 0.0f, 0.0f, 0.0f, 0.0f);
+    glVertexAttrib1f(VATTR_BLEND_WEIGHT, 1.0f);
+    glUniform1i(glGetUniformLocation(prog, "use_vertex_color"), GL_FALSE);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    unsigned char px[32 * 16 * 4];
+    glReadPixels(0, 0, 32, 16, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    assert(glGetError() == GL_NO_ERROR);
+
+    unsigned char *left = &px[(8 * 32 + 8) * 4];
+    unsigned char *right = &px[(8 * 32 + 24) * 4];
+    assert(left[0] <= 2 && left[1] >= 253 && left[2] <= 2 && left[3] >= 253);
+    assert(right[0] >= 253 && right[1] >= 253 && right[2] >= 253 && right[3] >= 253);
+
+    reset_default_vertex_attribs();
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glDeleteVertexArrays(1, &vao_col);
+    glDeleteBuffers(1, &vbo_col);
+    glDeleteVertexArrays(1, &vao_plain);
+    glDeleteBuffers(1, &vbo_plain);
+    glUseProgram(0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &white_tex);
+    if (orig_depth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    if (orig_cull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+    if (orig_blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)orig_draw_fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)orig_read_fbo);
+    glViewport(orig_vp[0], orig_vp[1], orig_vp[2], orig_vp[3]);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &rt);
+    assert(glGetError() == GL_NO_ERROR);
 }
 
 void test_re_renderer_destroy(void *ptr)

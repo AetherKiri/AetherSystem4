@@ -72,6 +72,7 @@ void sprite_free(struct sact_sprite *sp)
 
 static void sprite_init_texture(struct sact_sprite *sp)
 {
+	gfx_remap_texture(&sp->texture);
 	if (!sp->texture.handle) {
 		if (sp->sp.has_alpha)
 			gfx_init_texture_rgba(&sp->texture, sp->rect.w, sp->rect.h, sp->color);

@@ -816,7 +816,7 @@ int main(void) {
 #include <string.h>
 typedef uint32_t Uint32;
 typedef int64_t int64_t;
-enum { SDL_PEEKEVENT = 1, SDL_APP_WILLENTERBACKGROUND = 0x103, SDL_APP_DIDENTERFOREGROUND = 0x106, VK_CONTROL = 17 };
+enum { SDL_PEEKEVENT = 1, SDL_GETEVENT = 2, SDL_APP_WILLENTERBACKGROUND = 0x103, SDL_APP_DIDENTERBACKGROUND = 0x104, SDL_APP_DIDENTERFOREGROUND = 0x106, VK_CONTROL = 17 };
 typedef struct { Uint32 type; } SDL_Event;
 static SDL_Event queue[32];
 static int queue_len = 0;
@@ -846,12 +846,22 @@ static void SDL_PumpEvents(void) {
     }
 }
 static int SDL_PeepEvents(SDL_Event *events, int numevents, int action, Uint32 minType, Uint32 maxType) {
-    assert(action == SDL_PEEKEVENT);
+    assert(action == SDL_PEEKEVENT || action == SDL_GETEVENT);
     int out = 0;
-    for (int i = 0; i < queue_len && out < numevents; i++) {
-        if (queue[i].type >= minType && queue[i].type <= maxType)
-            events[out++] = queue[i];
+    int kept = 0;
+    for (int i = 0; i < queue_len; i++) {
+        if (out < numevents && queue[i].type >= minType && queue[i].type <= maxType) {
+            if (events)
+                events[out] = queue[i];
+            out++;
+            if (action == SDL_GETEVENT)
+                continue;
+        }
+        if (action == SDL_GETEVENT)
+            queue[kept++] = queue[i];
     }
+    if (action == SDL_GETEVENT)
+        queue_len = kept;
     return out;
 }
 static void gfx_android_on_background(void) { s_android_in_background = true; bg_calls++; }
@@ -862,10 +872,13 @@ static void clear_active_touch_fingers(void) { cleared_touch_fingers++; }
 static void release_long_touch_ctrl(void) {}
 static void reset_gamepad_transient_state(void) {}
 static void reset_movie_hold_state(void) {}
+static void movie_on_background(bool v) { (void)v; }
 static void mixer_set_app_backgrounded(bool v) { (void)v; }
+static void mixer_retry_audio_device(void) {}
 static void savedata_flush_on_background(void) {}
 ''' + '\n'.join([
             function('src/video.c', 'bool gfx_android_consume_lifecycle_event'),
+            function('src/video.c', 'void gfx_android_pump_lifecycle'),
             function('src/video.c', 'void gfx_android_delay'),
             function('src/input.c', 'static void on_app_will_enter_background'),
             function('src/input.c', 'static void on_app_did_enter_foreground'),
@@ -1433,8 +1446,10 @@ int main(void) {
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 typedef unsigned int GLenum;
 typedef float mat4[4][4];
@@ -1463,7 +1478,7 @@ static void run_draw_shader(struct shader *s, Texture *dst, Texture *src, mat4 m
 static void restore_blend_mode(void) { restore_calls++; }
 
 static bool sys4_text_is_gbk = false;
-static struct { int face; } font_metrics;
+static struct { int face; char name[128]; } font_metrics;
 static int font_warnings = 0;
 static const char *display_sjis0(const char *s) { return s; }
 static void sys_warning(const char *fmt, ...) { (void)fmt; font_warnings++; }

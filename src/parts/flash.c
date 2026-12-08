@@ -126,7 +126,7 @@ static void define_sound(struct parts_flash *f, struct swf_tag_define_sound *tag
 static int do_action(struct parts_flash *f, struct swf_tag_do_action *tag)
 {
 	int seek_frame = -1;
-	for (struct swf_action *a = tag->actions; a->code != ACTION_END; a = a->next) {
+	for (struct swf_action *a = tag->actions; a && a->code != ACTION_END; a = a->next) {
 		switch (a->code) {
 		case ACTION_PLAY:
 			f->has_ended = false;
@@ -308,9 +308,9 @@ static void define_sprite(struct parts_flash *f, struct swf_tag_define_sprite *t
 	slot->value = obj;
 }
 
-static bool parts_flash_seek_internal(struct parts_flash *f, int frame, bool stop_on_action_stop)
+static bool parts_flash_seek_internal(struct parts_flash *f, int frame, bool stop_on_action_stop, int depth)
 {
-	if (!f->swf || frame < 0 || f->current_frame == frame)
+	if (!f->swf || frame < 0 || f->current_frame == frame || depth >= 32)
 		return false;
 
 	if (f->current_frame > frame) {
@@ -364,7 +364,7 @@ static bool parts_flash_seek_internal(struct parts_flash *f, int frame, bool sto
 					return true;
 				}
 				// XXX: ensure one frame is rendered when seeking to start
-				return parts_flash_seek_internal(f, target, stop_on_action_stop);
+				return parts_flash_seek_internal(f, target, stop_on_action_stop, depth + 1);
 			}
 			break;
 		case TAG_PLACE_OBJECT2:
@@ -387,7 +387,7 @@ static bool parts_flash_seek_internal(struct parts_flash *f, int frame, bool sto
 
 bool parts_flash_seek(struct parts_flash *f, int frame)
 {
-	return parts_flash_seek_internal(f, frame, false);
+	return parts_flash_seek_internal(f, frame, false, 0);
 }
 
 bool parts_flash_update(struct parts_flash *f, int passed_time)
@@ -399,7 +399,7 @@ bool parts_flash_update(struct parts_flash *f, int passed_time)
 	if (!delta_frame)
 		return false;
 	f->elapsed -= muldiv(delta_frame, 256000, f->swf->frame_rate);
-	return parts_flash_seek_internal(f, f->current_frame + delta_frame, true);
+	return parts_flash_seek_internal(f, f->current_frame + delta_frame, true, 0);
 }
 
 bool PE_ExistsFlashFile(struct string *flash_filename)

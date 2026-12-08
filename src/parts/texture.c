@@ -36,12 +36,28 @@ static void suspend_texture(struct parts_state *state, Texture *texture)
 	glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, &b->wrap_t);
 	uLong raw_size = (uLong)texture->w * texture->h * 4;
 	void *pixels = gfx_get_pixels(texture);
+	if (!pixels) {
+		free(b);
+		return;
+	}
 	b->size = compressBound(raw_size);
-	b->data = xmalloc(b->size);
-	if (compress2(b->data, &b->size, pixels, raw_size, Z_BEST_SPEED) != Z_OK)
-		VM_ERROR("Could not compress a suspended Parts texture");
+	b->data = malloc(b->size);
+	if (!b->data) {
+		free(pixels);
+		free(b);
+		return;
+	}
+	if (compress2(b->data, &b->size, pixels, raw_size, Z_BEST_SPEED) != Z_OK) {
+		free(pixels);
+		free(b->data);
+		free(b);
+		WARNING("Could not compress a suspended Parts texture");
+		return;
+	}
 	free(pixels);
-	b->data = xrealloc(b->data, b->size);
+	uint8_t *shrunk = realloc(b->data, b->size ? b->size : 1);
+	if (shrunk)
+		b->data = shrunk;
 	b->next = state->texture_backups;
 	state->texture_backups = b;
 	gfx_delete_texture(texture);

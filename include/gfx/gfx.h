@@ -89,6 +89,7 @@ void gfx_reset_frame_pacer(void);
 void gfx_android_on_background(void);
 void gfx_android_on_foreground(void);
 void gfx_android_delay(Uint32 ms);
+void gfx_android_pump_lifecycle(void);
 void gfx_idle_frame_sleep(Uint32 ms);
 bool gfx_android_consume_lifecycle_event(Uint32 event_type);
 float gfx_get_frame_rate(void);
@@ -242,5 +243,9 @@ void gfx_blend_alpha(Texture *dst, int dx, int dy, Texture *src, int sx, int sy,
 void gfx_copy_stretch_blend_straight_alpha(Texture *dst, int dx, int dy, int dw, int dh,
 		Texture *src, int sx, int sy, int sw, int sh);
 void gfx_draw_shape_mask(Texture *dst, int dx, int dy, int w, int h, const uint8_t *cov, SDL_Color color, int mode);
+
+#ifdef __SWITCH__
+void gfx_switch_drain_deleted_textures(void);
+#endif
 
 #endif /* SYSTEM4_SDL_CORE_H */

@@ -18,6 +18,7 @@
 
 #include "system4.h"
 #include "system4/ain.h"
+#include "system4/string.h"
 
 #include "vm.h"
 #include "hll.h"
@@ -27,8 +28,17 @@
 
 HLL_WARN_UNIMPLEMENTED( , void, KiwiSoundEngine, SetGlobalFocus, possibly_unused int nNum);
 
-//int KiwiSoundEngine_Sound_GetGroupNum(int nCh);
-//static bool KiwiSoundEngine_Sound_PrepareFromFile(int ch, struct string *filename);
+static bool KiwiSoundEngine_Sound_PrepareFromFile(int ch, struct string *filename)
+{
+	if (!filename || !filename->size)
+		return false;
+	char *path = gamedir_path_icase(filename->text);
+	if (!path)
+		path = gamedir_path(filename->text);
+	int r = wav_prepare_from_file(ch, path);
+	free(path);
+	return !!r;
+}
 
 static int KiwiSoundEngine_GetMasterGroup(void)
 {
@@ -132,9 +142,9 @@ HLL_LIBRARY(KiwiSoundEngine,
 	    HLL_EXPORT(Sound_StopFade, wav_stop_fade),
 	    HLL_EXPORT(Sound_IsFade, wav_is_fading),
 	    HLL_EXPORT(Sound_GetTimeLength, wav_get_time_length),
-	    HLL_TODO_EXPORT(Sound_GetGroupNum, KiwiSoundEngine_Sound_GetGroupNum),
+	    HLL_EXPORT(Sound_GetGroupNum, wav_get_group_num),
 	    HLL_EXPORT(Sound_GetGroupNumFromDataNum, wav_get_group_num_from_data_num),
-	    HLL_TODO_EXPORT(Sound_PrepareFromFile, KiwiSoundEngine_Sound_PrepareFromFile),
+	    HLL_EXPORT(Sound_PrepareFromFile, KiwiSoundEngine_Sound_PrepareFromFile),
 	    HLL_EXPORT(Sound_GetDataLength, wav_get_data_length),
 	    HLL_EXPORT(GetMasterGroup, KiwiSoundEngine_GetMasterGroup),
 	    HLL_EXPORT(GetBGMGroup, KiwiSoundEngine_GetBGMGroup),

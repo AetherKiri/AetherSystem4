@@ -14,6 +14,8 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <limits.h>
+#include <math.h>
 #include <string.h>
 
 #include "system4/ex.h"
@@ -387,18 +389,31 @@ static bool MainEXFile_RA2Exists(int handle, int row, struct string *format_name
 	return ex_col_from_name(t, format_name->text) >= 0;
 }
 
+static bool ex_value_to_int(struct ex_value *v, int *data)
+{
+	if (!v || !data)
+		return 0;
+	if (v->type == EX_INT) {
+		*data = v->i;
+		return 1;
+	}
+	if (v->type == EX_FLOAT) {
+		double d = (double)v->f;
+		if (isfinite(d) && d >= (double)INT_MIN && d <= (double)INT_MAX) {
+			*data = (int)d;
+			return 1;
+		}
+	}
+	if (v->type != 0)
+		WARNING("Value is not an integer");
+	return 0;
+}
+
 static bool MainEXFile_Int(int handle, int *data)
 {
 	if (handle <= 0 || (unsigned)handle >= nr_handles)
 		return 0;
-	if (handles[handle]->type != EX_INT) {
-		if (handles[handle]->type != 0)
-			WARNING("Value is not an integer");
-		return 0;
-	}
-
-	*data = handles[handle]->i;
-	return 1;
+	return ex_value_to_int(handles[handle], data);
 }
 
 static bool ex_value_to_float(struct ex_value *v, float *data)
@@ -447,17 +462,7 @@ static bool MainEXFile_AInt(int handle, int index, int *data)
 	if (!list)
 		return 0;
 
-	struct ex_value *v = ex_list_get(list, index);
-	if (!v)
-		return 0;
-	if (v->type != EX_INT) {
-		if (v->type != 0)
-			WARNING("Value is not an integer");
-		return 0;
-	}
-
-	*data = v->i;
-	return 1;
+	return ex_value_to_int(ex_list_get(list, index), data);
 }
 
 static bool MainEXFile_AFloat(int handle, int index, float *data)
@@ -496,17 +501,7 @@ static bool MainEXFile_A2Int(int handle, int row, int col, int *data)
 	if (!t)
 		return 0;
 
-	struct ex_value *v = ex_table_get(t, row, col);
-	if (!v)
-		return 0;
-	if (v->type != EX_INT) {
-		if (v->type != 0)
-			WARNING("Value is not an integer");
-		return 0;
-	}
-
-	*data = v->i;
-	return 1;
+	return ex_value_to_int(ex_table_get(t, row, col), data);
 }
 
 static bool MainEXFile_A2Float(int handle, int row, int col, float *data)
@@ -636,7 +631,7 @@ static struct string *MainEXFile_ChildName(struct string *tree_path, bool leaf, 
 			*count_out = 0;
 		return NULL;
 	}
-	if (!tree_path->size) {
+	if (!tree_path->size || (tree_path->size == 1 && tree_path->text[0] == '.')) {
 		for (unsigned i = 0; i < ex->nr_blocks; i++) {
 			if ((ex->blocks[i].val.type != EX_TREE) != leaf)
 				continue;

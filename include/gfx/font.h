@@ -151,7 +151,7 @@ extern bool gfx_text_advance_edges;
 void gfx_font_init(void);
 void ft_font_init(void);
 struct font *ft_font_load(const char *path);
-#if defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_LINUX)
+#if defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__ANDROID__)
 void ft_font_set_fallback(struct font *font, struct font *fallback);
 #endif
 #if defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED)
@@ -180,6 +180,7 @@ bool gfx_get_font_strikeout(void);
 int gfx_get_font_space(void);
 SDL_Color gfx_get_font_color(void);
 void gfx_set_font_name(const char *name);
+const char *gfx_get_font_name(void);
 
 struct font_size *gfx_font_get_size(unsigned face, float size);
 int gfx_get_fnl_substitute_y_pad(unsigned face, float size);

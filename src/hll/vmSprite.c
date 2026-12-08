@@ -91,6 +91,8 @@ static void update_animation(void)
 			sp->anime->current_frame = 0;
 			continue;
 		}
+		if (sp->anime->total_frame_time <= 0)
+			continue;
 		int t = (now - sp->anime->time_origin) % sp->anime->total_frame_time;
 		int frame;
 		for (frame = 0; t >= sp->anime->frame_times[frame]; frame++)
@@ -105,6 +107,8 @@ static void update_animation(void)
 static void render_surface(int surface, int type, int current, Rectangle *rect, Point *pos)
 {
 	struct vm_surface *sf = vm_surface_get(surface);
+	if (!sf)
+		return;
 	Texture *src = &sf->texture;
 	Texture *dst = gfx_main_surface();
 	int sx = 0;
@@ -113,9 +117,13 @@ static void render_surface(int surface, int type, int current, Rectangle *rect, 
 	int dy = rect->y + (pos ? pos->y : 0);
 	int w = pos ? src->w : rect->w;
 	int h = pos ? src->h : rect->h;
+	if (w <= 0 || h <= 0)
+		return;
 
 	if (current) {
 		int col = sf->w / w;
+		if (col <= 0)
+			return;
 		sx = current % col * w;
 		sy = current / col * h;
 	}

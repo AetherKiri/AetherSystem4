@@ -102,6 +102,8 @@ static void DrawMovie3_UpdateVolume_float(float volume)
 
 static void *DrawMovie3_ResolveUpdateVolume(const struct ain_hll_function *f)
 {
+	if (f->nr_arguments == 0)
+		return DrawMovie2_UpdateVolume;
 	if (f->nr_arguments == 1 && f->arguments[0].type.data == AIN_FLOAT)
 		return DrawMovie3_UpdateVolume_float;
 	return DrawMovie3_UpdateVolume;

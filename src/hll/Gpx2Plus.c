@@ -343,7 +343,7 @@ static void Gpx2Plus_CopyStretchBlendAMap(int surface, int dx, int dy, int dWidt
 	struct texture *src = get_texture(srcSurface);
 	if (!dst || !src)
 		return;
-	gfx_copy_stretch_amap(dst, dx, dy, dWidth, dHeight, src, sx, sy, sWidth, sHeight);
+	gfx_copy_stretch_blend_amap(dst, dx, dy, dWidth, dHeight, src, sx, sy, sWidth, sHeight);
 }
 
 // void StretchBlendScreen2x2(int nDestSurface, int nDx, int nDy, int nSrcSurface, int nSx, int nSy, int nWidth, int nHeight);
@@ -660,8 +660,10 @@ static void gpx_effect_oscillate(struct gpx_effect_params *e, float progress)
 	int w = e->w, h = e->h;
 
 	if (progress < 1.0) {
-		int delta_x = rand() % (e->w / 10) - (e->w / 20);
-		int delta_y = rand() % (e->h / 10) - (e->h / 20);
+		int rx = e->w / 10;
+		int ry = e->h / 10;
+		int delta_x = rx > 0 ? (rand() % rx) - (e->w / 20) : 0;
+		int delta_y = ry > 0 ? (rand() % ry) - (e->h / 20) : 0;
 		if (delta_x >= 0)
 			dx += delta_x;
 		else

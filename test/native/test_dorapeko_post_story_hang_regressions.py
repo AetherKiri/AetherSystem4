@@ -462,6 +462,7 @@ static uint32_t fake_time = 0;
 
 static int vm_time(void) { return (int)fake_time; }
 static void vm_sleep(int ms) { fake_time += (uint32_t)ms; }
+static bool vm_reset_requested(void) { return false; }
 static void sprite_call_plugins(void) {}
 static void scene_render(void) { render_calls++; }
 static void gfx_swap(void) { swap_calls++; }

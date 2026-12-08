@@ -444,6 +444,7 @@ float parts_message_window_alpha_rate = 1.0f;
 void parts_text_end_session(void) {}
 void parts_activity_end_session(void) {}
 void parts_motion_end_session(void) {}
+void parts_motion_restore_state(bool a, int t, int e) { (void)a;(void)t;(void)e; }
 void parts_scrollbar_end_session(void) {}
 bool parts_is_dirty(void) { return false; }
 void parts_engine_dirty(void) {}
@@ -457,6 +458,8 @@ void parts_debug_init(void) {}
 cJSON *parts_sprite_to_json(struct sprite *sp, bool v) { (void)sp;(void)v; return NULL; }
 void parts_clear_motion(struct parts *p) { (void)p; }
 void parts_add_motion(struct parts *p, struct parts_motion *m) { (void)p;(void)m; }
+void PE_AddMotionSound(int no, int bt) { (void)no;(void)bt; }
+void PE_AddMotionSound_name(struct string *name, int bt) { (void)name;(void)bt; }
 void parts_input_reset_part(struct parts *p) { (void)p; }
 void parts_input_reset(void) {}
 bool parts_input_is_busy(void) { return false; }
@@ -472,10 +475,16 @@ void PE_ReleaseMessage(void) {}
 struct string *PE_GetClickMissSoundName(void) { return string_ref(&EMPTY_STRING); }
 void PE_SetClickMissSoundName(struct string *s) { (void)s; }
 void parts_cproc_cache_clear(void) {}
+void parts_cproc_set_cache_budget(size_t max_bytes, int max_count) { (void)max_bytes; (void)max_count; }
 void parts_add_cp_op(struct parts_construction_process *c, struct parts_cp_op *op) { (void)c; free(op); }
 bool parts_clear_construction_process(struct parts_construction_process *c) { (void)c; return true; }
 bool parts_build_construction_process(struct parts *p, struct parts_construction_process *c) { (void)p;(void)c; return true; }
 void parts_flat_cache_clear(void) {}
+void parts_flat_set_idle_limit(int max_idle) { (void)max_idle; }
+void parts_flat_set_idle_vram_budget(size_t max_bytes) { (void)max_bytes; }
+void asset_cg_clear_base_cache(void) {}
+void asset_cg_set_base_cache_budget(size_t max_bytes) { (void)max_bytes; }
+bool parts_flat_is_origin_centered(const struct parts_flat *f) { (void)f; return false; }
 void parts_flat_free(struct parts_flat *f) { (void)f; }
 bool parts_flat_load(struct parts *p, struct parts_flat *f, struct string *n) { (void)p;(void)f;(void)n; return false; }
 bool parts_flat_update(struct parts_flat *f, int t) { (void)f;(void)t; return false; }
@@ -492,6 +501,8 @@ bool parts_flash_load(struct parts *p, struct parts_flash *f, struct string *n) 
 bool parts_flash_seek(struct parts_flash *f, int fr) { (void)f;(void)fr; return false; }
 bool parts_flash_update(struct parts_flash *f, int t) { (void)f;(void)t; return false; }
 void parts_text_free(struct parts_text *t) { (void)t; }
+void parts_text_set_cache_limit(int max_entries) { (void)max_entries; }
+void parts_text_flush_idle_glyphs(void) {}
 void parts_text_append(struct parts *p, struct parts_text *t, struct string *s) { (void)p;(void)t;(void)s; }
 struct string *parts_text_line_get(struct parts_text_line *l) { (void)l; return string_ref(&EMPTY_STRING); }
 void parts_text_rerender_all(struct parts *p, struct parts_text *t) { (void)p;(void)t; }

@@ -89,6 +89,8 @@ struct sound_motion {
 	bool played;
 };
 
+TAILQ_HEAD(sound_motion_list, sound_motion);
+
 struct parts_text_char {
 	Texture t;
 	Texture t_edge;
@@ -104,6 +106,7 @@ struct parts_text_char {
 struct parts_text_line {
 	struct parts_text_char *chars;
 	int nr_chars;
+	int cap_chars;
 	unsigned height;
 	float width;
 	int line_space;
@@ -443,6 +446,7 @@ struct parts_flat_asset {
 	int end_frame;
 	int width;
 	int height;
+	size_t vram_bytes;
 	bool origin_centered;
 	struct parts_flat_asset *prev;
 	struct parts_flat_asset *next;
@@ -586,6 +590,8 @@ struct parts_scrollbar {
 
 struct parts_message_window {
 	bool active, fixed, key_show;
+	bool use_read_color;
+	SDL_Color read_color;
 	int inactive_color[3], text_origin, text_speed, flat_wait_frame;
 	Rectangle text_area;
 	struct string *cg_name, *flat_name, *text, *function;
@@ -698,6 +704,8 @@ struct parts_controller_stack {
 	int active;  // stack index or PARTS_CONTROLLER_SYSTEM_OVERLAY
 	int ids[PARTS_CONTROLLER_STACK_MAX];
 	int overlay_id;
+	int input_roots[PARTS_CONTROLLER_STACK_MAX];
+	int overlay_input_root;
 };
 extern bool parts_multi_controller;
 
@@ -773,6 +781,9 @@ extern float parts_message_window_mul_color_rate;
 extern float parts_message_window_alpha_rate;
 
 // for save.c
+struct page;
+bool PE_SavePartsNative(int parts_no, struct page **buffer);
+bool PE_LoadPartsNative(int parts_no, struct page **buffer);
 void parts_list_resort(struct parts *parts);
 void parts_component_dirty(struct parts *parts);
 void parts_recalculate_hitbox(struct parts *parts);
@@ -781,6 +792,7 @@ void parts_widget_create(struct parts *parts);
 void parts_checkbox_create(struct parts *parts);
 void parts_widget_create_deferred(struct parts *parts, int type);
 void parts_widget_end_batch(struct parts *parts);
+const char *parts_utf8_to_cjk_literal_enc(const char *literal, bool gbk);
 const char *parts_utf8_to_cjk_literal(const char *literal);
 void parts_widget_free(struct parts *parts);
 void parts_widget_rebuild(struct parts *parts);
@@ -829,6 +841,7 @@ bool PE_SetPartsCGThread(int parts_no, struct string *cg_name, int state);
 bool PE_IsThreadLoading(int parts_no, int state);
 bool PE_IsExistWorkerThread(void);
 void parts_set_mixed_display_text(bool enable);
+void parts_set_allow_mixed_display_text(bool allow);
 bool parts_uses_mixed_display_text(void);
 char *parts_prepare_display_text(const char *text);
 void parts_text_append(struct parts *parts, struct parts_text *t, struct string *text);
@@ -874,8 +887,12 @@ void parts_render(struct parts *parts);
 void parts_render_family(struct parts *parts);
 
 // motion.c
+typedef void (*parts_motion_save_snapshot_t)(bool *is_motion_out, int *t_out, int *end_t_out,
+		const struct parts_motion_list **global_out, const struct sound_motion_list **sounds_out);
+extern parts_motion_save_snapshot_t parts_motion_save_snapshot_fn;
 void parts_clear_motion(struct parts *parts);
 void parts_motion_end_session(void);
+void parts_motion_restore_state(bool active, int t, int end_t);
 void parts_activity_end_session(void);
 void parts_scrollbar_end_session(void);
 void parts_add_motion(struct parts *parts, struct parts_motion *motion);
@@ -910,6 +927,7 @@ enum parts_message_type {
 	PARTS_MSG_DROP_LEAVE     = 13,
 	PARTS_MSG_KEY_TRIGGER    = 14,
 	PARTS_MSG_KEY_DOWN       = 15,
+	PARTS_MSG_KEY_PRESS      = 16,
 	PARTS_MSG_KEY_UP         = 17,
 	PARTS_MSG_FOCUS_IN       = 18,
 	PARTS_MSG_FOCUS_OUT      = 19,
@@ -935,6 +953,7 @@ bool parts_build_construction_process(struct parts *parts,
 		struct parts_construction_process *cproc);
 bool parts_clear_construction_process(struct parts_construction_process *cproc);
 void parts_cproc_cache_clear(void);
+void parts_cproc_set_cache_budget(size_t max_bytes, int max_count);
 
 // flash.c
 void parts_flash_free(struct parts_flash *f);
@@ -945,6 +964,8 @@ bool parts_flash_seek(struct parts_flash *f, int frame);
 // flat.c
 void parts_flat_free(struct parts_flat *f);
 void parts_flat_cache_clear(void);
+void parts_flat_set_idle_limit(int max_idle);
+void parts_flat_set_idle_vram_budget(size_t max_bytes);
 bool parts_flat_load(struct parts *parts, struct parts_flat *f, struct string *filename);
 bool parts_flat_is_origin_centered(const struct parts_flat *f);
 void parts_flat_recover_widget_skin(struct parts_flat *f, bool suspended);
@@ -1026,6 +1047,8 @@ void parts_update_layout_tree(struct parts *parts);
 struct text_style parts_get_effective_text_style(const struct text_style *src);
 struct text_style parts_get_effective_text_style_pct(const struct text_style *src, int pct);
 void parts_text_rerender_all(struct parts *parts, struct parts_text *t);
+void parts_text_set_cache_limit(int max_entries);
+void parts_text_flush_idle_glyphs(void);
 void parts_widget_rebuild_label(struct parts *parts);
 void parts_scrollbar_hitbox(struct parts *parts, int state, Rectangle *out_hitbox);
 struct parts_context *parts_get_back_scene(void);

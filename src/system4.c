@@ -27,6 +27,7 @@
 #include <time.h>
 #include <math.h>
 #include <limits.h>
+#include <stdatomic.h>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
@@ -51,6 +52,9 @@
 #endif
 #if defined(__SWITCH__) || defined(ALICEHUB_LINUX)
 #include "launcher.h"
+#endif
+#ifdef __SWITCH__
+#include <switch.h>
 #endif
 #if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 #include "hub/controller_runtime.h"
@@ -90,6 +94,8 @@ void vm_end_session(void);
 void set_msgskip_delay(struct ain *ain, unsigned ms);
 void apply_game_specific_hacks(struct ain *ain);
 void parts_set_mixed_display_text(bool enable);
+void parts_set_allow_mixed_display_text(bool allow);
+void parts_configure_switch_memory_budgets(bool applet_mode);
 
 #ifdef __ANDROID__
 static pthread_t android_sdl_main_thread;
@@ -153,6 +159,7 @@ struct config config = {
 	.text_x_scale = 1.0,
 	.manual_text_x_scale = false,
 	.save_format = SAVE_FORMAT_RSM,
+	.text_encoding = TEXT_ENCODING_AUTO,
 	.msgskip_delay = 0,
 
 	.bgi_path = NULL,
@@ -189,7 +196,11 @@ static void reset_config(void)
 		.default_volume = 100,
 		.text_x_scale = 1.0,
 		.save_format = SAVE_FORMAT_RSM,
+		.text_encoding = TEXT_ENCODING_AUTO,
 	};
+	sys4_set_text_gbk(false);
+	parts_set_mixed_display_text(false);
+	parts_set_allow_mixed_display_text(true);
 }
 #endif
 
@@ -422,13 +433,21 @@ static char *user_config_path(struct ini_entry *entry, const char *basedir)
 
 static bool set_encoding(const char *name)
 {
-	if (!strcasecmp(name, "sjis")) {
-		sys4_set_text_gbk(false);
-	} else if (!strcasecmp(name, "gbk")) {
-		sys4_set_text_gbk(true);
+	if (!strcasecmp(name, "auto")) {
+		config.text_encoding = TEXT_ENCODING_AUTO;
+	} else if (!strcasecmp(name, "sjis") || !strcasecmp(name, "shift_jis")
+			|| !strcasecmp(name, "shift-jis") || !strcasecmp(name, "cp932")) {
+		config.text_encoding = TEXT_ENCODING_SJIS;
+	} else if (!strcasecmp(name, "gbk") || !strcasecmp(name, "gb2312")
+			|| !strcasecmp(name, "gb18030") || !strcasecmp(name, "cp936")) {
+		config.text_encoding = TEXT_ENCODING_GBK;
+	} else if (!strcasecmp(name, "utf8") || !strcasecmp(name, "utf-8")) {
+		config.text_encoding = TEXT_ENCODING_UTF8;
 	} else {
 		return false;
 	}
+	if (config.text_encoding != TEXT_ENCODING_AUTO)
+		sys4_set_text_gbk(config.text_encoding != TEXT_ENCODING_SJIS);
 	return true;
 }
 
@@ -561,23 +580,21 @@ static char *get_save_path(const char *dir_name, const char *utf8_game_name_over
 	return save_dir;
 }
 
-static bool cstr_has_non_ascii(const char *s)
-{
-	if (!s)
-		return false;
-	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-		if (*p >= 0x80)
-			return true;
-	}
-	return false;
-}
-
 static void config_init_with_utf8_codename(const char *utf8_code_name)
 {
 	bool omitted_game_name = !config.game_name;
 	config.home_dir = get_xsystem4_home();
 	if (omitted_game_name)
 		config.game_name = xstrdup(config.ain_filename);
+	bool game_name_non_ascii = false;
+	if (config.game_name) {
+		for (const unsigned char *p = (const unsigned char *)config.game_name; *p; p++) {
+			if (*p >= 0x80) {
+				game_name_non_ascii = true;
+				break;
+			}
+		}
+	}
 	if ((config.game_name && (strstr(config.game_name, "\xc0\xbc\xcb\xb9")
 				|| strstr(config.game_name, "\xb6\xe0\xc4\xc8")
 				|| strstr(config.game_name, "\xcf\xc4\xcd\xde")
@@ -599,13 +616,13 @@ static void config_init_with_utf8_codename(const char *utf8_code_name)
 				|| strstr(config.game_name, "\xbf\xa8\xc0\xad\xb1\xa3\xbb\xa4\xd0\xad\xbb\xe1")))
 			|| (config.ain_filename && strstr(config.ain_filename, "\xc6\xde\xa4\xb7\xa4\xdc\xa4\xea"))
 			|| (config.ain_filename && !strcasecmp(config.ain_filename, "Rance10.ain")
-				&& cstr_has_non_ascii(config.game_name)
+				&& game_name_non_ascii
 				&& !strstr(config.game_name, "\x83\x89\x83\x93\x83\x58"))
 			|| (config.ain_filename && !strcasecmp(config.ain_filename, "dohnadohna.ain")
-				&& cstr_has_non_ascii(config.game_name)
+				&& game_name_non_ascii
 				&& !strstr(config.game_name, "\x83\x68\x81\x5b\x83\x69"))
 			|| (config.ain_filename && !strcasecmp(config.ain_filename, "Evenicle.ain")
-				&& cstr_has_non_ascii(config.game_name)
+				&& game_name_non_ascii
 				&& !strstr(config.game_name, "\x83\x43\x83\x75\x83\x6a\x83\x4e\x83\x8b"))) {
 		sys4_set_text_gbk(true);
 	}
@@ -672,6 +689,15 @@ static char *resolve_configured_ain_path(const char *native_ain_path)
 	return ainfile;
 }
 
+static bool should_enable_utf8_for_ain(const char *ain_path)
+{
+	if (config.text_encoding == TEXT_ENCODING_UTF8)
+		return true;
+	if (config.text_encoding != TEXT_ENCODING_AUTO)
+		return false;
+	return ain_path ? ain_text_is_utf8(ain_path) : false;
+}
+
 static bool config_init_with_ini(const char *ini_path)
 {
 	free(resolved_ain_path);
@@ -701,7 +727,7 @@ static bool config_init_with_ini(const char *ini_path)
 			free(config.ain_basename_utf8);
 			config.ain_basename_utf8 = xstrdup(path_basename(ain_path));
 		}
-		bool ain_utf8 = ain_path ? ain_text_is_utf8(ain_path) : false;
+		bool ain_utf8 = should_enable_utf8_for_ain(ain_path);
 		free(ain_path);
 		if (!ain_utf8) {
 			sys4_set_text_gbk(false);
@@ -785,7 +811,7 @@ static void config_init_with_ain(const char *ain_path)
 {
 	free(resolved_ain_path);
 	resolved_ain_path = NULL;
-	set_utf8_release(ain_text_is_utf8(ain_path));
+	set_utf8_release(should_enable_utf8_for_ain(ain_path));
 	config.ain_filename = xstrdup(path_basename(ain_path));
 	free(config.ain_basename_utf8);
 	config.ain_basename_utf8 = xstrdup(path_basename(ain_path));
@@ -848,11 +874,11 @@ static void usage(void)
 	puts("        --font-fnl       Specify the path to a .fnl font library to use");
 	puts("        --font-x-scale   Specify the x scale for text rendering (1.0 = default scale)");
 	puts("    -j, --joypad         Enable joypad");
-	puts("        --encoding       Select sjis or gbk text encoding");
 	puts("        --font-proportional  Use font glyph advances");
 	puts("        --msgskip-delay  Specify the delay in ms to add when skipping messages with CTRL");
 	puts("        --save-folder    Override save folder location");
 	puts("        --save-format    Specify the resume save file format. rsm (default) or json");
+	puts("        --encoding       Override script text encoding: auto (default), sjis, gbk, or utf8");
 #ifdef DEBUGGER_ENABLED
 	puts("        --nodebug        Disable debugger");
 	puts("        --debug          Start in debugger");
@@ -897,7 +923,7 @@ enum {
 #define CRASH_RING_SIZE 32
 #define CRASH_LINE_MAX 256
 static char recent_warnings[CRASH_RING_SIZE][CRASH_LINE_MAX];
-static unsigned int recent_warning_count = 0;
+static _Atomic unsigned int recent_warning_count = 0;
 static volatile sig_atomic_t in_crash_handler = 0;
 static char crash_report_buf[32768];
 
@@ -905,17 +931,19 @@ static void warning_handler(const char *msg)
 {
 	if (!msg || !*msg || in_crash_handler)
 		return;
-	char *dst = recent_warnings[recent_warning_count % CRASH_RING_SIZE];
+	char tmp[CRASH_LINE_MAX];
 	size_t i = 0;
 	while (msg[i] && i + 1 < CRASH_LINE_MAX) {
 		if (msg[i] == '\r' || msg[i] == '\n')
 			break;
-		dst[i] = msg[i];
+		tmp[i] = msg[i];
 		i++;
 	}
-	dst[i] = 0;
-	if (i > 0)
-		recent_warning_count++;
+	if (i == 0)
+		return;
+	tmp[i] = 0;
+	unsigned int slot = atomic_fetch_add_explicit(&recent_warning_count, 1, memory_order_relaxed);
+	memcpy(recent_warnings[slot % CRASH_RING_SIZE], tmp, i + 1);
 }
 
 #ifdef HAVE_POSIX_CRASH_HANDLER
@@ -1002,6 +1030,9 @@ static const char *signal_name_str(int sig)
 
 #ifndef _WIN32
 static const char *cached_env_crash_log = NULL;
+#ifdef ALICEHUB_LINUX
+static const char *cached_env_error_file = NULL;
+#endif
 #endif
 
 static void cbuf_puts(char *buf, size_t cap, size_t *off, const char *s)
@@ -1199,11 +1230,12 @@ static void write_crash_report(const char *kind, const char *msg, int sig,
 	}
 #endif
 
+	unsigned int warn_total = atomic_load_explicit(&recent_warning_count, memory_order_relaxed);
 	cbuf_puts(crash_report_buf, cap, &off, "\n[Recent Engine Warnings (");
-	cbuf_put_i64(crash_report_buf, cap, &off, recent_warning_count);
+	cbuf_put_i64(crash_report_buf, cap, &off, warn_total);
 	cbuf_puts(crash_report_buf, cap, &off, " total)]\n");
-	unsigned int count = recent_warning_count < CRASH_RING_SIZE ? recent_warning_count : CRASH_RING_SIZE;
-	unsigned int start = recent_warning_count >= CRASH_RING_SIZE ? (recent_warning_count - CRASH_RING_SIZE) : 0;
+	unsigned int count = warn_total < CRASH_RING_SIZE ? warn_total : CRASH_RING_SIZE;
+	unsigned int start = warn_total >= CRASH_RING_SIZE ? (warn_total - CRASH_RING_SIZE) : 0;
 	for (unsigned int i = 0; i < count && off + 1 < cap; i++) {
 		const char *w = recent_warnings[(start + i) % CRASH_RING_SIZE];
 		cbuf_puts(crash_report_buf, cap, &off, "  - ");
@@ -1282,7 +1314,28 @@ static struct sigaction old_sigactions[NR_CRASH_SIGNALS];
 static void crash_signal_handler(int sig, siginfo_t *info, void *ucontext)
 {
 	char saved_path[PATH_MAX];
+	saved_path[0] = '\0';
 	write_crash_report("FATAL SIGNAL", NULL, sig, info, ucontext, true, saved_path, sizeof(saved_path));
+#ifdef ALICEHUB_LINUX
+	if (cached_env_error_file && *cached_env_error_file) {
+		char summary[256];
+		size_t off = 0;
+		summary[0] = '\0';
+		cbuf_puts(summary, sizeof(summary), &off, "System 4 crashed: ");
+		cbuf_puts(summary, sizeof(summary), &off, signal_name_str(sig));
+		if (info) {
+			cbuf_puts(summary, sizeof(summary), &off, " at 0x");
+			cbuf_put_hex(summary, sizeof(summary), &off, (uint64_t)(uintptr_t)info->si_addr, 1);
+		}
+		if (saved_path[0]) {
+			cbuf_puts(summary, sizeof(summary), &off, " (log: ");
+			cbuf_puts(summary, sizeof(summary), &off, saved_path);
+			cbuf_puts(summary, sizeof(summary), &off, ")");
+		}
+		cbuf_puts(summary, sizeof(summary), &off, "\n");
+		write_file_raw(cached_env_error_file, summary, off, false);
+	}
+#endif
 
 	for (size_t i = 0; i < NR_CRASH_SIGNALS; i++) {
 		if (crash_signals[i] != sig)
@@ -1303,6 +1356,10 @@ static void crash_signal_handler(int sig, siginfo_t *info, void *ucontext)
 		break;
 	}
 	signal(sig, SIG_DFL);
+	sigset_t unblock;
+	sigemptyset(&unblock);
+	sigaddset(&unblock, sig);
+	sigprocmask(SIG_UNBLOCK, &unblock, NULL);
 	raise(sig);
 	_exit(128 + sig);
 }
@@ -1312,6 +1369,9 @@ static void install_crash_signal_handlers(void)
 	cached_env_crash_log = getenv("XSYSTEM4_CRASH_LOG_PATH");
 	if (!cached_env_crash_log || !*cached_env_crash_log)
 		cached_env_crash_log = getenv("XSYSTEM4_CRASH_LOG");
+#ifdef ALICEHUB_LINUX
+	cached_env_error_file = getenv("ALICEHUB_ERROR_FILE");
+#endif
 
 	stack_t ss;
 	ss.ss_sp = crash_alt_stack_mem;
@@ -1333,7 +1393,7 @@ static void install_crash_signal_handlers(void)
 
 static void error_handler(const char *msg)
 {
-#ifdef ALICEHUB_LINUX
+#if defined(__SWITCH__) || defined(ALICEHUB_LINUX)
 	if (msg) {
 		const char *reason = !strncmp(msg, "*ERROR*(", 8) ? strstr(msg, "): ") : NULL;
 		alicehub_switch_set_launch_error(reason ? reason + 3 : msg);
@@ -1427,12 +1487,21 @@ static void init_text_dict(void)
 	free(path);
 }
 
-static void init_mai_word_table(void)
+#ifdef __SWITCH__
+bool switch_is_applet_mode(void)
+{
+	AppletType at = appletGetAppletType();
+	return at != AppletType_Application && at != AppletType_SystemApplication;
+}
+#endif
+
+static void init_sjis_remap_table(void)
 {
 	sys4_reset_mai_word_table();
 	if (!config.game_dir)
 		return;
-	if (!sys4_source_is_utf8) {
+	if (!sys4_source_is_utf8 && (config.text_encoding == TEXT_ENCODING_AUTO
+			|| config.text_encoding == TEXT_ENCODING_SJIS)) {
 		char *chs_path = gamedir_path_icase("CHS.TBL");
 		if (chs_path && file_exists(chs_path)) {
 			if (sys4_load_chs_tbl(chs_path)) {
@@ -1459,7 +1528,11 @@ static void init_mai_word_table(void)
 		}
 		free(uif_path);
 	}
-	if (sys4_text_is_gbk)
+}
+
+static void init_mai_word_table(void)
+{
+	if (!config.game_dir || sys4_has_mai_word_table() || sys4_text_is_gbk)
 		return;
 	char *path = gamedir_path_icase("mai/word.mai");
 	if (path && file_exists(path)) {
@@ -1483,6 +1556,44 @@ static void switch_startup_exit(int code)
 	longjmp(switch_startup, code);
 }
 #endif
+
+static struct ain *open_game_ain(const char *path, int *error)
+{
+	if (config.text_encoding != TEXT_ENCODING_AUTO)
+		set_utf8_release(config.text_encoding == TEXT_ENCODING_UTF8);
+	struct ain *script = ain_open(path, error);
+	if (script && config.text_encoding == TEXT_ENCODING_AUTO && !sys4_source_is_utf8 && ain_content_is_utf8(script)) {
+		ain_free(script);
+		set_utf8_release(true);
+		script = ain_open(path, error);
+	}
+	return script;
+}
+
+static void configure_game_text(struct ain *ain)
+{
+	init_sjis_remap_table();
+	apply_game_specific_hacks(ain);
+	parts_set_allow_mixed_display_text(!sys4_has_mai_word_table() && config.text_encoding == TEXT_ENCODING_AUTO);
+	parts_set_mixed_display_text(
+		!sys4_has_mai_word_table() && config.text_encoding == TEXT_ENCODING_AUTO && (
+			game_has_mixed_gbk_sjis_text
+			|| game_maman
+			|| game_haharanman
+			|| game_escalayer_reboot
+			|| game_pascha3
+			|| game_night_remaster
+			|| game_evenicle2_rance
+			|| game_rance01
+			|| game_rance8
+			|| game_haniwapetit
+		)
+	);
+	init_mai_word_table();
+	init_text_dict();
+	if (config.msgskip_delay)
+		set_msgskip_delay(ain, config.msgskip_delay);
+}
 
 #if defined(ALICEHUB_IOS) || defined(__SWITCH__)
 static int run_xsystem4(int argc, char *argv[])
@@ -1692,24 +1803,30 @@ int main(int argc, char *argv[])
 
 	// NOTE: some command line options are handled here so that they
 	//       will override settings from .xsys4rc files
-	if (font_mincho)
-#ifdef ALICEHUB_IOS
+	if (font_mincho) {
+#if defined(ALICEHUB_IOS) || defined(__SWITCH__)
+		free(config.font_paths[FONT_MINCHO]);
 		config.font_paths[FONT_MINCHO] = xstrdup(font_mincho);
 #else
 		config.font_paths[FONT_MINCHO] = font_mincho;
 #endif
-	if (font_gothic)
-#ifdef ALICEHUB_IOS
+	}
+	if (font_gothic) {
+#if defined(ALICEHUB_IOS) || defined(__SWITCH__)
+		free(config.font_paths[FONT_GOTHIC]);
 		config.font_paths[FONT_GOTHIC] = xstrdup(font_gothic);
 #else
 		config.font_paths[FONT_GOTHIC] = font_gothic;
 #endif
-	if (font_fnl)
-#ifdef ALICEHUB_IOS
+	}
+	if (font_fnl) {
+#if defined(ALICEHUB_IOS) || defined(__SWITCH__)
+		free(config.fnl_path);
 		config.fnl_path = xstrdup(font_fnl);
 #else
 		config.fnl_path = font_fnl;
 #endif
+	}
 	if (joypad) {
 		if (!strcmp(joypad, "on"))
 			config.joypad = true;
@@ -1723,23 +1840,17 @@ int main(int argc, char *argv[])
 		config.save_dir = xstrdup(savedir);
 	}
 
-	if (!(ain = ain_open(ainfile, &err))) {
+	ain = open_game_ain(ainfile, &err);
+	if (!ain) {
 		free(ainfile);
 		ERROR("%s", ain_strerror(err));
-	}
-	if (!sys4_source_is_utf8 && ain_content_is_utf8(ain)) {
-		ain_free(ain);
-		set_utf8_release(true);
-		if (!(ain = ain_open(ainfile, &err))) {
-			free(ainfile);
-			ERROR("%s", ain_strerror(err));
-		}
 	}
 	free(ainfile);
 
 #ifdef __SWITCH__
 	sys_error_handler = error_handler;
 	sys_exit_handler = NULL;
+	parts_configure_switch_memory_budgets(switch_is_applet_mode());
 #endif
 	if (audit) {
 		ain_audit(stdout, ain);
@@ -1762,23 +1873,7 @@ int main(int argc, char *argv[])
 #if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
 	switch_menu4_load_display(config.save_dir);
 #endif
-	apply_game_specific_hacks(ain);
-	parts_set_mixed_display_text(
-		game_has_mixed_gbk_sjis_text
-		|| game_maman
-		|| game_haharanman
-		|| game_escalayer_reboot
-		|| game_pascha3
-		|| game_night_remaster
-		|| game_evenicle2_rance
-		|| game_rance01
-		|| game_rance8
-		|| game_haniwapetit
-	);
-	init_mai_word_table();
-	init_text_dict();
-	if (config.msgskip_delay)
-		set_msgskip_delay(ain, config.msgskip_delay);
+	configure_game_text(ain);
 	asset_manager_init();
 	dbg_init(debug_info_path);
 	int exec_rc = vm_execute_ain(ain);
@@ -1800,6 +1895,8 @@ int alicehub_switch_engine_main(int argc, char *argv[])
 		savedir_cleanup_memory_saves();
 		sys_error_handler = NULL;
 		sys_exit_handler = NULL;
+		reset_config();
+		set_utf8_release(false);
 		return result;
 	}
 	savedir_cleanup_memory_saves();
@@ -1819,6 +1916,7 @@ int xsystem4_main(int argc, char **argv)
 	ios_exit_target = &target;
 	sys_exit_handler = ios_exit_handler;
 	optind = optreset = 1;
+	reset_config();
 	set_utf8_release(false);
 	if (setjmp(target) == 0)
 		ios_exit_code = run_xsystem4(argc, argv);

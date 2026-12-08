@@ -437,6 +437,12 @@ static bool build_pol_mesh_vertex_buffer(struct model *model, struct pol_mesh *m
 
 static void upload_mesh_vertex_buffer(struct mesh *mesh, const struct mesh_vertex_layout *vl)
 {
+	mesh->has_light_map = vl->has_light_map;
+	mesh->has_vertex_colors = vl->has_vertex_colors;
+	mesh->has_normal_map = vl->has_normal_map;
+	mesh->has_bones = vl->has_bones;
+	mesh->has_blend = vl->has_blend;
+
 	glGenVertexArrays(1, &mesh->vao);
 	glBindVertexArray(mesh->vao);
 	glGenBuffers(1, &mesh->attr_buffer);
@@ -837,6 +843,11 @@ static void init_sphere_mesh(struct mesh *mesh)
 	assert(pi == indices + nr_indices);
 
 	mesh->flags = MESH_NOLIGHTING;
+	mesh->has_light_map = false;
+	mesh->has_vertex_colors = false;
+	mesh->has_normal_map = false;
+	mesh->has_bones = false;
+	mesh->has_blend = false;
 	mesh->nr_vertices = nr_vertices;
 	mesh->nr_indices = nr_indices;
 	glGenVertexArrays(1, &mesh->vao);

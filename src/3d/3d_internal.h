@@ -56,6 +56,11 @@ struct mesh {
 	uint32_t flags;
 	bool is_transparent;
 	bool hidden;
+	bool has_light_map;
+	bool has_vertex_colors;
+	bool has_normal_map;
+	bool has_bones;
+	bool has_blend;
 	GLuint vao;
 	GLuint attr_buffer;
 	GLuint index_buffer;
@@ -148,9 +153,16 @@ struct RE_renderer {
 	int viewport_width;
 	int viewport_height;
 	GLuint program;
+	GLuint fbo;
+	GLuint fbo_color_tex;
+	GLuint fbo_depth_rbo;
+	int fbo_w;
+	int fbo_h;
 	GLuint depth_buffer;
 	struct shadow_renderer shadow;
 	struct outline_renderer outline;
+	struct RE_instance **sorted_instances;
+	int sorted_instances_cap;
 
 	// Uniform variable locations
 	GLint view_transform;
@@ -207,6 +219,7 @@ struct RE_renderer {
 	GLint uv_tiling;
 	GLint blend_tex;
 	GLint use_blend_texture;
+	GLint use_vertex_color;
 
 	GLuint billboard_particle_vao;
 	GLuint billboard_particle_attr_buffer;

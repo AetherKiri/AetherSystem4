@@ -35,6 +35,12 @@ static inline float rad2deg(float rad)
 static void GoatGUIEngine_PreLink(void);
 bool PE_DeletePartsTopTextLine(int parts_no, int state);
 
+static void GoatGUIEngine_AddMotionCG(int parts_no, struct string *base_cg, int start_no,
+		int num_of_cg, int begin_t, int end_t)
+{
+	PE_AddMotionCG_curve(parts_no, base_cg, start_no, num_of_cg, begin_t, end_t, NULL);
+}
+
 static void GoatGUIEngine_AddMotionHGaugeRate(int parts_no, int begin_numerator, int begin_denominator, int end_numerator, int end_denominator, int begin_t, int end_t)
 {
 	PE_AddMotionHGaugeRate(parts_no, (float)begin_numerator, (float)begin_denominator, (float)end_numerator, (float)end_denominator, begin_t, end_t);
@@ -150,7 +156,7 @@ HLL_LIBRARY(GoatGUIEngine,
 	    HLL_EXPORT(GetClickPartsNumber, PE_GetClickPartsNumber),
 	    HLL_EXPORT(AddMotionPos, PE_AddMotionPos),
 	    HLL_EXPORT(AddMotionAlpha, PE_AddMotionAlpha),
-	    HLL_TODO_EXPORT(AddMotionCG, PE_AddMotionCG),
+	    HLL_EXPORT(AddMotionCG, GoatGUIEngine_AddMotionCG),
 	    HLL_EXPORT(AddMotionHGaugeRate, GoatGUIEngine_AddMotionHGaugeRate),
 	    HLL_EXPORT(AddMotionVGaugeRate, GoatGUIEngine_AddMotionVGaugeRate),
 	    HLL_EXPORT(AddMotionNumeralNumber, PE_AddMotionNumeralNumber),
@@ -244,7 +250,7 @@ static void GoatGUIEngine_PreLink(void)
 	}
 
 	fun = get_fun(libno, "AddMotionCG");
-	if (fun && fun->arguments[1].type.data == AIN_INT) {
+	if (fun && fun->nr_arguments >= 2 && fun->arguments[1].type.data == AIN_INT) {
 		static_library_replace(&lib_GoatGUIEngine, "AddMotionCG", PE_AddMotionCG_by_index);
 	}
 

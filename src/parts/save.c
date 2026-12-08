@@ -31,7 +31,7 @@
 #include "sprite.h"
 #include "../hll/iarray.h"
 
-#define CURRENT_SAVE_VERSION 36
+#define CURRENT_SAVE_VERSION 37
 #define MIN_SINGLE_PART_SAVE_VERSION 32
 
 static struct parts_context *back_scene;
@@ -157,7 +157,13 @@ static void load_parts_animation(struct iarray_reader *r, struct parts *parts,
 	}
 
 	anim->elapsed = iarray_read(r);
-	anim->current_frame = iarray_read(r);
+	unsigned frame = (unsigned)iarray_read(r);
+	if (anim->frames && anim->nr_frames > 0) {
+		anim->current_frame = frame < anim->nr_frames ? frame : 0;
+		anim->common.texture = anim->frames[anim->current_frame];
+	} else {
+		anim->current_frame = 0;
+	}
 }
 
 static void save_parts_numeral(struct iarray_writer *w, struct parts_numeral *num)
@@ -1194,6 +1200,8 @@ static void save_parts_motion(struct iarray_writer *w, struct parts_motion *moti
 	case PARTS_MOTION_VIBRATION_SIZE:
 		iarray_write(w, motion->begin.x);
 		iarray_write(w, motion->begin.y);
+		iarray_write(w, motion->end.x);
+		iarray_write(w, motion->end.y);
 		break;
 	case PARTS_MOTION_ADD_COLOR:
 	case PARTS_MOTION_MUL_COLOR:
@@ -1202,13 +1210,15 @@ static void save_parts_motion(struct iarray_writer *w, struct parts_motion *moti
 		break;
 	case PARTS_MOTION_CG_NAME:
 		iarray_write_string_or_null(w, motion->cg_name);
+		iarray_write(w, motion->begin.i);
+		iarray_write(w, motion->end.i);
 		break;
 	}
 	iarray_write(w, motion->begin_time);
 	iarray_write(w, motion->end_time);
 }
 
-static struct parts_motion *load_parts_motion(struct iarray_reader *r)
+static struct parts_motion *load_parts_motion(struct iarray_reader *r, int version)
 {
 	struct parts_motion *motion = xcalloc(1, sizeof(struct parts_motion));
 	motion->type = iarray_read(r);
@@ -1238,6 +1248,10 @@ static struct parts_motion *load_parts_motion(struct iarray_reader *r)
 	case PARTS_MOTION_VIBRATION_SIZE:
 		motion->begin.x = iarray_read(r);
 		motion->begin.y = iarray_read(r);
+		if (version >= 37) {
+			motion->end.x = iarray_read(r);
+			motion->end.y = iarray_read(r);
+		}
 		break;
 	case PARTS_MOTION_ADD_COLOR:
 	case PARTS_MOTION_MUL_COLOR:
@@ -1246,6 +1260,10 @@ static struct parts_motion *load_parts_motion(struct iarray_reader *r)
 		break;
 	case PARTS_MOTION_CG_NAME:
 		motion->cg_name = iarray_read_string_or_null(r);
+		if (version >= 37) {
+			motion->begin.i = iarray_read(r);
+			motion->end.i = iarray_read(r);
+		}
 		break;
 	}
 	motion->begin_time = iarray_read(r);
@@ -1615,7 +1633,7 @@ static void load_parts(struct iarray_reader *r, int version, int target_no,
 	parts->message_window_effect_link = version >= 36 ? !!iarray_read(r) : false;
 	int motion_count = iarray_read(r);
 	for (int i = 0; i < motion_count; i++) {
-		struct parts_motion *motion = load_parts_motion(r);
+		struct parts_motion *motion = load_parts_motion(r, version);
 		parts_add_motion(parts, motion);
 	}
 
@@ -1840,12 +1858,17 @@ static bool parts_has_3dlayer(const struct parts *parts)
 	return false;
 }
 
+static bool save_native_parts_scene(struct page **buffer, bool save_hidden, bool backscene);
+
 static bool parts_engine_save(struct page **buffer, bool save_hidden, bool backscene)
 {
 	// wait for any pending async CG loads before serializing parts
 	parts_cg_async_flush_all();
 	// get parts into clean state first
 	PE_UpdateComponent(0);
+
+	if (save_native_parts_scene(buffer, save_hidden, backscene))
+		return true;
 
 	struct iarray_writer w;
 	iarray_init_writer(&w, "XPE");
@@ -1909,6 +1932,8 @@ bool PE_SaveBackScene(struct page **buffer)
 	return parts_engine_save(buffer, true, true);
 }
 
+#include "save_native.inc"
+
 bool PE_Load(struct page **buffer)
 {
 	if (!(*buffer)) {
@@ -1918,6 +1943,8 @@ bool PE_Load(struct page **buffer)
 
 	struct iarray_reader r;
 	if (!iarray_init_reader(&r, *buffer, "XPE")) {
+		if (load_native_parts_scene(*buffer))
+			return true;
 		WARNING("unrecognized savedata magic");
 		return false;
 	}
@@ -2069,6 +2096,7 @@ void PE_SetFontColorForBackScene(int no, int r, int g, int b, possibly_unused in
 	struct parts *parts = parts_try_get(no);
 	// Sys43 applies this API only to message windows, always using state 1.
 	if (parts && parts->message_box) {
+		parts->message_box->use_read_color = false;
 		parts->message_box->label.text.ts.color = (SDL_Color){r, g, b, 255};
 		parts_message_window_rebuild_text(parts);
 		scene_dirty();

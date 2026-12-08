@@ -668,15 +668,197 @@ static struct cg *cproc_load_cg_with_fallback(const char *name)
 	return NULL;
 }
 
+#define PARTS_CPROC_CACHE_SIZE 128
+#if defined(__SWITCH__)
+#define PARTS_CPROC_DEFAULT_VRAM_BUDGET (16u * 1024u * 1024u)
+#define PARTS_CPROC_DEFAULT_MAX_COUNT 32
+#elif defined(__ANDROID__) || defined(ALICEHUB_IOS)
+#define PARTS_CPROC_DEFAULT_VRAM_BUDGET (32u * 1024u * 1024u)
+#define PARTS_CPROC_DEFAULT_MAX_COUNT 64
+#else
+#define PARTS_CPROC_DEFAULT_VRAM_BUDGET (96u * 1024u * 1024u)
+#define PARTS_CPROC_DEFAULT_MAX_COUNT 128
+#endif
+
+struct cproc_cg_cache_entry {
+	struct string *name;
+	Texture texture;
+	size_t vram_bytes;
+};
+
+static struct cproc_cg_cache_entry cproc_cg_cache[PARTS_CPROC_CACHE_SIZE];
+static int nr_cproc_cg_cache = 0;
+static size_t cproc_cg_cache_bytes = 0;
+static size_t cproc_cg_cache_vram_budget = PARTS_CPROC_DEFAULT_VRAM_BUDGET;
+static int cproc_cg_cache_max_count = PARTS_CPROC_DEFAULT_MAX_COUNT;
+
+static size_t cproc_texture_vram_bytes(int w, int h)
+{
+	if (w <= 0 || h <= 0)
+		return 0;
+	return (size_t)w * (size_t)h * 4u;
+}
+
+static void cproc_cache_evict_tail(void)
+{
+	if (nr_cproc_cg_cache <= 0)
+		return;
+	struct cproc_cg_cache_entry *evict = &cproc_cg_cache[nr_cproc_cg_cache - 1];
+	gfx_delete_texture(&evict->texture);
+	if (evict->name)
+		free_string(evict->name);
+	if (cproc_cg_cache_bytes >= evict->vram_bytes)
+		cproc_cg_cache_bytes -= evict->vram_bytes;
+	else
+		cproc_cg_cache_bytes = 0;
+	memset(evict, 0, sizeof(*evict));
+	nr_cproc_cg_cache--;
+}
+
+void parts_cproc_set_cache_budget(size_t max_bytes, int max_count)
+{
+	if (max_count < 1)
+		max_count = 1;
+	if (max_count > PARTS_CPROC_CACHE_SIZE)
+		max_count = PARTS_CPROC_CACHE_SIZE;
+	cproc_cg_cache_vram_budget = max_bytes;
+	cproc_cg_cache_max_count = max_count;
+	while (nr_cproc_cg_cache > cproc_cg_cache_max_count
+			|| (nr_cproc_cg_cache > 1 && cproc_cg_cache_bytes > cproc_cg_cache_vram_budget)) {
+		cproc_cache_evict_tail();
+	}
+}
+
+void parts_cproc_cache_clear(void)
+{
+	for (int i = 0; i < nr_cproc_cg_cache; i++) {
+		gfx_delete_texture(&cproc_cg_cache[i].texture);
+		if (cproc_cg_cache[i].name)
+			free_string(cproc_cg_cache[i].name);
+	}
+	nr_cproc_cg_cache = 0;
+	cproc_cg_cache_bytes = 0;
+}
+
+static void cproc_cg_cache_on_gl_reset(void *user)
+{
+	(void)user;
+	int out = 0;
+	size_t total_bytes = 0;
+	for (int i = 0; i < nr_cproc_cg_cache; i++) {
+		if (gfx_remap_texture(&cproc_cg_cache[i].texture) && cproc_cg_cache[i].texture.handle) {
+			if (out != i)
+				cproc_cg_cache[out] = cproc_cg_cache[i];
+			total_bytes += cproc_cg_cache[out].vram_bytes;
+			out++;
+		} else {
+			if (cproc_cg_cache[i].name)
+				free_string(cproc_cg_cache[i].name);
+		}
+	}
+	nr_cproc_cg_cache = out;
+	cproc_cg_cache_bytes = total_bytes;
+}
+
+static Texture *cproc_find_cached_texture(struct string *cg_name)
+{
+	gfx_register_reset_callback(cproc_cg_cache_on_gl_reset, NULL);
+	if (!cg_name || !cg_name->size)
+		return NULL;
+	for (int i = 0; i < nr_cproc_cg_cache; i++) {
+		if (!strcmp(cproc_cg_cache[i].name->text, cg_name->text)) {
+			if (i > 0) {
+				struct cproc_cg_cache_entry hit = cproc_cg_cache[i];
+				memmove(&cproc_cg_cache[1], &cproc_cg_cache[0],
+						i * sizeof(struct cproc_cg_cache_entry));
+				cproc_cg_cache[0] = hit;
+			}
+			if (gfx_remap_texture(&cproc_cg_cache[0].texture) && cproc_cg_cache[0].texture.handle)
+				return &cproc_cg_cache[0].texture;
+			if (cproc_cg_cache_bytes >= cproc_cg_cache[0].vram_bytes)
+				cproc_cg_cache_bytes -= cproc_cg_cache[0].vram_bytes;
+			else
+				cproc_cg_cache_bytes = 0;
+			if (cproc_cg_cache[0].name)
+				free_string(cproc_cg_cache[0].name);
+			nr_cproc_cg_cache--;
+			if (nr_cproc_cg_cache > 0)
+				memmove(&cproc_cg_cache[0], &cproc_cg_cache[1], nr_cproc_cg_cache * sizeof(struct cproc_cg_cache_entry));
+			break;
+		}
+	}
+	return NULL;
+}
+
+static Texture *cproc_store_cached_texture(struct string *cg_name, struct cg *cg)
+{
+	size_t new_bytes = cproc_texture_vram_bytes(cg->metrics.w, cg->metrics.h);
+	/* Evict LRU textures before uploading to minimize peak VRAM (critical on Switch).
+	 * Slot 0 is always retained for the just-loaded texture so the caller's pointer stays valid. */
+	while (nr_cproc_cg_cache > 0
+			&& (nr_cproc_cg_cache >= cproc_cg_cache_max_count
+				|| cproc_cg_cache_bytes + new_bytes > cproc_cg_cache_vram_budget)) {
+		cproc_cache_evict_tail();
+	}
+	if (nr_cproc_cg_cache > 0) {
+		memmove(&cproc_cg_cache[1], &cproc_cg_cache[0],
+				nr_cproc_cg_cache * sizeof(struct cproc_cg_cache_entry));
+	}
+	memset(&cproc_cg_cache[0], 0, sizeof(cproc_cg_cache[0]));
+	cproc_cg_cache[0].name = string_dup(cg_name);
+	gfx_init_texture_with_cg(&cproc_cg_cache[0].texture, cg);
+	cproc_cg_cache[0].vram_bytes = cproc_texture_vram_bytes(
+			cproc_cg_cache[0].texture.w, cproc_cg_cache[0].texture.h);
+	cproc_cg_cache_bytes += cproc_cg_cache[0].vram_bytes;
+	nr_cproc_cg_cache++;
+	return &cproc_cg_cache[0].texture;
+}
+
+static Texture *cproc_get_cached_texture(struct string *cg_name)
+{
+	Texture *hit = cproc_find_cached_texture(cg_name);
+	if (hit)
+		return hit;
+
+	struct cg *cg = cproc_load_cg_with_fallback(cg_name->text);
+	if (!cg)
+		return NULL;
+	Texture *tex = cproc_store_cached_texture(cg_name, cg);
+	cg_free(cg);
+	return tex;
+}
+
 static bool build_cg(struct parts *parts, struct parts_construction_process *cproc, struct parts_cp_cg *op)
 {
-	struct cg *cg = cproc_load_cg_with_fallback(op->name->text);
-	if (!cg)
+	if (!op->name || !op->name->size)
 		return false;
-	gfx_delete_texture(&cproc->common.texture);
-	gfx_init_texture_with_cg(&cproc->common.texture, cg);
-	parts_set_dims(parts, &cproc->common, cg->metrics.w, cg->metrics.h);
-	cg_free(cg);
+	Texture *src = cproc_find_cached_texture(op->name);
+	if (!src) {
+		struct cg *cg = cproc_load_cg_with_fallback(op->name->text);
+		if (!cg)
+			return false;
+		size_t bytes = cproc_texture_vram_bytes(cg->metrics.w, cg->metrics.h);
+		if (bytes > 0 && bytes <= cproc_cg_cache_vram_budget / 4u) {
+			src = cproc_store_cached_texture(op->name, cg);
+			cg_free(cg);
+		} else {
+			gfx_delete_texture(&cproc->common.texture);
+			gfx_init_texture_with_cg(&cproc->common.texture, cg);
+			parts_set_dims(parts, &cproc->common, cg->metrics.w, cg->metrics.h);
+			cg_free(cg);
+			return true;
+		}
+	}
+	if (!src || !src->handle || src->w <= 0 || src->h <= 0)
+		return false;
+	Texture *dst = &cproc->common.texture;
+	if (!dst->handle || !gfx_remap_texture(dst) || dst->w != src->w || dst->h != src->h || dst->opaque) {
+		gfx_delete_texture(dst);
+		gfx_init_texture_blank(dst, src->w, src->h);
+	}
+	gfx_copy_with_alpha_map(dst, 0, 0, src, 0, 0, src->w, src->h);
+	dst->opaque = src->opaque;
+	parts_set_dims(parts, &cproc->common, src->w, src->h);
 	return true;
 }
 
@@ -798,90 +980,6 @@ static bool build_draw_rect(struct parts_construction_process *cproc, struct par
 	gfx_draw_line(&cproc->common.texture, x2, y, x2, y2, op->r, op->g, op->b);
 	gfx_draw_line(&cproc->common.texture, x, y2, x2, y2, op->r, op->g, op->b);
 	return true;
-}
-
-#define PARTS_CPROC_CACHE_SIZE 256
-
-struct cproc_cg_cache_entry {
-	struct string *name;
-	Texture texture;
-};
-
-static struct cproc_cg_cache_entry cproc_cg_cache[PARTS_CPROC_CACHE_SIZE];
-static int nr_cproc_cg_cache = 0;
-
-void parts_cproc_cache_clear(void)
-{
-	for (int i = 0; i < nr_cproc_cg_cache; i++) {
-		gfx_delete_texture(&cproc_cg_cache[i].texture);
-		if (cproc_cg_cache[i].name)
-			free_string(cproc_cg_cache[i].name);
-	}
-	nr_cproc_cg_cache = 0;
-}
-
-static void cproc_cg_cache_on_gl_reset(void *user)
-{
-	(void)user;
-	int out = 0;
-	for (int i = 0; i < nr_cproc_cg_cache; i++) {
-		if (gfx_remap_texture(&cproc_cg_cache[i].texture) && cproc_cg_cache[i].texture.handle) {
-			if (out != i)
-				cproc_cg_cache[out] = cproc_cg_cache[i];
-			out++;
-		} else {
-			if (cproc_cg_cache[i].name)
-				free_string(cproc_cg_cache[i].name);
-		}
-	}
-	nr_cproc_cg_cache = out;
-}
-
-static Texture *cproc_get_cached_texture(struct string *cg_name)
-{
-	gfx_register_reset_callback(cproc_cg_cache_on_gl_reset, NULL);
-	if (!cg_name || !cg_name->size)
-		return NULL;
-	for (int i = 0; i < nr_cproc_cg_cache; i++) {
-		if (!strcmp(cproc_cg_cache[i].name->text, cg_name->text)) {
-			if (i > 0) {
-				struct cproc_cg_cache_entry hit = cproc_cg_cache[i];
-				memmove(&cproc_cg_cache[1], &cproc_cg_cache[0],
-						i * sizeof(struct cproc_cg_cache_entry));
-				cproc_cg_cache[0] = hit;
-			}
-			if (gfx_remap_texture(&cproc_cg_cache[0].texture) && cproc_cg_cache[0].texture.handle)
-				return &cproc_cg_cache[0].texture;
-			if (cproc_cg_cache[0].name)
-				free_string(cproc_cg_cache[0].name);
-			nr_cproc_cg_cache--;
-			if (nr_cproc_cg_cache > 0)
-				memmove(&cproc_cg_cache[0], &cproc_cg_cache[1], nr_cproc_cg_cache * sizeof(struct cproc_cg_cache_entry));
-			break;
-		}
-	}
-
-	struct cg *cg = cproc_load_cg_with_fallback(cg_name->text);
-	if (!cg)
-		return NULL;
-
-	if (nr_cproc_cg_cache == PARTS_CPROC_CACHE_SIZE) {
-		struct cproc_cg_cache_entry *evict = &cproc_cg_cache[PARTS_CPROC_CACHE_SIZE - 1];
-		gfx_delete_texture(&evict->texture);
-		if (evict->name)
-			free_string(evict->name);
-		nr_cproc_cg_cache--;
-	}
-	if (nr_cproc_cg_cache > 0) {
-		memmove(&cproc_cg_cache[1], &cproc_cg_cache[0],
-				nr_cproc_cg_cache * sizeof(struct cproc_cg_cache_entry));
-	}
-	memset(&cproc_cg_cache[0], 0, sizeof(cproc_cg_cache[0]));
-	cproc_cg_cache[0].name = string_dup(cg_name);
-	gfx_init_texture_with_cg(&cproc_cg_cache[0].texture, cg);
-	cg_free(cg);
-	nr_cproc_cg_cache++;
-	return &cproc_cg_cache[0].texture;
 }
 
 static bool build_draw_cut_cg(struct parts_construction_process *cproc, struct parts_cp_op *cmd)

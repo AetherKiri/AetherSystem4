@@ -63,7 +63,7 @@ static struct sact_sprite *sact_alloc_sprite(int sp)
 
 static void sact_free_sprite(struct sact_sprite *sp)
 {
-	if (sprites[sp->no] == NULL)
+	if (sp->no < -1 || sp->no >= nr_sprites || sprites[sp->no] != sp)
 		VM_ERROR("Double free of sact_sprite");
 	sprites[sp->no] = NULL;
 	sprite_free(sp);
@@ -150,14 +150,17 @@ int sact_init(possibly_unused int cg_cache_size, enum sprite_engine_type engine)
 	nr_sprites = 256;
 	sprites = xmalloc(sizeof(struct sact_sprite*) * 257);
 	memset(sprites, 0, sizeof(struct sact_sprite*) * 257);
+	sprites++;
 
 	// create sprite for main_surface
 	Texture *t = gfx_main_surface();
-	struct sact_sprite *sp = sact_create_sprite(0, t->w, t->h, 0, 0, 0, 255);
+	struct sact_sprite *sp = sact_alloc_sprite(-1);
+	sp->rect.w = t->w;
+	sp->rect.h = t->h;
 	sp->texture = *t; // XXX: textures normally shouldn't be copied like this...
+	sp->sp.has_pixel = true;
+	sp->sp.has_alpha = true;
 	sprite_set_show(sp, false);
-
-	sprites++;
 
 	// initialize sprite renderer
 	if (engine == CHIPMUNK_SPRITE_ENGINE)
@@ -318,7 +321,10 @@ int sact_Effect(int type, int time, possibly_unused int key)
 	}
 
 	uint32_t t = (uint32_t)vm_time() - start;
-	while (t < (uint32_t)time) {
+	while (t < (uint32_t)time && !vm_reset_requested()) {
+#ifdef __ANDROID__
+		gfx_android_pump_lifecycle();
+#endif
 		effect_update((float)t / (float)time);
 		uint32_t t2 = (uint32_t)vm_time() - start;
 		if (t2 < t + 16) {
@@ -355,7 +361,10 @@ void sact_QuakeScreen(int amp_x, int amp_y, int time, int key)
 
 	uint32_t start = (uint32_t)vm_time();
 	uint32_t t = 0;
-	while (t < (uint32_t)time) {
+	while (t < (uint32_t)time && !vm_reset_requested()) {
+#ifdef __ANDROID__
+		gfx_android_pump_lifecycle();
+#endif
 		float rate = 1.0f - ((float)t / (float)time);
 		int delta_x = ax ? (int)((rand() % ax - ax/2) * rate) : 0;
 		int delta_y = ay ? (int)((rand() % ay - ay/2) * rate) : 0;
@@ -503,6 +512,8 @@ int sact_SP_CreateCopy(int dst_no, int src_no)
 
 int sact_SP_Delete(int sp_no)
 {
+	if (sp_no < 0)
+		return 0;
 	struct sact_sprite *sp = sact_try_get_sprite(sp_no);
 	if (!sp) return 0;
 	sact_free_sprite(sp);
@@ -920,7 +931,7 @@ void sact_IntToHankaku(struct string **s, int value, int figures, int zero_pad)
 
 int sact_Mouse_GetPos(int *x, int *y)
 {
-	handle_events();
+	handle_events_once_per_ms();
 	mouse_get_pos(x, y);
 	return mouse_focus && keyboard_focus;
 }
@@ -939,13 +950,13 @@ void sact_Joypad_ClearKeyDownFlag(int n)
 
 int sact_Joypad_IsKeyDown(int num, int key)
 {
-	handle_events();
+	handle_events_once_per_ms();
 	return joy_key_is_down(key);
 }
 
 int sact_Joypad_GetNumof(void)
 {
-	handle_events();
+	handle_events_once_per_ms();
 	return joy_get_num_controllers();
 }
 
@@ -957,13 +968,13 @@ void sact_JoypadQuake_Set(int num, int type, int magnitude)
 
 bool sact_Joypad_GetAnalogStickStatus(int num, int type, float *degree, float *power)
 {
-	handle_events();
+	handle_events_once_per_ms();
 	return joy_get_stick_status(num, type, degree, power);
 }
 
 bool sact_Joypad_GetDigitalStickStatus(int num, int type, int *left, int *right, int *up, int *down)
 {
-	handle_events();
+	handle_events_once_per_ms();
 	return joy_get_digital_stick_status(num, type, left, right, up, down);
 }
 
@@ -980,7 +991,7 @@ void sact_Key_ClearFlagNoCtrl(void)
 
 int sact_Key_IsDown(int keycode)
 {
-	handle_events();
+	handle_events_once_per_ms();
 	return key_is_down(keycode);
 }
 

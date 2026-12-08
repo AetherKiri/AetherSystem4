@@ -203,8 +203,11 @@ static bool parse_monster_info(char *text, bool dialogue_gbk)
 	}
 }
 
+static void MonsterInfo_Release(void);
+
 static bool MonsterInfo_Load(struct string *filename)
 {
+	MonsterInfo_Release();
 	char *path = gamedir_path("Data/ReignData.red");
 	int error = ARCHIVE_SUCCESS;
 	struct archive *aar = (struct archive *)aar_open(path, MMAP_IF_64BIT, &error);

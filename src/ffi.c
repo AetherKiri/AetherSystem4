@@ -239,8 +239,10 @@ static void print_hll_trace(struct ain_library *lib, struct ain_hll_function *f,
 		sys_message("%s=", display_sjis0(f->arguments[i].name));
 		switch (f->arguments[i].type.data) {
 		case AIN_INT:
-		case AIN_LONG_INT:
 			sys_message("%d", args[i]->i);
+			break;
+		case AIN_LONG_INT:
+			sys_message("%lld", (long long)*(int64_t*)args[i]);
 			break;
 		case AIN_FLOAT:
 			sys_message("%f", args[i]->f);
@@ -337,8 +339,13 @@ void hll_call(int libno, int fno)
 	current_hll_fno = fno;
 	last_hll_libno = libno;
 	last_hll_fno = fno;
-	const char *test_crash = getenv("XSYSTEM4_TEST_CRASH");
-	if (test_crash && *test_crash) {
+	static bool test_crash_checked = false;
+	static const char *test_crash = NULL;
+	if (unlikely(!test_crash_checked)) {
+		test_crash = getenv("XSYSTEM4_TEST_CRASH");
+		test_crash_checked = true;
+	}
+	if (unlikely(test_crash && *test_crash)) {
 		if (!strcmp(test_crash, "vm_error")) {
 			VM_ERROR("Synthetic VM_ERROR crash test in %s.%s", ain->libraries[libno].name, ain->libraries[libno].functions[fno].name);
 		} else if (!strcmp(test_crash, "sigsegv")) {
@@ -360,6 +367,7 @@ void hll_call(int libno, int fno)
 	// A native function may call back into AIN. Its popped arguments must
 	// survive reuse (or reallocation) of the VM stack until finalization.
 	union vm_value argument_values[HLL_MAX_ARGS];
+	int64_t long_vals[HLL_MAX_ARGS];
 	uint64_t dummy_vals[HLL_MAX_ARGS];
 	// Copy reference arguments to the stack to protect against heap
 	// reallocation during HLL calls.
@@ -378,7 +386,8 @@ void hll_call(int libno, int fno)
 		case AIN_REF_LONG_INT:
 		case AIN_REF_BOOL:
 		case AIN_REF_FLOAT:
-		case AIN_REF_ENUM: {
+		case AIN_REF_ENUM:
+		case AIN_REF_FUNC_TYPE: {
 			// need to create pointer for immediate ref types
 			stack_ptr -= 2;
 			int pageno = stack[stack_ptr].i;
@@ -481,6 +490,11 @@ void hll_call(int libno, int fno)
 			}
 			break;
 		}
+		case AIN_LONG_INT:
+			stack_ptr--;
+			long_vals[i] = (int64_t)stack[stack_ptr].i;
+			args[i] = &long_vals[i];
+			break;
 		default:
 			stack_ptr--;
 			args[i] = &argument_values[i];
@@ -489,6 +503,11 @@ void hll_call(int libno, int fno)
 		argument_values[i] = stack[stack_ptr];
 	}
 
+	union {
+		union vm_value v;
+		int64_t i64;
+		ffi_arg arg;
+	} r_buf = { .i64 = 0 };
 	union vm_value r = { .i = 0 };
 	if (unimplemented) {
 		bool should_warn = false;
@@ -543,10 +562,11 @@ void hll_call(int libno, int fno)
 		}
 	} else {
 #ifdef TRACE_HLL
-		trace_hll_call(&ain->libraries[libno], f, fun, &r, args);
+		trace_hll_call(&ain->libraries[libno], f, fun, &r_buf.v, args);
 #else
-		ffi_call(&fun->cif, (void*)fun->fun, &r, args);
+		ffi_call(&fun->cif, (void*)fun->fun, &r_buf, args);
 #endif
+		r = r_buf.v;
 	}
 
 
@@ -628,7 +648,11 @@ void hll_call(int libno, int fno)
 		stack_push(slot);
 		break;
 	case AIN_ARRAY:
+	case AIN_ARRAY_TYPE:
 		stack_push(heap_alloc_page(r.ref));
+		break;
+	case AIN_LONG_INT:
+		stack_push((int32_t)r_buf.i64);
 		break;
 	case AIN_BOOL: {
 		uint8_t b = 0;
@@ -939,6 +963,7 @@ static ffi_type *ain_to_ffi_type(enum ain_data_type type)
 		return &ffi_type_void;
 	case AIN_INT:
 	case AIN_BOOL:
+	case AIN_FUNC_TYPE:
 	case AIN_ENUM:
 	case AIN_ENUM2:
 		return &ffi_type_sint32;
@@ -948,7 +973,6 @@ static ffi_type *ain_to_ffi_type(enum ain_data_type type)
 		return &ffi_type_float;
 	case AIN_STRING:
 	case AIN_STRUCT:
-	case AIN_FUNC_TYPE:
 	case AIN_DELEGATE:
 	case AIN_ARRAY_TYPE:
 	case AIN_ARRAY:

@@ -14,6 +14,7 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <stdlib.h>
 #include "system4.h"
 
 #include "hll.h"
@@ -22,11 +23,21 @@
 static int max_channel;
 static int *current;
 
+static void vmMusic_ModuleFini(void)
+{
+	free(current);
+	current = NULL;
+	max_channel = 0;
+}
+
 static void vmMusic_Init(int max_channel_, possibly_unused void *imainsystem)
 {
 	audio_init();
-	max_channel = max_channel_;
-	current = xcalloc(max_channel, sizeof(int));
+	free(current);
+	current = NULL;
+	max_channel = max_channel_ > 0 ? max_channel_ : 0;
+	if (max_channel > 0)
+		current = xcalloc(max_channel, sizeof(int));
 }
 
 static int vmMusic_Prepare(int channel, int track)
@@ -70,6 +81,7 @@ static int vmMusic_Fade(int channel, int time, int volume, int stop)
 //int vmMusic_GetLength(int channel);
 
 HLL_LIBRARY(vmMusic,
+	    HLL_EXPORT(_ModuleFini, vmMusic_ModuleFini),
 	    HLL_EXPORT(Init, vmMusic_Init),
 	    HLL_EXPORT(Prepare, vmMusic_Prepare),
 	    HLL_EXPORT(Play, vmMusic_Play),

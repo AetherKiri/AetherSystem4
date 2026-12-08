@@ -336,7 +336,7 @@ void gfx_draw_init(void)
 
 static void run_draw_shader(Shader *s, Texture *dst, Texture *src, mat4 mw_transform, mat4 wv_transform, struct copy_data *data)
 {
-	if (dst && !gfx_remap_texture(dst) && !dst->handle)
+	if (!dst || (!gfx_remap_texture(dst) && !dst->handle))
 		return;
 	if (src && !gfx_remap_texture(src) && !src->handle)
 		return;
@@ -1002,12 +1002,16 @@ static void copy_rot_zoom(Texture *dst, Texture *src, int sx, int sy, int w, int
 
 void gfx_copy_rot_zoom(Texture *dst, Texture *src, int sx, int sy, int w, int h, float rotate, float mag)
 {
+	if (!dst || !src || dst->w <= 0 || dst->h <= 0)
+		return;
 	gfx_fill_amap(dst, 0, 0, dst->w, dst->h, 0);
 	copy_rot_zoom(dst, src, sx, sy, w, h, rotate, mag, &hitbox_noblend_shader.s);
 }
 
 void gfx_copy_rot_zoom_amap(Texture *dst, Texture *src, int sx, int sy, int w, int h, float rotate, float mag)
 {
+	if (!dst || !src || dst->w <= 0 || dst->h <= 0)
+		return;
 	gfx_fill_amap(dst, 0, 0, dst->w, dst->h, 0);
 
 	glBlendFuncSeparate(GL_ZERO, GL_ONE, GL_ONE, GL_ZERO);

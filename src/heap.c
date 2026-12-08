@@ -108,6 +108,7 @@ static void prune_dead_delegate_entries(struct page *page, int **deferred_envs,
 			page->delegate.cursor--;
 		if (index < page->delegate.end)
 			page->delegate.end--;
+		vm_delegate_on_remove(page, index);
 		if (env >= 0) {
 			if (*nr_deferred == *cap_deferred) {
 				size_t next_cap = *cap_deferred * 2;
@@ -499,10 +500,13 @@ void heap_string_assign(int slot, struct string *string)
 		return;
 #endif
 	}
-	if (heap[slot].s) {
-		free_string(heap[slot].s);
-	}
+	if (heap[slot].s == string)
+		return;
+	struct string *old = heap[slot].s;
 	heap[slot].s = string_ref(string);
+	if (old) {
+		free_string(old);
+	}
 }
 
 void heap_struct_assign(int lval, int rval)

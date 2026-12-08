@@ -22,12 +22,23 @@
 #include "hll.h"
 #include "id_pool.h"
 #include "vm.h"
+#include "vm/heap.h"
 #include "vm/page.h"
 
 struct vm_msglog {
-	struct page *array;  // backing store
+	int heap_slot;  // VM heap slot for backing array
 	int ptr;
 };
+
+static struct page *vm_msglog_get_array(struct vm_msglog *log)
+{
+	if (!log || !page_index_valid(log->heap_slot))
+		return NULL;
+	struct page *arr = heap[log->heap_slot].page;
+	if (!arr || arr->type != ARRAY_PAGE || arr->nr_vars <= 0)
+		return NULL;
+	return arr;
+}
 
 static struct id_pool pool;
 
@@ -48,7 +59,15 @@ static int vmMsgLog_Open(struct page **array)
 	int no = id_pool_get_unused(&pool);
 	struct vm_msglog *log = xcalloc(1, sizeof(struct vm_msglog));
 	id_pool_set(&pool, no, log);
-	log->array = *array;
+	log->heap_slot = -1;
+	if (array && *array) {
+		for (size_t i = 1; i < heap_size; i++) {
+			if (heap[i].ref > 0 && heap[i].type == VM_PAGE && heap[i].page == *array) {
+				log->heap_slot = (int)i;
+				break;
+			}
+		}
+	}
 	log->ptr = 0;
 	return no;
 }
@@ -70,23 +89,26 @@ static void vmMsgLog_ModuleFini(void)
 static int vmMsgLog_Set(int handle, int msg_num)
 {
 	struct vm_msglog *log = id_pool_get(&pool, handle);
-	if (!log)
+	struct page *arr = vm_msglog_get_array(log);
+	if (!arr)
 		return 0;
 
-	if (--log->ptr < 0)
-		log->ptr = log->array->nr_vars - 1;
-	log->array->values[log->ptr].i = msg_num;
+	if (--log->ptr < 0 || log->ptr >= arr->nr_vars)
+		log->ptr = arr->nr_vars - 1;
+	arr->values[log->ptr].i = msg_num;
 	return 1;
 }
 
 static int vmMsgLog_Get(int handle, int index)
 {
 	struct vm_msglog *log = id_pool_get(&pool, handle);
-	if (!log)
+	struct page *arr = vm_msglog_get_array(log);
+	if (!arr)
 		return -1;
 
-	int i = (index + log->ptr) % log->array->nr_vars;
-	return log->array->values[i].i;
+	int n = arr->nr_vars;
+	int i = ((index % n) + (log->ptr % n) + 2 * n) % n;
+	return arr->values[i].i;
 }
 
 static struct string *vmMsgLog_MsgNumToString(int msg_num)

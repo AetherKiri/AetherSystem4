@@ -27,21 +27,29 @@
 
 static int s_modifier_font_scale_pct = 100;
 static bool s_mixed_display_text = false;
+static bool s_allow_mixed_display_text = true;
 
 void parts_set_mixed_display_text(bool enable)
 {
 	s_mixed_display_text = enable;
 }
 
+void parts_set_allow_mixed_display_text(bool allow)
+{
+	s_allow_mixed_display_text = allow;
+}
+
 bool parts_uses_mixed_display_text(void)
 {
-	return (game_evenicle_rance_cn || s_mixed_display_text)
+	return s_allow_mixed_display_text
+		&& (game_evenicle_rance_cn || s_mixed_display_text)
 		&& sys4_text_is_gbk && !sys4_source_is_utf8;
 }
 
 char *parts_prepare_display_text(const char *text)
 {
-	return sys4_text_is_gbk && !sys4_source_is_utf8
+	return s_allow_mixed_display_text
+		&& sys4_text_is_gbk && !sys4_source_is_utf8
 		? cjk_mixed_display_to_gbk(text, parts_uses_mixed_display_text()) : NULL;
 }
 
@@ -160,9 +168,12 @@ static struct parts_glyph_cache_entry glyph_cache[PARTS_GLYPH_CACHE_SIZE];
 static int glyph_hash_buckets[PARTS_GLYPH_HASH_BUCKETS];
 static int glyph_lru_head = -1;
 static int glyph_lru_tail = -1;
+static int glyph_free_head = -1;
 static int glyph_cache_used = 0;
+static int glyph_cache_limit = PARTS_GLYPH_CACHE_SIZE;
 static bool glyph_cache_initialized = false;
 static void glyph_hash_remove(int idx);
+static void glyph_lru_remove(int idx);
 
 static void parts_text_on_gl_reset(void *user)
 {
@@ -197,6 +208,38 @@ static void glyph_cache_init(void)
 	gfx_register_reset_callback(parts_text_on_gl_reset, NULL);
 }
 
+void parts_text_flush_idle_glyphs(void)
+{
+	if (!glyph_cache_initialized)
+		return;
+	int idx = glyph_lru_tail;
+	while (idx >= 0) {
+		int prev = glyph_cache[idx].prev_lru;
+		struct parts_glyph_cache_entry *e = &glyph_cache[idx];
+		if (e->valid && e->refcount <= 0) {
+			glyph_hash_remove(idx);
+			glyph_lru_remove(idx);
+			gfx_delete_texture(&e->t);
+			gfx_delete_texture(&e->t_edge);
+			e->valid = false;
+			e->hash = 0;
+			e->next_hash = glyph_free_head;
+			glyph_free_head = idx;
+		}
+		idx = prev;
+	}
+}
+
+void parts_text_set_cache_limit(int max_entries)
+{
+	if (max_entries < 128)
+		max_entries = 128;
+	if (max_entries > PARTS_GLYPH_CACHE_SIZE)
+		max_entries = PARTS_GLYPH_CACHE_SIZE;
+	glyph_cache_limit = max_entries;
+	parts_text_flush_idle_glyphs();
+}
+
 void parts_text_end_session(void)
 {
 	if (glyph_cache_initialized)
@@ -217,6 +260,7 @@ void parts_text_end_session(void)
 	}
 	glyph_lru_head = -1;
 	glyph_lru_tail = -1;
+	glyph_free_head = -1;
 	glyph_cache_used = 0;
 	glyph_cache_initialized = false;
 	s_modifier_font_scale_pct = 100;
@@ -298,8 +342,12 @@ static const char *parts_text_append_display_char(struct parts_text *t, const ch
 	}
 
 	struct parts_text_line *line = &t->lines[t->nr_lines - 1];
-	line->chars = xrealloc_array(line->chars, line->nr_chars, line->nr_chars + 1,
-			sizeof(struct parts_text_char));
+	if (line->nr_chars >= line->cap_chars) {
+		int new_cap = line->cap_chars ? line->cap_chars * 2 : 16;
+		line->chars = xrealloc_array(line->chars, line->cap_chars, new_cap,
+				sizeof(struct parts_text_char));
+		line->cap_chars = new_cap;
+	}
 	struct parts_text_char *ch = &line->chars[line->nr_chars++];
 
 	ch->off = text_style_offset(&eff_ts);
@@ -354,9 +402,18 @@ static const char *parts_text_append_display_char(struct parts_text *t, const ch
 	}
 
 	int slot = -1;
-	if (glyph_cache_used < PARTS_GLYPH_CACHE_SIZE) {
+	while (glyph_free_head >= 0) {
+		int cand = glyph_free_head;
+		glyph_free_head = glyph_cache[cand].next_hash;
+		glyph_cache[cand].next_hash = -1;
+		if (cand < glyph_cache_limit && !glyph_cache[cand].valid) {
+			slot = cand;
+			break;
+		}
+	}
+	if (slot < 0 && glyph_cache_used < glyph_cache_limit) {
 		slot = glyph_cache_used++;
-	} else {
+	} else if (slot < 0) {
 		for (int idx = glyph_lru_tail; idx >= 0; idx = glyph_cache[idx].prev_lru) {
 			if (glyph_cache[idx].refcount <= 0) {
 				slot = idx;
@@ -483,6 +540,7 @@ static void parts_text_line_free(struct parts_text_line *line)
 	free(line->chars);
 	line->chars = NULL;
 	line->nr_chars = 0;
+	line->cap_chars = 0;
 }
 
 void parts_text_free(struct parts_text *t)

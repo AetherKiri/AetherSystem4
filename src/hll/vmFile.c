@@ -99,6 +99,7 @@ static void write_value(struct vm_file *vf, union vm_value v, enum ain_data_type
 	switch (type) {
 	case AIN_INT:
 	case AIN_BOOL:
+	case AIN_LONG_INT:
 		buffer_write_int32(&vf->buf, v.i);
 		break;
 	case AIN_FLOAT:
@@ -176,6 +177,8 @@ static int vmFile_Open(struct string *string, int type)
 		}
 	} else {
 		WARNING("Unknown mode in vmFile.Open: %d", type);
+		free(path);
+		free(vf);
 		return 0;
 	}
 
@@ -216,9 +219,11 @@ static int vmFile_Encode(int handle, int seed, int rand)
 
 	size_t len = vf->buf.index;
 	int32_t *buf = xmalloc(len + 8);
-	memcpy(buf + 2, vf->buf.buf, len);
+	if (len > 0 && vf->buf.buf)
+		memcpy(buf + 2, vf->buf.buf, len);
 	free(vf->buf.buf);
 	vf->buf.buf = (uint8_t*)buf;
+	vf->buf.size = len + 8;
 	vf->buf.index += 8;
 
 	int32_t mask = rand ^ ((rand & 1) ? 0xdf3d1b79 : 0x3ddf791b);

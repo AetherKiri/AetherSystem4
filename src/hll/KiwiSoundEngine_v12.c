@@ -89,12 +89,13 @@ static void add_ex_mixers(void)
 {
 	if (!config.ex_path)
 		return;
-	struct ex *ex = ex_read_file(config.ex_path);
+	// Ｅ＿サウンドグループ設定
+	static const char sound_group_block[] =
+		"\x82\x64\x81\x51\x83\x54\x83\x45\x83\x93\x83\x68\x83\x4f\x83\x8b\x81\x5b\x83\x76\x90\xdd\x92\xe8";
+	struct ex *ex = ex_read_block_file(config.ex_path, sound_group_block);
 	if (!ex)
 		return;
-	// Ｅ＿サウンドグループ設定
-	struct ex_table *table = ex_get_table(ex,
-		"\x82\x64\x81\x51\x83\x54\x83\x45\x83\x93\x83\x68\x83\x4f\x83\x8b\x81\x5b\x83\x76\x90\xdd\x92\xe8");
+	struct ex_table *table = ex_get_table(ex, sound_group_block);
 	if (!table || table->nr_columns < 3) {
 		ex_free(ex);
 		return;

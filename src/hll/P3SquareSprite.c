@@ -25,7 +25,7 @@ static bool P3SquareSprite_Copy(int dest_handle, int src_handle, int size, struc
 	struct sact_sprite *dest = sact_try_get_sprite(dest_handle);
 	struct sact_sprite *src = sact_try_get_sprite(src_handle);
 
-	if (!dest || !src)
+	if (!dest || !src || !matrix || size < 0)
 		return false;
 
 	Texture *dest_tex = sprite_get_texture(dest);
@@ -61,6 +61,7 @@ static bool P3SquareSprite_Copy(int dest_handle, int src_handle, int size, struc
 		}
 	}
 
+	sprite_dirty(dest);
 	return true;
 }
 

@@ -123,6 +123,8 @@ uint64_t asset_cg_archive_gen(void)
 	return atomic_load_explicit(&cg_archive_gen, memory_order_acquire);
 }
 
+static void base_cg_cache_clear_locked(void);
+
 static inline void asset_cg_bump_archive_gen(void)
 {
 	atomic_fetch_add_explicit(&cg_archive_gen, 1, memory_order_release);
@@ -279,7 +281,7 @@ static bool asset_cg_format_special_org_fallback(const char *name, char *buf, si
 	size_t repl_len = sys4_text_is_gbk ? 8 : 10;
 
 	for (const char *p = name; *p; p = sjis_skip_char(p)) {
-		if (!memcmp(p, needle, needle_len)) {
+		if (!strncmp(p, needle, needle_len)) {
 			size_t prefix_len = (size_t)(p - name);
 			const char *suffix = p + needle_len;
 			size_t suffix_len = strlen(suffix);
@@ -2098,6 +2100,8 @@ static struct asset_manager_afa *afa_create_manager(void)
 
 static void asset_manager_free_slot(enum asset_type type)
 {
+	if (type == ASSET_CG)
+		base_cg_cache_clear_locked();
 	if (!assets[type])
 		return;
 	if (assets[type]->get_by_name == afa_get_by_name) {
@@ -2285,8 +2289,21 @@ static char *get_asset_base_name(void)
 	return base;
 }
 
+
+static bool should_replace_matched_asset(const char *existing_path, bool existing_exact,
+		const char *cand_d_name, bool cand_exact)
+{
+	if (!existing_path)
+		return true;
+	if (cand_exact != existing_exact)
+		return cand_exact;
+	return strcmp(cand_d_name, path_basename_const(existing_path)) < 0;
+}
+
 static bool register_ald_file(char *ald_filenames[ASSET_TYPE_MAX][ALD_FILEMAX],
-		int ald_count[ASSET_TYPE_MAX], const char *d_name, size_t prefix_len)
+		bool ald_exact[ASSET_TYPE_MAX][ALD_FILEMAX],
+		int ald_count[ASSET_TYPE_MAX], const char *d_name, size_t prefix_len,
+		bool exact_match)
 {
 	int dno = toupper((unsigned char)d_name[prefix_len + 1]) - 'A';
 	if (dno < 0 || dno >= ALD_FILEMAX) {
@@ -2294,31 +2311,36 @@ static bool register_ald_file(char *ald_filenames[ASSET_TYPE_MAX][ALD_FILEMAX],
 		return false;
 	}
 
+	enum asset_type type;
 	switch (d_name[prefix_len]) {
 	case 'b':
 	case 'B':
-		ald_filenames[ASSET_BGM][dno] = path_join(config.game_dir, d_name);
-		ald_count[ASSET_BGM] = max(ald_count[ASSET_BGM], dno + 1);
-		return true;
+		type = ASSET_BGM;
+		break;
 	case 'g':
 	case 'G':
-		ald_filenames[ASSET_CG][dno] = path_join(config.game_dir, d_name);
-		ald_count[ASSET_CG] = max(ald_count[ASSET_CG], dno + 1);
-		return true;
+		type = ASSET_CG;
+		break;
 	case 'w':
 	case 'W':
-		ald_filenames[ASSET_SOUND][dno] = path_join(config.game_dir, d_name);
-		ald_count[ASSET_SOUND] = max(ald_count[ASSET_SOUND], dno + 1);
-		return true;
+		type = ASSET_SOUND;
+		break;
 	case 'd':
 	case 'D':
-		ald_filenames[ASSET_DATA][dno] = path_join(config.game_dir, d_name);
-		ald_count[ASSET_DATA] = max(ald_count[ASSET_DATA], dno + 1);
-		return true;
+		type = ASSET_DATA;
+		break;
 	default:
 		WARNING("Unhandled ALD file: %s", display_utf0(d_name));
 		return false;
 	}
+
+	if (should_replace_matched_asset(ald_filenames[type][dno], ald_exact[type][dno], d_name, exact_match)) {
+		free(ald_filenames[type][dno]);
+		ald_filenames[type][dno] = path_join(config.game_dir, d_name);
+		ald_exact[type][dno] = exact_match;
+	}
+	ald_count[type] = max(ald_count[type], dno + 1);
+	return true;
 }
 
 static size_t fallback_ald_prefix_length(const char *name, const char *kinds)
@@ -2346,6 +2368,7 @@ static bool fallback_ald_has_sibling_ain(const char *prefix, size_t prefix_len)
 }
 
 static void register_fallback_alds(char *ald_filenames[ASSET_TYPE_MAX][ALD_FILEMAX],
+		bool ald_exact[ASSET_TYPE_MAX][ALD_FILEMAX],
 		int ald_count[ASSET_TYPE_MAX], char **names, size_t count, const char *kinds,
 		bool require_unique, bool deprioritize_daisengoku)
 {
@@ -2404,7 +2427,7 @@ static void register_fallback_alds(char *ald_filenames[ASSET_TYPE_MAX][ALD_FILEM
 	for (size_t i = 0; i < count; i++) {
 		if (fallback_ald_prefix_length(names[i], kinds) == prefix_len
 				&& !strncasecmp(names[i], prefix, prefix_len))
-			register_ald_file(ald_filenames, ald_count, names[i], prefix_len);
+			register_ald_file(ald_filenames, ald_exact, ald_count, names[i], prefix_len, true);
 	}
 }
 
@@ -2443,10 +2466,206 @@ static bool is_valid_fnl_file(const char *path)
 	return ok;
 }
 
+#define BASE_CG_CACHE_SLOTS 6
+#ifdef __SWITCH__
+#define BASE_CG_CACHE_DEFAULT_MAX_BYTES (8u * 1024u * 1024u)
+#else
+#define BASE_CG_CACHE_DEFAULT_MAX_BYTES (24u * 1024u * 1024u)
+#endif
+static size_t base_cg_cache_max_bytes = BASE_CG_CACHE_DEFAULT_MAX_BYTES;
+
+struct base_cg_cache_entry {
+	struct archive *src_ar;
+	bool by_id;
+	int id;
+	char *name;
+	uint64_t gen;
+	uint64_t lru;
+	size_t bytes;
+	struct cg *cg;
+};
+
+static struct base_cg_cache_entry base_cg_cache[BASE_CG_CACHE_SLOTS];
+static uint64_t base_cg_cache_lru = 0;
+static size_t base_cg_cache_bytes = 0;
+
+static void base_cg_cache_evict_slot(int idx)
+{
+	struct base_cg_cache_entry *e = &base_cg_cache[idx];
+	if (e->cg) {
+		cg_free(e->cg);
+		e->cg = NULL;
+	}
+	free(e->name);
+	e->name = NULL;
+	base_cg_cache_bytes -= e->bytes;
+	e->bytes = 0;
+	e->src_ar = NULL;
+	e->gen = 0;
+	e->lru = 0;
+}
+
+static void base_cg_cache_clear_locked(void)
+{
+	for (int i = 0; i < BASE_CG_CACHE_SLOTS; i++)
+		base_cg_cache_evict_slot(i);
+	base_cg_cache_bytes = 0;
+}
+
+void asset_cg_clear_base_cache(void)
+{
+	asset_cg_archive_lock(ASSET_CG);
+	base_cg_cache_clear_locked();
+	asset_cg_archive_unlock(ASSET_CG);
+}
+
+void asset_cg_set_base_cache_budget(size_t max_bytes)
+{
+	asset_cg_archive_lock(ASSET_CG);
+	base_cg_cache_max_bytes = max_bytes;
+	while (base_cg_cache_bytes > base_cg_cache_max_bytes) {
+		int ev = -1;
+		uint64_t ev_lru = UINT64_MAX;
+		for (int i = 0; i < BASE_CG_CACHE_SLOTS; i++) {
+			if (base_cg_cache[i].cg && base_cg_cache[i].lru < ev_lru) {
+				ev_lru = base_cg_cache[i].lru;
+				ev = i;
+			}
+		}
+		if (ev < 0)
+			break;
+		base_cg_cache_evict_slot(ev);
+	}
+	asset_cg_archive_unlock(ASSET_CG);
+}
+
+static struct cg *cg_clone_pixels(const struct cg *src)
+{
+	if (!src || !src->pixels || src->metrics.w <= 0 || src->metrics.h <= 0)
+		return NULL;
+	size_t w = (size_t)src->metrics.w;
+	size_t h = (size_t)src->metrics.h;
+	if (w > SIZE_MAX / 4u / h)
+		return NULL;
+	size_t nbytes = w * h * 4u;
+	struct cg *dst = xcalloc(1, sizeof(*dst));
+	dst->type = src->type;
+	dst->metrics = src->metrics;
+	dst->pixels = xmalloc(nbytes);
+	memcpy(dst->pixels, src->pixels, nbytes);
+	return dst;
+}
+
+static struct cg *base_cg_cache_lookup(struct archive *src_ar, bool by_id, int id, const char *name, uint64_t gen)
+{
+	struct cg *clone = NULL;
+	asset_cg_archive_lock(ASSET_CG);
+	for (int i = 0; i < BASE_CG_CACHE_SLOTS; i++) {
+		struct base_cg_cache_entry *e = &base_cg_cache[i];
+		if (!e->cg)
+			continue;
+		if (e->gen != gen) {
+			base_cg_cache_evict_slot(i);
+			continue;
+		}
+		if (e->src_ar == src_ar && e->by_id == by_id &&
+		    (by_id ? (e->id == id) : (e->name && name && !strcmp(e->name, name)))) {
+			e->lru = ++base_cg_cache_lru;
+			clone = cg_clone_pixels(e->cg);
+			break;
+		}
+	}
+	asset_cg_archive_unlock(ASSET_CG);
+	return clone;
+}
+
+static void base_cg_cache_insert(struct archive *src_ar, bool by_id, int id, const char *name, uint64_t gen, const struct cg *cg)
+{
+	if (!cg || !cg->pixels || cg->metrics.w <= 0 || cg->metrics.h <= 0)
+		return;
+	size_t w = (size_t)cg->metrics.w;
+	size_t h = (size_t)cg->metrics.h;
+	if (w > SIZE_MAX / 4u / h)
+		return;
+	size_t nbytes = w * h * 4u;
+	size_t max_bytes = base_cg_cache_max_bytes;
+	if (max_bytes == 0 || nbytes > max_bytes / 2u)
+		return;
+	struct cg *stored = cg_clone_pixels(cg);
+	if (!stored)
+		return;
+	char *name_dup = (!by_id && name) ? xstrdup(name) : NULL;
+
+	asset_cg_archive_lock(ASSET_CG);
+	if (asset_cg_archive_gen() != gen) {
+		asset_cg_archive_unlock(ASSET_CG);
+		cg_free(stored);
+		free(name_dup);
+		return;
+	}
+	int victim = -1;
+	uint64_t oldest = UINT64_MAX;
+	for (int i = 0; i < BASE_CG_CACHE_SLOTS; i++) {
+		struct base_cg_cache_entry *e = &base_cg_cache[i];
+		if (e->cg && e->gen != gen)
+			base_cg_cache_evict_slot(i);
+		if (e->cg && e->src_ar == src_ar && e->by_id == by_id &&
+		    (by_id ? (e->id == id) : (e->name && name && !strcmp(e->name, name)))) {
+			e->lru = ++base_cg_cache_lru;
+			asset_cg_archive_unlock(ASSET_CG);
+			cg_free(stored);
+			free(name_dup);
+			return;
+		}
+		if (!e->cg) {
+			victim = i;
+			oldest = 0;
+		} else if (e->lru < oldest) {
+			oldest = e->lru;
+			victim = i;
+		}
+	}
+	while (base_cg_cache_bytes + nbytes > base_cg_cache_max_bytes) {
+		int ev = -1;
+		uint64_t ev_lru = UINT64_MAX;
+		for (int i = 0; i < BASE_CG_CACHE_SLOTS; i++) {
+			if (base_cg_cache[i].cg && base_cg_cache[i].lru < ev_lru) {
+				ev_lru = base_cg_cache[i].lru;
+				ev = i;
+			}
+		}
+		if (ev < 0)
+			break;
+		base_cg_cache_evict_slot(ev);
+		if (victim < 0 || base_cg_cache[victim].cg)
+			victim = ev;
+	}
+	if (victim < 0)
+		victim = 0;
+	if (base_cg_cache[victim].cg)
+		base_cg_cache_evict_slot(victim);
+	struct base_cg_cache_entry *dst = &base_cg_cache[victim];
+	dst->src_ar = src_ar;
+	dst->by_id = by_id;
+	dst->id = id;
+	dst->name = name_dup;
+	dst->gen = gen;
+	dst->lru = ++base_cg_cache_lru;
+	dst->bytes = nbytes;
+	dst->cg = stored;
+	base_cg_cache_bytes += nbytes;
+	asset_cg_archive_unlock(ASSET_CG);
+}
+
 static struct cg *asset_cg_load_base_by_name(struct archive *src_ar, const char *name)
 {
 	if (!name || !name[0])
 		return NULL;
+	uint64_t gen = asset_cg_archive_gen();
+	struct cg *cached = base_cg_cache_lookup(src_ar, false, 0, name, gen);
+	if (cached)
+		return cached;
+
 	struct archive_data *data = NULL;
 	bool try_afa_by_name = false;
 	bool src_in_afa = false;
@@ -2488,8 +2707,12 @@ static struct cg *asset_cg_load_base_by_name(struct archive *src_ar, const char 
 
 	if (try_afa_by_name) {
 		struct cg *cg = asset_cg_load_by_name(name, NULL);
-		if (cg || !src_ar || src_in_afa)
+		if (cg) {
+			base_cg_cache_insert(src_ar, false, 0, name, gen, cg);
 			return cg;
+		}
+		if (!src_ar || src_in_afa)
+			return NULL;
 		asset_cg_archive_lock(ASSET_CG);
 		char base_buf[512];
 		char *basename = archive_basename_buf(name, base_buf, sizeof(base_buf));
@@ -2501,6 +2724,8 @@ static struct cg *asset_cg_load_base_by_name(struct archive *src_ar, const char 
 	if (data) {
 		struct cg *cg = cg_load_data(data);
 		archive_free_data(data);
+		if (cg)
+			base_cg_cache_insert(src_ar, false, 0, name, gen, cg);
 		return cg;
 	}
 	return NULL;
@@ -2510,6 +2735,11 @@ static struct cg *asset_cg_load_base_by_id(struct archive *src_ar, int id)
 {
 	if (!src_ar || id <= 0)
 		return NULL;
+	uint64_t gen = asset_cg_archive_gen();
+	struct cg *cached = base_cg_cache_lookup(src_ar, true, id, NULL, gen);
+	if (cached)
+		return cached;
+
 	struct archive_data *data = NULL;
 	char *base_name = NULL;
 	bool handled = false;
@@ -2568,6 +2798,8 @@ static struct cg *asset_cg_load_base_by_id(struct archive *src_ar, int id)
 	if (data) {
 		struct cg *cg = cg_load_data(data);
 		archive_free_data(data);
+		if (cg)
+			base_cg_cache_insert(src_ar, true, id, NULL, gen, cg);
 		return cg;
 	}
 	return NULL;
@@ -2591,10 +2823,14 @@ static int compare_uncensored_paths(const void *a, const void *b)
 void asset_manager_init(void)
 {
 	char *ald_filenames[ASSET_TYPE_MAX][ALD_FILEMAX] = {0};
+	bool ald_exact[ASSET_TYPE_MAX][ALD_FILEMAX] = {0};
 	int ald_count[ASSET_TYPE_MAX] = {0};
 	char *afa_filenames[ASSET_TYPE_MAX] = {0};
+	bool afa_exact[ASSET_TYPE_MAX] = {0};
 	char *afa_chs_cg = NULL;
+	bool afa_chs_cg_exact = false;
 	char *afa_chs_flat = NULL;
+	bool afa_chs_flat_exact = false;
 	char **afa_uncensored_cgs = NULL;
 	size_t nr_afa_uncensored_cgs = 0;
 
@@ -2610,7 +2846,12 @@ void asset_manager_init(void)
 	char *base_repaired = cjk_repair_sjis_as_gbk_utf8(base);
 	size_t base_repaired_len = base_repaired ? strlen(base_repaired) : 0;
 
+	bool bgi_exact = false;
+	bool wai_exact = false;
+	bool ex_exact = false;
 	bool ex_is_canonical = false;
+	char *discovered_fnl_path = NULL;
+	bool fnl_exact = false;
 	bool has_base_ald = false;
 	bool has_base_sengoku_files = false;
 	char **fallback_alds = NULL;
@@ -2636,14 +2877,16 @@ void asset_manager_init(void)
 		// and standalone CHS.afa overlays used by Longinus CN translations (e.g. Oyakorankan).
 		const char *matched_name = NULL;
 		size_t matched_prefix_len = 0;
-		if (base_repaired && !strncasecmp(base_repaired, match_name, base_repaired_len)) {
+		bool exact_match = false;
+		if (!strncasecmp(base, d_name, base_len)) {
+			matched_name = d_name;
+			matched_prefix_len = base_len;
+			exact_match = true;
+		} else if (base_repaired && !strncasecmp(base_repaired, match_name, base_repaired_len)) {
 			matched_name = match_name;
 			matched_prefix_len = base_repaired_len;
 		} else if (!strncasecmp(base, match_name, base_len)) {
 			matched_name = match_name;
-			matched_prefix_len = base_len;
-		} else if (!strncasecmp(base, d_name, base_len)) {
-			matched_name = d_name;
 			matched_prefix_len = base_len;
 		}
 		if (!matched_name) {
@@ -2669,58 +2912,89 @@ void asset_manager_init(void)
 			size_t dlen = strlen(d_name);
 			if (mlen == matched_prefix_len + 6 && dlen >= mlen - matched_prefix_len) {
 				size_t d_prefix_len = dlen - (mlen - matched_prefix_len);
-				if (register_ald_file(ald_filenames, ald_count, d_name, d_prefix_len))
+				if (register_ald_file(ald_filenames, ald_exact, ald_count, d_name, d_prefix_len, exact_match))
 					has_base_ald = true;
 			}
 		} else if (!strcasecmp(ext, "bgi")) {
-			if (config.bgi_path) {
+			if (config.bgi_path && exact_match == bgi_exact)
 				WARNING("Multiple bgi files");
-				goto loop_next;
+			if (should_replace_matched_asset(config.bgi_path, bgi_exact, d_name, exact_match)) {
+				free(config.bgi_path);
+				config.bgi_path = path_join(config.game_dir, d_name);
+				bgi_exact = exact_match;
 			}
-			config.bgi_path = path_join(config.game_dir, d_name);
 		} else if (!strcasecmp(ext, "wai")) {
-			if (config.wai_path) {
+			if (config.wai_path && exact_match == wai_exact)
 				WARNING("Multiple wai files");
-				goto loop_next;
+			if (should_replace_matched_asset(config.wai_path, wai_exact, d_name, exact_match)) {
+				free(config.wai_path);
+				config.wai_path = path_join(config.game_dir, d_name);
+				wai_exact = exact_match;
 			}
-			config.wai_path = path_join(config.game_dir, d_name);
 		} else if (!strcasecmp(ext, "ex")) {
 			const char *suffix = matched_name + matched_prefix_len;
 			bool canonical = !strcasecmp(suffix, "EX.ex") || !strcasecmp(suffix, ".ex");
-			if (config.ex_path) {
-				WARNING("Multiple ex files");
-				if (!canonical || ex_is_canonical)
-					goto loop_next;
-				free(config.ex_path);
+			bool replace = !config.ex_path;
+			if (!replace) {
+				if (exact_match != ex_exact) {
+					replace = exact_match;
+				} else {
+					WARNING("Multiple ex files");
+					if (canonical != ex_is_canonical)
+						replace = canonical;
+					else
+						replace = strcmp(d_name, path_basename_const(config.ex_path)) < 0;
+				}
 			}
-			config.ex_path = path_join(config.game_dir, d_name);
-			ex_is_canonical = canonical;
+			if (replace) {
+				free(config.ex_path);
+				config.ex_path = path_join(config.game_dir, d_name);
+				ex_exact = exact_match;
+				ex_is_canonical = canonical;
+			}
 		} else if (!strcasecmp(ext, "afa")) {
 			const char *type = matched_name + matched_prefix_len;
+			enum asset_type afa_type = ASSET_TYPE_MAX;
 			if (!strcasecmp(type, "BA.afa")) {
-				afa_filenames[ASSET_BGM] = path_join(config.game_dir, d_name);
+				afa_type = ASSET_BGM;
 			} else if (!strcasecmp(type, "WA.afa") || !strcasecmp(type, "Sound.afa")) {
-				afa_filenames[ASSET_SOUND] = path_join(config.game_dir, d_name);
+				afa_type = ASSET_SOUND;
 			} else if (!strcasecmp(type, "Voice.afa")) {
-				afa_filenames[ASSET_VOICE] = path_join(config.game_dir, d_name);
+				afa_type = ASSET_VOICE;
 			} else if (!strcasecmp(type, "CG.afa")) {
-				afa_filenames[ASSET_CG] = path_join(config.game_dir, d_name);
+				afa_type = ASSET_CG;
 			} else if (!strcasecmp(type, "Flat.afa")) {
-				afa_filenames[ASSET_FLAT] = path_join(config.game_dir, d_name);
+				afa_type = ASSET_FLAT;
 			} else if (!strcasecmp(type, "Pact.afa")) {
-				afa_filenames[ASSET_PACT] = path_join(config.game_dir, d_name);
+				afa_type = ASSET_PACT;
 			} else if (!strcasecmp(type, "AFF.afa")) {
-				afa_filenames[ASSET_FLASH] = path_join(config.game_dir, d_name);
+				afa_type = ASSET_FLASH;
 			} else if (!strcasecmp(type, "CHS.afa")) {
-				free(afa_chs_cg);
-				afa_chs_cg = path_join(config.game_dir, d_name);
+				if (should_replace_matched_asset(afa_chs_cg, afa_chs_cg_exact, d_name, exact_match)) {
+					free(afa_chs_cg);
+					afa_chs_cg = path_join(config.game_dir, d_name);
+					afa_chs_cg_exact = exact_match;
+				}
 			} else if (!strcasecmp(type, "CHS2.afa")) {
-				free(afa_chs_flat);
-				afa_chs_flat = path_join(config.game_dir, d_name);
+				if (should_replace_matched_asset(afa_chs_flat, afa_chs_flat_exact, d_name, exact_match)) {
+					free(afa_chs_flat);
+					afa_chs_flat = path_join(config.game_dir, d_name);
+					afa_chs_flat_exact = exact_match;
+				}
+			}
+			if (afa_type != ASSET_TYPE_MAX &&
+					should_replace_matched_asset(afa_filenames[afa_type], afa_exact[afa_type], d_name, exact_match)) {
+				free(afa_filenames[afa_type]);
+				afa_filenames[afa_type] = path_join(config.game_dir, d_name);
+				afa_exact[afa_type] = exact_match;
 			}
 		} else if (!strcasecmp(ext, "fnl")) {
-			if (!config.fnl_path)
-				config.fnl_path = path_join(config.game_dir, d_name);
+			if (!config.fnl_path &&
+					should_replace_matched_asset(discovered_fnl_path, fnl_exact, d_name, exact_match)) {
+				free(discovered_fnl_path);
+				discovered_fnl_path = path_join(config.game_dir, d_name);
+				fnl_exact = exact_match;
+			}
 		}
 	loop_next:
 		free(repaired);
@@ -2733,24 +3007,30 @@ void asset_manager_init(void)
 	free(base_repaired);
 	free(base);
 
-	if (!config.fnl_path && fallback_fnl_name) {
-		config.fnl_path = path_join(config.game_dir, fallback_fnl_name);
+	if (!config.fnl_path) {
+		if (discovered_fnl_path) {
+			config.fnl_path = discovered_fnl_path;
+			discovered_fnl_path = NULL;
+		} else if (fallback_fnl_name) {
+			config.fnl_path = path_join(config.game_dir, fallback_fnl_name);
+		}
 	}
+	free(discovered_fnl_path);
 	free(fallback_fnl_name);
 
 	if (nr_fallback_alds > 1)
 		qsort(fallback_alds, nr_fallback_alds, sizeof(*fallback_alds), compare_cstr_ptr);
 
 	if (!has_base_ald) {
-		register_fallback_alds(ald_filenames, ald_count, fallback_alds, nr_fallback_alds, "BGWD",
+		register_fallback_alds(ald_filenames, ald_exact, ald_count, fallback_alds, nr_fallback_alds, "BGWD",
 			!has_base_sengoku_files && !is_daisengoku_ain && !is_daisengoku_savedir,
 			!is_daisengoku_ain && !is_daisengoku_savedir);
 	} else {
 		// A translated script can have matching graphics but keep the original audio.
 		if (!ald_count[ASSET_BGM] && !afa_filenames[ASSET_BGM])
-			register_fallback_alds(ald_filenames, ald_count, fallback_alds, nr_fallback_alds, "B", true, false);
+			register_fallback_alds(ald_filenames, ald_exact, ald_count, fallback_alds, nr_fallback_alds, "B", true, false);
 		if (!ald_count[ASSET_SOUND] && !afa_filenames[ASSET_SOUND])
-			register_fallback_alds(ald_filenames, ald_count, fallback_alds, nr_fallback_alds, "W", true, false);
+			register_fallback_alds(ald_filenames, ald_exact, ald_count, fallback_alds, nr_fallback_alds, "W", true, false);
 	}
 	for (size_t i = 0; i < nr_fallback_alds; i++)
 		free(fallback_alds[i]);

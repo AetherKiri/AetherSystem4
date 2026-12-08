@@ -122,6 +122,8 @@ static void vmAnime_Draw(int handle, int return_)
 	uint64_t start_time = vm_time64();
 	for (int i = 0; i < anime->length; i++) {
 		struct cg *cg = asset_cg_load(anime->cg + i);
+		if (!cg)
+			continue;
 		Texture src;
 		gfx_init_texture_with_cg(&src, cg);
 		gfx_copy(dst, 0, 0, &old, 0, 0, old.w, old.h);

@@ -162,6 +162,11 @@ void parts_render_pass_end(void)
 	if (pass_draw_filter != PARTS_DRAW_FILTER_NORMAL) {
 		glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
 	}
+	if (pass_tex1 != 0) {
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, 0);
+		pass_tex1 = 0;
+	}
 	glActiveTexture(GL_TEXTURE0);
 	if (parts_shader.shader.vertex_pos >= 0)
 		glDisableVertexAttribArray(parts_shader.shader.vertex_pos);
@@ -1187,7 +1192,9 @@ bool parts_sprite_is_fullscreen_opaque(struct sprite *sp)
 					key->reverse_lr || key->reverse_tb ||
 					key->area_width != 0 || key->area_height != 0)
 				continue;
-			int lib_idx = parts_flat_find_library(f->flat, tl->library_name->text);
+			int lib_idx = (f->asset && f->asset->root_timeline_lib_idx && f->asset->flat == f->flat)
+				? f->asset->root_timeline_lib_idx[i]
+				: parts_flat_find_library(f->flat, tl->library_name->text);
 			if (lib_idx < 0 || (size_t)lib_idx >= f->nr_libraries)
 				continue;
 			if (f->flat->libraries[lib_idx].type == FLAT_LIB_STOP_MOTION) {
@@ -1270,10 +1277,11 @@ static void parts_render_message_key(struct parts *parts)
 {
 	struct parts_message_window *w = parts->message_box;
 	if (!w->key_show) return;
-	struct parts_state key = w->key_wait;
-	key.common.origin_offset.x = parts->states[0].common.origin_offset.x + w->key_x;
-	key.common.origin_offset.y = parts->states[0].common.origin_offset.y + w->key_y;
-	parts_render_state(parts, &key);
+	Point saved_offset = w->key_wait.common.origin_offset;
+	w->key_wait.common.origin_offset.x = parts->states[0].common.origin_offset.x + w->key_x;
+	w->key_wait.common.origin_offset.y = parts->states[0].common.origin_offset.y + w->key_y;
+	parts_render_state(parts, &w->key_wait);
+	w->key_wait.common.origin_offset = saved_offset;
 }
 
 static void parts_render_scrollbar(struct parts *parts)
@@ -1287,12 +1295,14 @@ static void parts_render_scrollbar(struct parts *parts)
 		int piece = order[i], index = parts_scrollbar_skin_state(s, piece);
 		Rectangle rect = rects[piece];
 		if (rect.w <= 0 || rect.h <= 0 || (piece == 2 && !parts_scrollbar_range(s))) continue;
-		struct parts_state state = s->skins[piece][index];
-		int skin_w = (state.type == PARTS_FLAT && state.flat.flat && state.flat.flat->hdr.width > 0)
-			? state.flat.flat->hdr.width : state.common.w;
-		int skin_h = (state.type == PARTS_FLAT && state.flat.flat && state.flat.flat->hdr.height > 0)
-			? state.flat.flat->hdr.height : state.common.h;
+		struct parts_state *state = &s->skins[piece][index];
+		int skin_w = (state->type == PARTS_FLAT && state->flat.flat && state->flat.flat->hdr.width > 0)
+			? state->flat.flat->hdr.width : state->common.w;
+		int skin_h = (state->type == PARTS_FLAT && state->flat.flat && state->flat.flat->hdr.height > 0)
+			? state->flat.flat->hdr.height : state->common.h;
 		if (skin_w <= 0 || skin_h <= 0) continue;
+		Point saved_offset = state->common.origin_offset;
+		Rectangle saved_area = state->common.surface_area;
 		struct parts proxy = *parts;
 		proxy.parent = parts;
 		proxy.position_is_ratio = false;
@@ -1306,25 +1316,25 @@ static void parts_render_scrollbar(struct parts *parts)
 		} else if (!custom_scale) {
 			proxy.local.scale.x = 1.f;
 			proxy.local.scale.y = 1.f;
-			if (piece == 3 && state.type == PARTS_CG) {
+			if (piece == 3 && state->type == PARTS_CG) {
 				// Sys43 clips a background skin to the track; it does not stretch it.
-				state.common.surface_area = (Rectangle){0, 0,
-					min(rect.w, state.common.w), min(rect.h, state.common.h)};
+				state->common.surface_area = (Rectangle){0, 0,
+					min(rect.w, state->common.w), min(rect.h, state->common.h)};
 			}
-		} else if (piece == 3 && state.type == PARTS_CG) {
+		} else if (piece == 3 && state->type == PARTS_CG) {
 			if (!s->horizontal) {
 				proxy.local.scale.x = (float)rect.w / skin_w;
-				if (state.common.h >= rect.h) {
+				if (state->common.h >= rect.h) {
 					proxy.local.scale.y = 1.f;
-					state.common.surface_area = (Rectangle){0, 0, state.common.w, rect.h};
+					state->common.surface_area = (Rectangle){0, 0, state->common.w, rect.h};
 				} else {
 					proxy.local.scale.y = (float)rect.h / skin_h;
 				}
 			} else {
 				proxy.local.scale.y = (float)rect.h / skin_h;
-				if (state.common.w >= rect.w) {
+				if (state->common.w >= rect.w) {
 					proxy.local.scale.x = 1.f;
-					state.common.surface_area = (Rectangle){0, 0, rect.w, state.common.h};
+					state->common.surface_area = (Rectangle){0, 0, rect.w, state->common.h};
 				} else {
 					proxy.local.scale.x = (float)rect.w / skin_w;
 				}
@@ -1333,8 +1343,10 @@ static void parts_render_scrollbar(struct parts *parts)
 			proxy.local.scale.x = (float)rect.w / skin_w;
 			proxy.local.scale.y = (float)rect.h / skin_h;
 		}
-		state.common.origin_offset = (Point){0, 0};
-		parts_render_state(&proxy, &state);
+		state->common.origin_offset = (Point){0, 0};
+		parts_render_state(&proxy, state);
+		state->common.origin_offset = saved_offset;
+		state->common.surface_area = saved_area;
 	}
 }
 
@@ -1410,22 +1422,28 @@ void parts_render(struct parts *parts)
 		return;
 	}
 	struct parts_state *state = parts_display_state(parts);
-	struct parts_state checkbox_state;
 	struct parts_common *label_box = &state->common;
 	int label_width = state->common.w, label_height = state->common.h;
+	bool restore_checkbox_offset = false;
+	Point saved_checkbox_offset = {0};
 	if (parts->component_type == 1 && parts->widget) {
 		struct parts_widget *w = parts->widget;
 		struct parts_state *normal = w->enabled ? &parts->states[parts->state] : &w->disabled;
 		label_box = &normal->common;
 		parts_widget_get_size(parts, &label_width, &label_height);
-		checkbox_state = *state;
-		checkbox_state.common.origin_offset = normal->common.origin_offset;
-		checkbox_state.common.origin_offset.y += (label_height - state->common.h) / 2;
-		state = &checkbox_state;
+		saved_checkbox_offset = state->common.origin_offset;
+		state->common.origin_offset = normal->common.origin_offset;
+		state->common.origin_offset.y += (label_height - state->common.h) / 2;
+		restore_checkbox_offset = true;
 	}
 	parts_render_state(parts, state);
-	if (parts->component_type == 4 && parts->text_box_text->size && !parts->text_box_label)
+	if (restore_checkbox_offset)
+		state->common.origin_offset = saved_checkbox_offset;
+	if (parts->component_type == 4 && parts->text_box_text->size && !parts->text_box_label) {
+		bool resume_pass = parts_render_pass_suspend();
 		parts_text_box_set_display(parts, NULL);
+		parts_render_pass_resume(resume_pass);
+	}
 	if (parts->component_type == 4 && parts->text_box_label) {
 		struct parts_text label = parts->text_box_label->text;
 		label.common.origin_offset.x = label_box->origin_offset.x + 3;

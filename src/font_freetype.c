@@ -23,6 +23,9 @@
 #include FT_ADVANCES_H
 #include FT_TRUETYPE_TABLES_H
 #include <SDL.h>
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 
 #include "system4.h"
 #include "system4/file.h"
@@ -39,7 +42,7 @@
 struct font_ft {
 	struct font super;
 	FT_Face font;
-#if defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_LINUX)
+#if defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__)
 	struct font_ft *fallback;
 #endif
 	unsigned current_size;
@@ -169,7 +172,7 @@ static void ft_font_set_size(struct font_ft *font, unsigned size)
 
 static struct font_ft *ft_font_for_char(struct font_ft *font, uint32_t code)
 {
-#if defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_LINUX)
+#if defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__)
 	if (font->fallback && !FT_Get_Char_Index(font->font, code)
 			&& FT_Get_Char_Index(font->fallback->font, code))
 		return font->fallback;
@@ -187,7 +190,7 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 	struct font_ft *font = ft_font_for_char(primary, code);
 	ft_font_set_size(font, size->size);
 	FT_Error err = FT_Load_Char(font->font, code, FT_LOAD_RENDER);
-#if defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_LINUX)
+#if defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__)
 	if (err && primary->fallback && font != primary->fallback
 			&& FT_Get_Char_Index(primary->fallback->font, code)) {
 		font = primary->fallback;
@@ -279,7 +282,7 @@ static float ft_font_size_char_kerning(struct font_size *size, uint32_t code,
 
 	FT_Fixed advance = 0;
 	FT_Error err = FT_Get_Advance(font->font, index, FT_LOAD_DEFAULT, &advance);
-#if defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_LINUX)
+#if defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__)
 	if (err && primary->fallback && font != primary->fallback) {
 		FT_UInt fb_index = FT_Get_Char_Index(primary->fallback->font, code);
 		if (fb_index) {
@@ -411,10 +414,87 @@ static bool select_named_ttc_face(const char *path, const char *ps_name, FT_Face
 	}
 	return false;
 }
+#endif
 
+#if defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__)
 void ft_font_set_fallback(struct font *font, struct font *fallback)
 {
 	((struct font_ft*)font)->fallback = (struct font_ft*)fallback;
+}
+#endif
+
+#ifdef __SWITCH__
+static struct font *load_switch_shared_face(PlSharedFontType type)
+{
+	PlFontData data;
+	if (R_FAILED(plGetSharedFontByType(&data, type)) || !data.address || !data.size)
+		return NULL;
+	struct font_ft *font = xcalloc(1, sizeof(struct font_ft));
+	if (FT_New_Memory_Face(ft_lib, (const FT_Byte *)data.address, (FT_Long)data.size, 0, &font->font)) {
+		free(font);
+		return NULL;
+	}
+	if (!font->font->charmap) {
+		FT_Done_Face(font->font);
+		free(font);
+		return NULL;
+	}
+	font->super.get_size = ft_font_get_size;
+	font->super.get_actual_size = ft_font_get_actual_size;
+	font->super.get_actual_size_round_down = ft_font_get_actual_size;
+	font->super.get_glyph = ft_font_get_glyph;
+	font->super.size_char = ft_font_size_char;
+	font->super.size_char_kerning = ft_font_size_char_kerning;
+	return &font->super;
+}
+
+struct font *ft_font_load_switch_shared(bool prefer_sc)
+{
+	static bool pl_attempted = false;
+	static bool pl_open = false;
+	if (!pl_attempted) {
+		pl_attempted = true;
+		pl_open = R_SUCCEEDED(plInitialize(PlServiceType_User));
+	}
+	if (!pl_open)
+		return NULL;
+	static const PlSharedFontType sc_order[] = {
+		PlSharedFontType_ChineseSimplified,
+		PlSharedFontType_ExtChineseSimplified,
+		PlSharedFontType_Standard,
+		PlSharedFontType_ChineseTraditional,
+		PlSharedFontType_KO,
+	};
+	static const PlSharedFontType jp_order[] = {
+		PlSharedFontType_Standard,
+		PlSharedFontType_ChineseSimplified,
+		PlSharedFontType_ExtChineseSimplified,
+		PlSharedFontType_ChineseTraditional,
+		PlSharedFontType_KO,
+	};
+	const PlSharedFontType *order = prefer_sc ? sc_order : jp_order;
+	size_t count = prefer_sc
+		? (sizeof(sc_order) / sizeof(*sc_order))
+		: (sizeof(jp_order) / sizeof(*jp_order));
+	struct font *primary = NULL;
+	size_t primary_idx = 0;
+	for (size_t i = 0; i < count; i++) {
+		primary = load_switch_shared_face(order[i]);
+		if (primary) {
+			primary_idx = i;
+			break;
+		}
+	}
+	if (!primary)
+		return NULL;
+	for (size_t i = primary_idx + 1; i < count; i++) {
+		struct font *fb = load_switch_shared_face(order[i]);
+		if (fb) {
+			ft_font_set_fallback(primary, fb);
+			break;
+		}
+	}
+	return primary;
 }
 #endif
 

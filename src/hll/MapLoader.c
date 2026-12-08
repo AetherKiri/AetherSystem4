@@ -90,10 +90,11 @@ static bool MapLoader_Load(int map_no)
 	map_data = file_read(path, &map_size);
 	if (!map_data) {
 		WARNING("Cannot read %s", path);
-	} else if (memcmp(map_data, "MAP", 4)) {
-		WARNING("%s: Wrong magic bytes", path);
+	} else if (map_size < 48 || memcmp(map_data, "MAP", 4)) {
+		WARNING("%s: Invalid map file", path);
 		free(map_data);
 		map_data = NULL;
+		map_size = 0;
 	} else {
 		mt19937_xorcode(map_data + 4, map_size - 4, 12753);
 	}
@@ -166,6 +167,7 @@ static int MapLoader_GetTurn(void)
 }
 
 HLL_LIBRARY(MapLoader,
+	    HLL_EXPORT(_ModuleFini, MapLoader_Release),
 	    HLL_EXPORT(Load, MapLoader_Load),
 	    HLL_EXPORT(Release, MapLoader_Release),
 	    HLL_EXPORT(IsExist, MapLoader_IsExist),

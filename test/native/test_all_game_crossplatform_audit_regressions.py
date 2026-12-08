@@ -677,8 +677,8 @@ int main(void)
 
         mgp = (IOS_APP / "ModifierGamePanels.swift").read_text(encoding="utf-8")
         ixseal_sw = mgp.split('ModifierGamePanel("ixseal"', 1)[1].split('ModifierGamePanel("pascha3"', 1)[0]
-        self.assertIn('cheat("魔石板拉满 (12)", ["gold": 12])', ixseal_sw)
-        self.assertIn('cheat("补满消耗品", ["cheat": "maxItems"])', ixseal_sw)
+        self.assertIn('cheat("魔石板拉满 (12)", ["gold": 12], highRisk: true)', ixseal_sw)
+        self.assertIn('cheat("能源与魔石板拉满", ["cheat": "maxItems"], highRisk: true)', ixseal_sw)
         self.assertNotIn("50_000", ixseal_sw)
 
         t3_sw = mgp.split('ModifierGamePanel("tsumamigui3"', 1)[1].split('ModifierGamePanel("maman"', 1)[0]

@@ -115,6 +115,7 @@ static void iarray_write_value(struct iarray_writer *w, struct ain_type *t, int 
 	case AIN_STRUCT:
 		iarray_write_struct(w, heap_get_page(value), false);
 		break;
+	case AIN_ARRAY:
 	case AIN_ARRAY_INT:
 	case AIN_ARRAY_FLOAT:
 	case AIN_ARRAY_STRING:
@@ -148,11 +149,16 @@ void iarray_write_array(struct iarray_writer *w, struct page *page)
 
 	assert(page->type == ARRAY_PAGE);
 
-	struct ain_type t = {
-		.data = page->array.rank > 1 ? page->a_type : array_type(page->a_type),
-		.struc = page->array.struct_type,
-		.rank = page->array.rank - 1
-	};
+	struct ain_type t;
+	if (page->a_type == AIN_ARRAY) {
+		t = page->array.element_type;
+	} else {
+		t = (struct ain_type) {
+			.data = page->array.rank > 1 ? page->a_type : array_type(page->a_type),
+			.struc = page->array.struct_type,
+			.rank = page->array.rank - 1
+		};
+	}
 
 	iarray_write(w, page->nr_vars);
 	for (int i = 0; i < page->nr_vars; i++) {
@@ -221,6 +227,13 @@ uint8_t *iarray_to_buffer(struct iarray_writer *w, size_t *size_out)
 
 bool iarray_init_reader(struct iarray_reader *r, struct page *a, const char *header)
 {
+	if (!a) {
+		r->data = NULL;
+		r->size = 0;
+		r->pos = 0;
+		r->error = 1;
+		return false;
+	}
 	r->data = a->values;
 	r->size = a->nr_vars;
 	r->pos = 0;
@@ -257,10 +270,25 @@ float iarray_read_float(struct iarray_reader *r)
 struct string *iarray_read_string(struct iarray_reader *r)
 {
 	int c;
-	struct string *s = make_string("", 0);
+	size_t cap = 64;
+	size_t len = 0;
+	char *buf = xmalloc(cap);
 	while ((c = iarray_read(r))) {
-		string_push_back(&s, c);
+		if (len + 2 > cap) {
+			cap *= 2;
+			buf = xrealloc(buf, cap);
+		}
+		if (c > 0xff && c <= 0xffff) {
+			// Legacy xsystem4 packs 2-byte SJIS/GBK characters into one int32.
+			buf[len++] = (char)(uint8_t)(c & 0xff);
+			buf[len++] = (char)(uint8_t)((c >> 8) & 0xff);
+		} else {
+			// Native Windows PC stores one (sign-extended) byte per int32.
+			buf[len++] = (char)(uint8_t)(c & 0xff);
+		}
 	}
+	struct string *s = make_string(buf, len);
+	free(buf);
 	return s;
 }
 
@@ -277,6 +305,7 @@ struct string *iarray_read_string_or_null(struct iarray_reader *r)
 static int32_t iarray_read_member(struct iarray_reader *r, struct ain_type *t)
 {
 	switch (t->data) {
+	case AIN_VOID:
 	case AIN_INT:
 	case AIN_FLOAT:
 	case AIN_BOOL:
@@ -285,6 +314,7 @@ static int32_t iarray_read_member(struct iarray_reader *r, struct ain_type *t)
 		return heap_alloc_string(iarray_read_string(r));
 	case AIN_STRUCT:
 		return heap_alloc_page(iarray_read_struct(r, t->struc, false));
+	case AIN_ARRAY:
 	case AIN_ARRAY_INT:
 	case AIN_ARRAY_FLOAT:
 	case AIN_ARRAY_STRING:
@@ -313,19 +343,46 @@ struct page *iarray_read_struct(struct iarray_reader *r, int struct_type, bool w
 
 struct page *iarray_read_array(struct iarray_reader *r, struct ain_type *t)
 {
-	struct ain_type next_t = {
-		.data = t->rank > 1 ? t->data : array_type(t->data),
-		.struc = t->struc,
-		.rank = t->rank - 1
-	};
+	struct ain_type next_t;
+	if (t->data == AIN_ARRAY) {
+		if (!t->array_type)
+			VM_ERROR("Invalid AIN_ARRAY type without element_type");
+		next_t = *t->array_type;
+	} else {
+		next_t = (struct ain_type) {
+			.data = t->rank > 1 ? t->data : array_type(t->data),
+			.struc = t->struc,
+			.rank = t->rank - 1
+		};
+	}
 
 	int nr_vars = iarray_read(r);
+	bool may_be_empty_struct = next_t.data == AIN_STRUCT && ain
+		&& next_t.struc >= 0 && next_t.struc < ain->nr_structures
+		&& ain->structures[next_t.struc].nr_members == 0;
+	if (r->error || nr_vars < 0 || nr_vars > 0x1000000
+			|| (!may_be_empty_struct && (unsigned)nr_vars > r->size - r->pos)) {
+		r->error = 1;
+		return NULL;
+	}
 	struct page *page = alloc_page(ARRAY_PAGE, t->data, nr_vars);
-	page->array.struct_type = t->struc;
-	page->array.rank = t->rank;
+	if (t->data == AIN_ARRAY) {
+		page->array.rank = 1;
+		page->array.struct_type = next_t.struc;
+		page->array.element_type = next_t;
+	} else {
+		page->array.struct_type = t->struc;
+		page->array.rank = t->rank;
+	}
 
 	for (int i = 0; i < nr_vars; i++) {
 		page->values[i].i = iarray_read_member(r, &next_t);
+		if (r->error) {
+			page->nr_vars = i + 1;
+			delete_page_vars(page);
+			free_page(page);
+			return NULL;
+		}
 	}
 	return page;
 }

@@ -94,7 +94,10 @@ static void DrawSnow_render(struct sact_sprite *sp)
 	if (!plugin->particles)
 		return;
 
-	struct texture *src = sprite_get_texture(sact_get_sprite(plugin->snow_sprite));
+	struct sact_sprite *snow_sp = sact_try_get_sprite(plugin->snow_sprite);
+	if (!snow_sp)
+		return;
+	struct texture *src = sprite_get_texture(snow_sp);
 	struct texture *dst = gfx_main_surface();
 	plugin->timestamp = (uint32_t)vm_time();
 	uint32_t timestamp = 30000 + plugin->timestamp;
