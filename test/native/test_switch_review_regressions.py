@@ -58,6 +58,7 @@ static Result webReplyGetExitReason(WebCommonReply *reply, WebExitReason *reason
 void hub_wait_for_release(HubApp *app) { (void)app; ++waits; }
 void hub_toast(HubApp *app, const char *message) { (void)app; (void)message; ++toasts; }
 bool hub_pop(HubApp *app) { (void)app; ++pops; return true; }
+const char *hub_tr(const char *zh, const char *ja, const char *en) { (void)zh; (void)ja; return en; }
 static bool save_consent(bool enabled) { assert(enabled); ++saves; return true; }
 """ + terms + r"""
 int main(void)
@@ -835,6 +836,117 @@ int main(void)
         assert(slot && fgetc(slot) == 'A' + i && fclose(slot) == 0);
     }
     fclose(descriptor);
+}
+""")
+
+
+    def test_picker_falls_back_to_sd_and_shared_fonts_when_romfs_empty(self):
+        fonts = "\n".join(extract_function("../cmake/switch/picker_renderer.h", name)
+                          for name in ("picker_load_fonts", "picker_glyph"))
+        self.run_c(r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#define FT_LOAD_RENDER 1
+#define R_SUCCEEDED(r) ((r) == 0)
+enum { PlServiceType_User, PlSharedFontType_Total = 6 };
+typedef uint32_t u32;
+typedef int FT_Library;
+typedef struct { u32 codepoint; } Glyph, *FT_GlyphSlot;
+typedef struct { FT_GlyphSlot glyph; u32 first, last; } Face, *FT_Face;
+typedef struct { const unsigned char *address; int size; } PlFontData;
+typedef struct {
+    FT_Library library;
+    FT_Face bundled[2], shared[PlSharedFontType_Total];
+    unsigned char *fallback_data;
+    bool shared_attempted, shared_open;
+    int text_size;
+} Picker;
+static Glyph glyph;
+static Face sd_primary = { &glyph, 'A', 'Z' };
+static Face sd_hana = { &glyph, 0x4e00, 0x9fff };
+static Face shared[PlSharedFontType_Total];
+static bool allow_sd;
+static bool allow_shared;
+static int FT_Init_FreeType(FT_Library *library) { *library = 1; return 0; }
+static int FT_Set_Pixel_Sizes(FT_Face face, int width, int height)
+{
+    assert(face && !width && height == 24);
+    return 0;
+}
+static int FT_New_Face(FT_Library library, const char *path, int index, FT_Face *face)
+{
+    assert(library == 1 && index == 0);
+    if (!allow_sd)
+        return 1;
+    if (!strcmp(path, "sdmc:/switch/alicehub/assets/fonts/MTLc3m.ttf")) {
+        *face = &sd_primary;
+        return 0;
+    }
+    if (!strcmp(path, "sdmc:/switch/alicehub/assets/fonts/HanaMinA.ttf")) {
+        *face = &sd_hana;
+        return 0;
+    }
+    return 1;
+}
+static int FT_New_Memory_Face(FT_Library library, const unsigned char *data, int size,
+                              int index, FT_Face *face)
+{
+    assert(library == 1 && index == 0 && size == 1 && *data < PlSharedFontType_Total);
+    shared[*data] = (Face){ &glyph, 0x10000 + *data, 0x10000 + *data };
+    *face = &shared[*data];
+    return 0;
+}
+static int FT_Get_Char_Index(FT_Face face, u32 cp)
+{
+    return (face->first <= cp && cp <= face->last) || cp == '?';
+}
+static int FT_Load_Char(FT_Face face, u32 cp, int flags)
+{
+    assert(face && flags == FT_LOAD_RENDER && FT_Get_Char_Index(face, cp));
+    face->glyph->codepoint = cp;
+    return 0;
+}
+static int plInitialize(int service)
+{
+    assert(service == PlServiceType_User);
+    return allow_shared ? 0 : 1;
+}
+static int plGetSharedFontByType(PlFontData *font, int type)
+{
+    static const unsigned char ids[] = { 0, 1, 2, 3, 4, 5 };
+    *font = (PlFontData){ &ids[type], 1 };
+    return 0;
+}
+""" + fonts + r"""
+int main(void)
+{
+    /* Tier 2: SD shared fonts when romfs:/fonts/ is omitted from engine NRO */
+    allow_sd = true;
+    allow_shared = false;
+    Picker sd_picker = {0};
+    assert(picker_load_fonts(&sd_picker));
+    assert(sd_picker.bundled[0] == &sd_primary && sd_picker.bundled[1] == &sd_hana);
+    assert(picker_glyph(&sd_picker, 'A')->codepoint == 'A');
+    assert(picker_glyph(&sd_picker, 0x7231)->codepoint == 0x7231);
+
+    /* Tier 3: standalone engine NRO without romfs or SD fonts falls back to Switch shared fonts */
+    allow_sd = false;
+    allow_shared = true;
+    Picker standalone = {0};
+    assert(picker_load_fonts(&standalone));
+    assert(!standalone.bundled[0] && !standalone.bundled[1]);
+    assert(picker_glyph(&standalone, 0x10000)->codepoint == 0x10000);
+    /* Missing codepoint '?' fallback must not dereference NULL bundled[0] */
+    assert(picker_glyph(&standalone, 0x22222)->codepoint == '?');
+
+    /* All tiers absent => clean failure */
+    allow_shared = false;
+    Picker none = {0};
+    assert(!picker_load_fonts(&none));
+    return 0;
 }
 """)
 

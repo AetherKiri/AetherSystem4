@@ -166,19 +166,21 @@ static bool fnl_font_get_glyph(struct font_size *_size, struct glyph *glyph, uin
 	// Sample each pixel in size->denominator`-sized blocks and compute the average.
 	// TODO: no need to sample every pixel; 4 should be fine?
 	uint8_t *pixels = xcalloc(1, width * height);
-	unsigned *acc = xcalloc(block_width * block_height, sizeof(unsigned));
-	for (unsigned i = 0; i < block_width * block_height; i++) {
-		unsigned dst_row = i / block_width;
-		unsigned dst_col = i % block_width;
-		for (unsigned r = 0; r < size->denominator; r++) {
-			unsigned src_row = dst_row * size->denominator + r;
-			for (unsigned c = 0; c < size->denominator; c++) {
-				unsigned src_col = dst_col * size->denominator + c;
-				acc[i] += fullsize->pixels[src_row*fullsize->width + src_col];
+	const unsigned denom = size->denominator;
+	const unsigned denom_sq = denom * denom;
+	for (unsigned dst_row = 0; dst_row < block_height; dst_row++) {
+		unsigned src_y0 = dst_row * denom;
+		uint8_t *dst_ptr = &pixels[(dst_row + off_y) * width + off_x];
+		for (unsigned dst_col = 0; dst_col < block_width; dst_col++) {
+			unsigned sum = 0;
+			unsigned src_x0 = dst_col * denom;
+			for (unsigned r = 0; r < denom; r++) {
+				const uint8_t *src_row = &fullsize->pixels[(src_y0 + r) * fullsize->width + src_x0];
+				for (unsigned c = 0; c < denom; c++)
+					sum += src_row[c];
 			}
+			dst_ptr[dst_col] = (uint8_t)(sum / denom_sq);
 		}
-		uint8_t p = acc[i] / (size->denominator * size->denominator);
-		pixels[(dst_row+off_y)*width + (dst_col+off_x)] = p;
 	}
 
 	gfx_init_texture_rmap(&glyph->t[weight], width, height, pixels);
@@ -189,7 +191,6 @@ static bool fnl_font_get_glyph(struct font_size *_size, struct glyph *glyph, uin
 	glyph->advance = fullsize->advance / (float)size->denominator;
 
 	free(pixels);
-	free(acc);
 	return true;
 }
 

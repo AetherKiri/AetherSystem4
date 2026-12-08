@@ -235,6 +235,7 @@ struct mixer_music {
 
 static NACTINFO nact_state;
 NACTINFO *nact = &nact_state;
+void nact_quit(bool restart) { nact->is_quit = true; nact->restart = restart; }
 
 static int seq = 0;
 static int order_midi_free = 0;
@@ -702,6 +703,7 @@ int main(void) {
 
 static NACTINFO nact_state;
 NACTINFO *nact = &nact_state;
+void nact_quit(bool restart) { nact->is_quit = true; nact->restart = restart; }
 int sl_page = 0;
 int sl_index = 0;
 static int jmp_calls = 0;
@@ -1301,6 +1303,7 @@ int main(void) {
 
 static NACTINFO nact_state;
 NACTINFO *nact = &nact_state;
+void nact_quit(bool restart) { nact->is_quit = true; nact->restart = restart; }
 bool daiakuji_cx_hack = false;
 
 static uint8_t subcmd_queue[32];
@@ -2166,12 +2169,16 @@ int main(void) {
 
 static NACTINFO nact_state;
 NACTINFO *nact = &nact_state;
+void nact_quit(bool restart) { nact->is_quit = true; nact->restart = restart; }
 static uint32_t fake_ticks = 1000;
 
 Uint32 SDL_GetTicks(void) { return __atomic_add_fetch(&fake_ticks, 300, __ATOMIC_RELAXED); }
 char *SDL_getenv(const char *name) { return getenv(name); }
 void sys_message(int lv, char *fmt, ...) { (void)lv; (void)fmt; }
 void sys_error(char *fmt, ...) { (void)fmt; abort(); }
+bool ald_exists(DRIFILETYPE type, int no) { (void)type; (void)no; return false; }
+dridata *ald_getdata(DRIFILETYPE type, int no) { (void)type; (void)no; return NULL; }
+void ald_freedata(dridata *data) { (void)data; }
 
 static volatile int stop_readers = 0;
 
@@ -2673,6 +2680,27 @@ int main() {
             "void NACT::pump_events()\n{\n",
         ):
             self.assertIn(frag, nact_input, f"Switch patch fragment missing from patched nact_input.cpp: {frag}")
+
+    def test_switch_and_linux_shared_font_resolution_across_engines(self):
+        """Switch engines resolve romfs -> SD shared fonts -> plGetSharedFontByType; Linux system3 shares MTLc3m.ttf."""
+        sys3_plat = (SYS3_CMAKE_DIR / "platform.cpp").read_text(encoding="utf-8")
+        self.assertIn("sdmc:/switch/alicehub/assets/fonts/", sys3_plat)
+        self.assertIn("plGetSharedFontByType", sys3_plat)
+        self.assertIn("../share/alicehub/", sys3_plat)
+
+        xs35_main = (XSYS35_SRC / "xsystem35.c").read_text(encoding="utf-8")
+        self.assertIn("switch_resolve_fonts()", xs35_main)
+        self.assertIn("sdmc:/switch/alicehub/assets/fonts/MTLc3m.ttf", xs35_main)
+        self.assertIn("sdmc:/switch/alicehub/assets/fonts/HanaMinA.ttf", xs35_main)
+        self.assertIn("plGetSharedFontByType", xs35_main)
+
+        xs4_text = (REPO_ROOT / "xsystem4" / "src" / "text.c").read_text(encoding="utf-8")
+        self.assertIn("sdmc:/switch/alicehub/assets/%s", xs4_text)
+        self.assertIn("ft_font_load_switch_shared", xs4_text)
+
+        xs4_ft = (REPO_ROOT / "xsystem4" / "src" / "font_freetype.c").read_text(encoding="utf-8")
+        self.assertIn("ft_font_load_switch_shared", xs4_ft)
+        self.assertIn("plGetSharedFontByType", xs4_ft)
 
 
 if __name__ == "__main__":

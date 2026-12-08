@@ -47,8 +47,8 @@ void mixer_set_global_focus(bool enabled);
 void mixer_set_window_focus(bool focused);
 void mixer_set_app_backgrounded(bool backgrounded);
 void mixer_handle_device_removed(uint32_t dev);
-#ifdef ALICEHUB_IOS
 void mixer_retry_audio_device(void);
+#ifdef ALICEHUB_IOS
 bool mixer_fini(void);
 #elif defined(XSYSTEM4_EMBEDDED)
 void mixer_fini(void);

@@ -59,7 +59,7 @@ HARNESS = r"""
 #include <stdint.h>
 #include <string.h>
 
-typedef union vm_value { int i; } value;
+typedef union vm_value { int i; float f; } value;
 enum { ARRAY_PAGE = 1, STRUCT_PAGE, DELEGATE_PAGE };
 struct page { int type, nr_vars; struct { int rank; } array; value values[60]; };
 struct sact_sprite { bool visible; };
@@ -68,10 +68,14 @@ static struct page widget, busho, busho_id;
 static struct page battle_widgets = { ARRAY_PAGE, 1, { 1 }, {{9}} };
 static struct page card_widgets = { ARRAY_PAGE, 1, { 1 }, {{10}} };
 static struct page card_owner, card_list, card, status, delegate = { DELEGATE_PAGE };
+static struct page r08_player, r08_encount_bar, r08_globals;
 static struct sact_sprite hp = { true };
 static int s_r02_stat_sprites_glob = 1, s_r02_fn_disp_stat = 2, s_sr_fn_set_number = 3;
 static int s_sr_glob_battle_place = 4, s_sr_fn_set_battle_hp = 5, s_sr_fn_get_busho_no = 7;
 static int s_r08_battle_chara_glob = 20, s_r08_battle_chara_type = 21, s_r08_fn_update_battle_card = 22;
+static int s_r08_player_glob = 1, s_r08_player_type = 30;
+static int s_r08_encount_bar_glob = 2, s_r08_encount_bar_type = 31;
+static int s_r08_fn_update_encount_bar = 32, s_r08_fn_encount_bar_set_show = 33;
 static int s_r09_party_glob = 23, s_r09_party_card_type = 24, s_r09_fn_update_party_card = 25;
 static int s_r09_system_bar_delegate = 26, s_r09_fn_update_system_bar = 27;
 static bool dg_callbegin_pending, already_on_stack;
@@ -81,6 +85,8 @@ static int card_calls, card_function, unit_number;
 static bool card_visible;
 enum {
     LOCK_R08_INF_GOLD = 1, LOCK_R08_MAGNUM_MAX = 2, LOCK_R08_ALLY_FULL_HP = 4, LOCK_R08_INF_SKILLS = 8,
+    LOCK_R08_NO_ENCOUNT = 16,
+    R08_REFRESH_CARDS = 1, R08_REFRESH_ENCOUNT_BAR = 2,
     LOCK_R09_INF_RESOURCES = 1, LOCK_R09_ALLY_GOD = 2, LOCK_R09_INF_ACTION = 4,
     R09_REFRESH_CARDS = 1, R09_REFRESH_SYSTEM_BAR = 2,
 };
@@ -91,7 +97,7 @@ static struct page character_indices = { ARRAY_PAGE, 2, {1}, {{10}, {10}} };
 static struct page party_indices = { ARRAY_PAGE, 2, {1}, {{0}, {1}} };
 static struct page resources = { ARRAY_PAGE, 4, {1} };
 static struct page params = { ARRAY_PAGE, 22, {1} };
-static struct { struct page *page; } heap[] = {{0}};
+static struct { struct page *page; } heap[] = {{&r08_globals}};
 static bool vm_globals_ready(void) { return true; }
 static struct page *r08_get_c_array(void) { return &character_indices; }
 static struct page *r08_get_pt_array(int idx) { return &party_indices; }
@@ -168,6 +174,8 @@ static void vm_dd_call_void_0(int fno, int slot) {
     ++card_calls;
 }
 static struct page *r03_checked_page(int slot, int type, int subtype, int vars) {
+    if (slot == 11 && type == STRUCT_PAGE && subtype == 30) return &r08_player;
+    if (slot == 12 && type == STRUCT_PAGE && subtype == 31) return &r08_encount_bar;
     assert(slot == 10 && type == STRUCT_PAGE && (subtype == 21 || subtype == 24 || subtype == 28 || subtype == 29));
     return &card;
 }
@@ -285,9 +293,26 @@ int main(void) {
 
     card.values[19].i = 12;
     card.values[20].i = 355;
-    assert(vm_enforce_r08_locks(LOCK_R08_ALLY_FULL_HP));
+    assert(vm_enforce_r08_locks(LOCK_R08_ALLY_FULL_HP) == R08_REFRESH_CARDS);
     assert(card.values[19].i == 355);
-    assert(!vm_enforce_r08_locks(LOCK_R08_ALLY_FULL_HP));
+    assert(vm_enforce_r08_locks(LOCK_R08_ALLY_FULL_HP) == 0);
+    r08_globals.values[1].i = 11;
+    r08_globals.values[2].i = 12;
+    r08_player.values[11].i = 1;
+    r08_player.values[13].f = 18.5f;
+    r08_player.values[14].f = 2.0f;
+    r08_player.values[15].i = 1;
+    r08_encount_bar.values[3].i = 10;
+    r08_encount_bar.values[5].f = 18.5f;
+    r08_encount_bar.values[7].i = 1;
+    assert(vm_enforce_r08_locks(LOCK_R08_NO_ENCOUNT) == R08_REFRESH_ENCOUNT_BAR);
+    assert(r08_player.values[11].i == 0 && r08_player.values[13].f == 0.0f
+           && r08_player.values[14].f == 0.0f && r08_player.values[15].i == 0);
+    /* Still requests bar refresh while HUD gauge shows non-zero/red, then stops once cleared. */
+    assert(vm_enforce_r08_locks(LOCK_R08_NO_ENCOUNT) == R08_REFRESH_ENCOUNT_BAR);
+    r08_encount_bar.values[5].f = 0.0f;
+    r08_encount_bar.values[7].i = 0;
+    assert(vm_enforce_r08_locks(LOCK_R08_NO_ENCOUNT) == 0);
     params.values[10].i = 20;
     params.values[11].i = 55;
     assert(vm_enforce_r09_locks(LOCK_R09_ALLY_GOD | LOCK_R09_INF_RESOURCES)

@@ -321,9 +321,23 @@ static inline void stack_push_value(union vm_value v) { assert(stack_ptr < 512);
 MAYBE_UNUSED static union vm_value stack_pop(void) { assert(stack_ptr > 0); return stack[--stack_ptr]; }
 MAYBE_UNUSED static union vm_value stack_peek(int n) { assert(stack_ptr - (1 + n) >= 0); return stack[stack_ptr - (1 + n)]; }
 
+static struct string EMPTY_STRING MAYBE_UNUSED = { .ref = 1000, .size = 0, .text = "" };
+MAYBE_UNUSED static struct string *string_ref(struct string *s) { s->ref++; return s; }
+
 static int unref_log[64];
 static int unref_log_len = 0;
 static int dtor_calls = 0;
+
+struct dg_call_frame {
+    int dg_slot;
+    int cursor;
+    int end;
+    int32_t call_depth;
+    int32_t dg_sp;
+};
+static struct dg_call_frame *dg_call_stack MAYBE_UNUSED = NULL;
+static int dg_call_stack_ptr MAYBE_UNUSED = 0;
+static int dg_call_stack_cap MAYBE_UNUSED = 0;
 
 static void reset_heap(void)
 {
@@ -339,6 +353,7 @@ static void reset_heap(void)
     call_stack_ptr = 0;
     instr_ptr = 0;
     dg_callbegin_pending = false;
+    dg_call_stack_ptr = 0;
     unref_log_len = 0;
     dtor_calls = 0;
     warn_count_test = 0;
@@ -380,6 +395,16 @@ static int heap_alloc_page(struct page *page)
 {
     int slot = heap_alloc_slot(VM_PAGE);
     heap[slot].page = page;
+    return slot;
+}
+
+MAYBE_UNUSED static int heap_alloc_string(struct string *s)
+{
+    int slot = heap_alloc_slot(VM_STRING);
+    struct string *copy = calloc(1, sizeof(*copy));
+    *copy = *s;
+    copy->ref = 1;
+    heap[slot].s = copy;
     return slot;
 }
 
@@ -435,6 +460,53 @@ MAYBE_UNUSED static void heap_unref_impl(int slot, bool call_dtor)
 
 MAYBE_UNUSED static void heap_unref(int slot) { heap_unref_impl(slot, true); }
 MAYBE_UNUSED static void exit_unref(int slot) { heap_unref_impl(slot, false); }
+
+MAYBE_UNUSED static void vm_delegate_on_remove(struct page *page, int index)
+{
+    if (!page || dg_call_stack_ptr <= 0)
+        return;
+    for (int i = 0; i < dg_call_stack_ptr; i++) {
+        struct dg_call_frame *f = &dg_call_stack[i];
+        if (f->dg_slot < 0 || (size_t)f->dg_slot >= heap_size || heap[f->dg_slot].ref <= 0 || heap[f->dg_slot].page != page)
+            continue;
+        if (index < f->cursor)
+            f->cursor--;
+        if (index < f->end)
+            f->end--;
+    }
+}
+
+MAYBE_UNUSED static void dg_call_stack_push(int dg_slot, int cursor, int end, int32_t call_depth, int32_t dg_sp)
+{
+    if (dg_call_stack_ptr >= dg_call_stack_cap) {
+        int new_cap = dg_call_stack_cap ? dg_call_stack_cap * 2 : 32;
+        dg_call_stack = realloc(dg_call_stack, (size_t)new_cap * sizeof(*dg_call_stack));
+        assert(dg_call_stack != NULL);
+        dg_call_stack_cap = new_cap;
+    }
+    dg_call_stack[dg_call_stack_ptr++] = (struct dg_call_frame){
+        .dg_slot = dg_slot,
+        .cursor = cursor,
+        .end = end,
+        .call_depth = call_depth,
+        .dg_sp = dg_sp,
+    };
+}
+
+MAYBE_UNUSED static void dg_call_sync_page(int dg_slot, struct page *page)
+{
+    if (!page)
+        return;
+    for (int i = dg_call_stack_ptr - 1; i >= 0; i--) {
+        if (dg_call_stack[i].dg_slot == dg_slot) {
+            page->delegate.cursor = dg_call_stack[i].cursor;
+            page->delegate.end = dg_call_stack[i].end;
+            return;
+        }
+    }
+    page->delegate.cursor = 0;
+    page->delegate.end = 0;
+}
 """
 
 
@@ -841,6 +913,7 @@ enum {{
 
 static void *xrealloc(void *ptr, size_t size) {{ void *p = realloc(ptr, size); assert(p); return p; }}
 static int instruction_width(int op) {{ (void)op; return 10; }}
+static void vm_delegate_prepare_native_resumed_call(int dg_no) {{ (void)dg_no; }}
 static int vm_capture_environment(int fun) {{ (void)fun; return -1; }}
 static void heap_mark_delegate_target(int slot) {{ (void)slot; }}
 static int elem_value_copy(union vm_value *dst, const union vm_value *src, const struct ain_type *type)
@@ -1149,17 +1222,6 @@ struct ain_hll_function {{
     struct ain_hll_argument *arguments;
 }};
 
-static struct string EMPTY_STRING = {{ .ref = 1000, .size = 0, .text = "" }};
-static struct string *string_ref(struct string *s) {{ s->ref++; return s; }}
-static int heap_alloc_string(struct string *s)
-{{
-    int slot = heap_alloc_slot(VM_STRING);
-    struct string *copy = calloc(1, sizeof(*copy));
-    *copy = *s;
-    copy->ref = 1;
-    heap[slot].s = copy;
-    return slot;
-}}
 static void string_append_cstr(struct string **s, const char *txt, size_t len) {{ (void)s; (void)txt; (void)len; }}
 static bool is_hll_func_type(enum ain_data_type t) {{ return t == AIN_FUNC_TYPE; }}
 static void *xrealloc(void *ptr, size_t size) {{ void *p = realloc(ptr, size); assert(p); return p; }}
@@ -1278,8 +1340,6 @@ static const struct ain_type *last_dummy_type = NULL;
 static int32_t struct_page_slot(void) {{ return -1; }}
 static int16_t get_opcode(size_t addr) {{ (void)addr; return 0; }}
 
-static struct string EMPTY_STRING = {{ .ref = 1000, .size = 0, .text = "" }};
-static struct string *string_ref(struct string *s) {{ s->ref++; return s; }}
 static struct string *make_string(const char *s, size_t len)
 {{
     struct string *r = calloc(1, sizeof(*r));

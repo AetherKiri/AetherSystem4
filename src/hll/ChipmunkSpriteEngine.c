@@ -81,8 +81,10 @@ static int ChipmunkSpriteEngine_CG_IsExist_by_string_id(struct string *cg_no)
 	return asset_exists(ASSET_CG, atoi(cg_no->text));
 }
 
-static void set_cg_metrics(struct cg_metrics *metrics, struct page **page)
+static bool set_cg_metrics(struct cg_metrics *metrics, struct page **page)
 {
+	if (!page || !*page || (*page)->nr_vars < 7)
+		return false;
 	union vm_value *cgm = (*page)->values;
 	cgm[0].i = metrics->w;
 	cgm[1].i = metrics->h;
@@ -91,25 +93,24 @@ static void set_cg_metrics(struct cg_metrics *metrics, struct page **page)
 	cgm[4].i = metrics->has_alpha;
 	cgm[5].i = metrics->pixel_pitch;
 	cgm[6].i = metrics->alpha_pitch;
+	return true;
 }
 
 static int ChipmunkSpriteEngine_CG_GetMetrics(struct string *cg_name, struct page **page)
 {
 	struct cg_metrics metrics;
-	if (!asset_cg_get_metrics_by_name(cg_name->text, &metrics))
+	if (!cg_name || !asset_cg_get_metrics_by_name(cg_name->text, &metrics))
 		return 0;
-	set_cg_metrics(&metrics, page);
-	return 1;
+	return set_cg_metrics(&metrics, page) ? 1 : 0;
 }
 
 // XXX: Rance Quest
 static int ChipmunkSpriteEngine_CG_GetMetrics_by_string_id(struct string *cg_no, struct page **page)
 {
 	struct cg_metrics metrics;
-	if (!asset_cg_get_metrics(atoi(cg_no->text), &metrics))
+	if (!cg_no || !asset_cg_get_metrics(atoi(cg_no->text), &metrics))
 		return 0;
-	set_cg_metrics(&metrics, page);
-	return 1;
+	return set_cg_metrics(&metrics, page) ? 1 : 0;
 }
 
 HLL_QUIET_UNIMPLEMENTED((keep_previous_view = on, true), bool, ChipmunkSpriteEngine, KeepPreviousView_SetMode, bool on);

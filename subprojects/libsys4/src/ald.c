@@ -315,13 +315,19 @@ struct archive_data *ald_get_descriptor(struct archive *_ar, int no)
 
 		// read name
 		size_t name_len = (size_t)(dfile->hdr_size - 16);
-		dfile->data.name = xcalloc(name_len + 1, 1);
-		if (name_len > 0 && fread(dfile->data.name, name_len, 1, fp) != 1) {
-			WARNING("fread failed: %s", strerror(errno));
-			free(dfile->data.name);
-			free(hdr);
-			free(dfile);
-			return NULL;
+		if (name_len == 0) {
+			dfile->data.name = ar->conv("");
+		} else {
+			char *tmp_name = xcalloc(name_len + 1, 1);
+			if (fread(tmp_name, name_len, 1, fp) != 1) {
+				WARNING("fread failed: %s", strerror(errno));
+				free(tmp_name);
+				free(hdr);
+				free(dfile);
+				return NULL;
+			}
+			dfile->data.name = ar->conv(tmp_name);
+			free(tmp_name);
 		}
 
 		free(hdr);
@@ -358,7 +364,10 @@ static struct archive_data *ald_get_by_name(struct archive *_ar, const char *nam
 		if (!data)
 			continue;
 		if (!strcmp(data->name, name)) {
-			ald_load_file(data);
+			if (!ald_load_file(data)) {
+				ald_free_data(data);
+				return NULL;
+			}
 			return data;
 		}
 		ald_free_data(data);
@@ -383,17 +392,26 @@ static bool ald_load_file(struct archive_data *data)
 	struct ald_archive *ar = (struct ald_archive*)data->archive;
 	struct ald_archive_data *dfile = (struct ald_archive_data*)data;
 	if (data->archive->mmapped) {
-		data->data = ar->files[dfile->disk].data + dfile->dataptr + dfile->hdr_size;
+		size_t fsize = ar->files[dfile->disk].size;
+		size_t data_off = (size_t)dfile->dataptr + (size_t)dfile->hdr_size;
+		if (data_off > fsize || data->size > fsize - data_off) {
+			WARNING("ALD entry out of bounds: off=%zu size=%zu fsize=%zu",
+				data_off, data->size, fsize);
+			return false;
+		}
+		data->data = ar->files[dfile->disk].data + data_off;
 	} else {
 		FILE *fp = ar->files[dfile->disk].fp;
-		data->data = xmalloc(data->size);
+		data->data = xmalloc(data->size ? data->size : 1);
 
-		fseek(fp, dfile->dataptr + dfile->hdr_size, SEEK_SET);
-		if (fread(data->data, data->size, 1, fp) != 1) {
-			WARNING("fread failed: %s", strerror(errno));
-			free(data->data);
-			data->data = NULL;
-			return false;
+		if (data->size > 0) {
+			fseek(fp, dfile->dataptr + dfile->hdr_size, SEEK_SET);
+			if (fread(data->data, data->size, 1, fp) != 1) {
+				WARNING("fread failed: %s", strerror(errno));
+				free(data->data);
+				data->data = NULL;
+				return false;
+			}
 		}
 	}
 	return true;
@@ -469,6 +487,7 @@ struct archive *ald_open_conv(char **files, int count, int flags, int *error, ch
 #if defined(_WIN32) || defined(__SWITCH__)
 	flags &= ~ARCHIVE_MMAP;
 #endif
+	ar->ar.mmapped = flags & ARCHIVE_MMAP;
 
 	for (int i = 0; i < count; i++) {
 		if (!files[i])
@@ -513,6 +532,7 @@ struct archive *ald_open_conv(char **files, int count, int flags, int *error, ch
 			ar->files[i].data = mmap(0, filesize, PROT_READ, MAP_SHARED, fd, 0);
 			close(fd);
 			if (ar->files[i].data == MAP_FAILED) {
+				ar->files[i].data = NULL;
 				*error = ARCHIVE_FILE_ERROR;
 				goto exit_err;
 			}
@@ -534,7 +554,7 @@ struct archive *ald_open_conv(char **files, int count, int flags, int *error, ch
 	ar->ar.ops = &ald_archive_ops;
 	return &ar->ar;
 exit_err:
-	free(ar);
+	ald_free(&ar->ar);
 	return NULL;
 }
 

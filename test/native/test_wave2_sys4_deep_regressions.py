@@ -1130,9 +1130,11 @@ int main(void) {
         self.assertNotIn("read_local_save_summary_str", jni_sec)
         self.assertNotIn("write_local_save_mod_str", jni_sec)
 
-        # 5. Verify modifier_api_current_game unconditionally checks vm_is_ready()
+        # 5. Verify modifier_api_current_game unconditionally checks g_vm_ready_cached under g_mod_mutex
         cur_game_fn = mod_src[mod_src.index("const char *modifier_api_current_game(void)"):mod_src.index("char *modifier_api_get_live_state_json")]
-        self.assertIn("if (!vm_is_ready())", cur_game_fn)
+        self.assertIn("pthread_mutex_lock(&g_mod_mutex);", cur_game_fn)
+        self.assertIn("g_vm_ready_cached", cur_game_fn)
+        self.assertNotIn("vm_is_ready()", cur_game_fn)
         self.assertNotIn("#ifdef __SWITCH__", cur_game_fn)
 
     def test_chr_loader_owned_audio_blob_ini_abort_parse_and_dialog(self):

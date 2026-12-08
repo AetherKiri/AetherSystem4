@@ -308,6 +308,11 @@ static float Math_MTRandFInclude1(void)
 
 static bool Math_BezierCurve(struct page **x_array, struct page **y_array, int num, float t, int *result_x, int *result_y)
 {
+	if (!x_array || !*x_array || !y_array || !*y_array || !result_x || !result_y)
+		return false;
+	if (num <= 0 || num > (*x_array)->nr_vars || num > (*y_array)->nr_vars)
+		return false;
+
 	vec2 *coeffs = xmalloc(num * sizeof(vec2));
 	for (int i = 0; i < num; i++) {
 		coeffs[i][0] = (*x_array)->values[i].i;

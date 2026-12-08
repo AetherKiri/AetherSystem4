@@ -295,7 +295,7 @@ int main(void)
 #define SDL_arraysize(a) (sizeof(a) / sizeof((a)[0]))
 #define SDL_strlcpy(out, in, size) snprintf(out, size, "%s", in)
 #define SWITCH_MENU_ROWS 16
-typedef struct { const char *label; int action; bool adjustable; char value[24]; bool confirm; } SwitchMenuRow;
+typedef struct { const char *label; int action; bool adjustable; char value[24]; bool confirm; bool close_after; } SwitchMenuRow;
 static bool supported;
 bool modifier_api_has_streamer_mode(void) { return supported; }
 bool modifier_api_get_ctrl_skip(void) { return false; }
@@ -359,14 +359,20 @@ typedef struct { uint8_t r, g, b, a; } SDL_Color;
 typedef struct { SDL_TouchID touchId; SDL_FingerID fingerId; float x, y; } SDL_TouchFingerEvent;
 typedef struct { uint32_t format; } SDL_PixelFormat;
 typedef struct { int w, h, pitch; void *pixels; SDL_PixelFormat *format; } SDL_Surface;
-typedef struct { Uint32 type; } SDL_Event;
+typedef struct { Uint32 type; Uint8 event; } SDL_WindowEvent;
+typedef union { Uint32 type; SDL_WindowEvent window; } SDL_Event;
 typedef int (*SDL_EventFilter)(void *userdata, SDL_Event *event);
 enum {
     SDL_QUIT = 1, SDL_APP_WILLENTERBACKGROUND, SDL_APP_DIDENTERBACKGROUND,
-    SDL_RENDER_DEVICE_RESET, SDL_KEYDOWN = 100, SDL_MOUSEWHEEL = 110,
+    SDL_RENDER_DEVICE_RESET, SDL_WINDOWEVENT = 50,
+    SDL_KEYDOWN = 100, SDL_MOUSEWHEEL = 110,
     SDL_JOYAXISMOTION = 200, SDL_JOYBUTTONUP = 210,
     SDL_CONTROLLERAXISMOTION = 300, SDL_CONTROLLERBUTTONUP = 310,
     SDL_FINGERDOWN = 400, SDL_FINGERMOTION = 410
+};
+enum {
+    SDL_WINDOWEVENT_EXPOSED = 1, SDL_WINDOWEVENT_RESIZED,
+    SDL_WINDOWEVENT_SIZE_CHANGED, SDL_WINDOWEVENT_RESTORED
 };
 enum {
     SDL_SCANCODE_UP = 1, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT,
@@ -386,6 +392,10 @@ void SDL_FreeSurface(SDL_Surface *s);
 Uint32 SDL_MapRGBA(const SDL_PixelFormat *fmt, Uint8 r, Uint8 g, Uint8 b, Uint8 a);
 int SDL_FillRect(SDL_Surface *dst, const SDL_Rect *rect, Uint32 color);
 SDL_Texture *SDL_CreateTextureFromSurface(SDL_Renderer *r, SDL_Surface *s);
+int SDL_SetRenderDrawColor(SDL_Renderer *r, Uint8 a, Uint8 b, Uint8 c, Uint8 d);
+int SDL_RenderClear(SDL_Renderer *r);
+void SDL_RenderGetLogicalSize(SDL_Renderer *r, int *w, int *h);
+int SDL_GetRendererOutputSize(SDL_Renderer *r, int *w, int *h);
 int SDL_RenderCopy(SDL_Renderer *r, SDL_Texture *t, const SDL_Rect *s, const SDL_Rect *d);
 void SDL_RenderPresent(SDL_Renderer *r);
 void SDL_DestroyTexture(SDL_Texture *t);
@@ -421,12 +431,20 @@ enum {
     HidNpadButton_RightSL = 1ULL << 26,
     HidNpadButton_RightSR = 1ULL << 27,
     HidNpadStyleTag_NpadJoyLeft = 1,
-    HidNpadStyleTag_NpadJoyRight = 2
+    HidNpadStyleTag_NpadJoyRight = 2,
+    PlServiceType_User = 0,
+    PlSharedFontType_Total = 6
 };
+#define R_SUCCEEDED(r) ((r) == 0)
+typedef int Result;
+typedef struct { const unsigned char *address; size_t size; } PlFontData;
 void padInitializeDefault(PadState *pad);
 void padUpdate(PadState *pad);
 u64 padGetButtons(const PadState *pad);
 u32 padGetStyleSet(const PadState *pad);
+Result plInitialize(int service);
+Result plGetSharedFontByType(PlFontData *font, int type);
+void plExit(void);
 """,
                 encoding="utf-8",
             )
@@ -443,6 +461,7 @@ typedef void *FT_Library;
 int FT_Init_FreeType(FT_Library *lib);
 int FT_Done_FreeType(FT_Library lib);
 int FT_New_Face(FT_Library lib, const char *path, long idx, FT_Face *face);
+int FT_New_Memory_Face(FT_Library lib, const unsigned char *data, long size, long idx, FT_Face *face);
 int FT_Done_Face(FT_Face face);
 int FT_Set_Pixel_Sizes(FT_Face face, unsigned w, unsigned h);
 int FT_Load_Char(FT_Face face, unsigned long code, int flags);
@@ -550,6 +569,10 @@ Uint32 SDL_MapRGBA(const SDL_PixelFormat *fmt, Uint8 r, Uint8 g, Uint8 b, Uint8 
 }
 int SDL_FillRect(SDL_Surface *dst, const SDL_Rect *rc, Uint32 col) { (void)dst; (void)rc; (void)col; return 0; }
 SDL_Texture *SDL_CreateTextureFromSurface(SDL_Renderer *r, SDL_Surface *s) { (void)r; (void)s; return NULL; }
+int SDL_SetRenderDrawColor(SDL_Renderer *r, Uint8 a, Uint8 b, Uint8 c, Uint8 d) { (void)r; (void)a; (void)b; (void)c; (void)d; return 0; }
+int SDL_RenderClear(SDL_Renderer *r) { (void)r; return 0; }
+void SDL_RenderGetLogicalSize(SDL_Renderer *r, int *w, int *h) { (void)r; if (w) *w = 640; if (h) *h = 360; }
+int SDL_GetRendererOutputSize(SDL_Renderer *r, int *w, int *h) { (void)r; if (w) *w = 1280; if (h) *h = 720; return 0; }
 int SDL_RenderCopy(SDL_Renderer *r, SDL_Texture *t, const SDL_Rect *s, const SDL_Rect *d) { (void)r;(void)t;(void)s;(void)d; return 0; }
 void SDL_RenderPresent(SDL_Renderer *r) { (void)r; }
 void SDL_DestroyTexture(SDL_Texture *t) { (void)t; }
@@ -560,7 +583,12 @@ static bool saw_armed_value, saw_confirm_prompt, saw_cancelled;
 int FT_Init_FreeType(FT_Library *lib) { *lib = (void *)1; return 0; }
 int FT_Done_FreeType(FT_Library lib) { (void)lib; return 0; }
 int FT_New_Face(FT_Library lib, const char *p, long i, FT_Face *f) { (void)lib;(void)p;(void)i; *f = &mock_face; return 0; }
+int FT_New_Memory_Face(FT_Library lib, const unsigned char *d, long s, long i, FT_Face *f)
+{ (void)lib;(void)d;(void)s;(void)i; *f = &mock_face; return 0; }
 int FT_Done_Face(FT_Face f) { (void)f; return 0; }
+Result plInitialize(int service) { (void)service; return 1; }
+Result plGetSharedFontByType(PlFontData *font, int type) { (void)font; (void)type; return 1; }
+void plExit(void) {}
 int FT_Set_Pixel_Sizes(FT_Face f, unsigned w, unsigned h)
 {
     (void)f; (void)w; (void)h;
@@ -748,10 +776,13 @@ FILE *atomic_save_open(const char *p, const char *m, char **t) { (void)p;(void)m
 bool atomic_save_commit(FILE *fp, const char *p, char *t, bool b) { (void)fp;(void)p;(void)t;(void)b; return false; }
 void atomic_save_abort(FILE *fp, char *t) { (void)fp;(void)t; }
 
+static int s4_restart_calls = 0;
+static char s35_last_action[64];
 const char *modifier_api_current_game(void) { return s4_game; }
 bool modifier_api_has_streamer_mode(void) { return s4_streamer; }
 bool modifier_api_get_ctrl_skip(void) { return false; }
 void modifier_api_set_ctrl_skip(bool v) { (void)v; }
+void modifier_api_restart_game(void) { s4_restart_calls++; }
 int modifier_api_get_font_scale(void) { return 100; }
 int modifier_api_get_scrollbar_scale(void) { return 100; }
 void modifier_api_set_ui_scale(int f, int s) { (void)f;(void)s; }
@@ -763,9 +794,10 @@ void modifier_api_apply_live_action(const char *json) { snprintf(s4_last_action,
 const char *xsystem35_modifier_current_game(void) { return s35_game; }
 int xsystem35_modifier_get_locks(void) { return s35_locks; }
 void xsystem35_modifier_set_locks(int m) { s35_locks = m; }
-void xsystem35_modifier_apply_action(const char *s) { (void)s; }
+void xsystem35_modifier_apply_action(const char *s) { snprintf(s35_last_action, sizeof(s35_last_action), "%s", s ? s : ""); }
 
-static void check_sys4_game(const SwitchMenu *m, const char *game, unsigned expected_high_risk)
+static void check_sys4_game(const SwitchMenu *m, const char *game, unsigned expected_high_risk,
+                            unsigned expected_action_confirm_mask)
 {
     SwitchMenuRow rows[SWITCH_MENU_ROWS];
     s4_game = game;
@@ -773,26 +805,32 @@ static void check_sys4_game(const SwitchMenu *m, const char *game, unsigned expe
     size_t n = m->options(NULL, true, rows);
     assert(n > 0);
     size_t n_locks = 0;
+    size_t n_actions = 0;
     for (size_t i = 0; i < n; ++i) {
         if (rows[i].adjustable) {
             bool want = (expected_high_risk & (1u << n_locks)) != 0;
             assert(rows[i].confirm == want);
             n_locks++;
         } else {
-            /* One-shot global/destructive System 4 actions always require confirmation. */
-            assert(rows[i].confirm);
+            bool want = (expected_action_confirm_mask & (1u << n_actions)) != 0;
+            assert(rows[i].confirm == want);
+            n_actions++;
         }
     }
     /* When all high-risk lock bits are enabled (ON), turning them OFF must not require confirm;
-       one-shot actions stay confirmed. */
+       one-shot actions keep their expected confirm mask. */
     s4_mask = (int)expected_high_risk;
     size_t n2 = m->options(NULL, true, rows);
     assert(n2 == n);
+    size_t a2 = 0;
     for (size_t i = 0; i < n2; ++i) {
         if (rows[i].adjustable)
             assert(!rows[i].confirm);
-        else
-            assert(rows[i].confirm);
+        else {
+            bool want = (expected_action_confirm_mask & (1u << a2)) != 0;
+            assert(rows[i].confirm == want);
+            a2++;
+        }
     }
 }
 
@@ -825,48 +863,80 @@ int main(void)
     assert(s4);
     SwitchMenuRow base[SWITCH_MENU_ROWS] = {0};
     size_t bn = s4->options(NULL, false, base);
-    assert(bn == 3);
-    for (size_t i = 0; i < bn; ++i)
+    assert(bn == 4);
+    for (size_t i = 0; i < 3; ++i)
         assert(!base[i].confirm);
+    assert(!strcmp(base[3].label, "Restart game") && base[3].confirm && base[3].close_after);
+    {
+        char rstatus[SWITCH_MENU_STATUS] = {0};
+        s4_restart_calls = 0;
+        s4->activate(NULL, base[3].action, 0, rstatus);
+        assert(s4_restart_calls == 1);
+    }
 
-    static const struct { const char *game; unsigned high_risk; } sys4_cases[] = {
-        {"rance10", (1u << 8) | (1u << 9) | (1u << 10)},
-        {"dohnadohna", (1u << 4) | (1u << 5) | (1u << 6)},
-        {"evenicle", (1u << 5)},
-        {"eveniclerance", (1u << 5)},
-        {"eveniclegaiden", (1u << 5)},
-        {"evenicle2", (1u << 5)},
-        {"evenicle2rance", (1u << 5)},
-        {"sengokurance", (1u << 0) | (1u << 2)},
-        {"rance01", (1u << 2)},
-        {"rance02", (1u << 2) | (1u << 3)},
-        {"rance03", (1u << 2)},
-        {"rance06", (1u << 0) | (1u << 3) | (1u << 4)},
-        {"rance08", (1u << 4)},
-        {"rance09", (1u << 4)},
-        {"daibanchou", (1u << 0) | (1u << 2) | (1u << 3)},
-        {"daiteikoku", (1u << 0) | (1u << 1) | (1u << 4)},
-        {"galzoo", (1u << 0) | (1u << 4)},
-        {"toushin3", (1u << 0) | (1u << 4)},
-        {"bladebriders", (1u << 0) | (1u << 4)},
-        {"yorugakuru", (1u << 0) | (1u << 3)},
-        {"waidonyo", (1u << 1)},
-        {"sanbiki", (1u << 0) | (1u << 2) | (1u << 3)},
-        {"dorapeko", (1u << 1)},
-        {"haruurare", (1u << 0) | (1u << 2)},
-        {"oyakorankan", (1u << 1)},
-        {"tsumashibori", (1u << 0) | (1u << 2) | (1u << 4)},
-        {"okusamajun", (1u << 0)},
-        {"okusamantr", (1u << 0)},
-        {"escalayerreboot", (1u << 1) | (1u << 3)},
-        {"ixseal", (1u << 2) | (1u << 3)},
-        {"pascha3", (1u << 0) | (1u << 3) | (1u << 4)},
-        {"haharanman", (1u << 2)},
-        {"tsumamigui3", (1u << 0) | (1u << 3)},
-        {"maman", (1u << 0) | (1u << 2)},
+    static const struct { const char *game; unsigned high_risk; unsigned action_confirm; } sys4_cases[] = {
+        {"rance10", (1u << 8) | (1u << 9) | (1u << 10), 0},
+        {"dohnadohna", (1u << 4) | (1u << 5) | (1u << 6), 0},
+        {"evenicle", (1u << 5), 0},
+        {"eveniclerance", (1u << 5), 0},
+        {"eveniclegaiden", (1u << 5), 0},
+        {"evenicle2", (1u << 5), 0},
+        {"evenicle2rance", (1u << 5), 0},
+        {"sengokurance", (1u << 0) | (1u << 2), 0x03u},
+        {"rance01", (1u << 2), 0x01u},
+        {"rance02", (1u << 2) | (1u << 3), 0x01u},
+        {"rance03", (1u << 2), 0},
+        {"rance06", (1u << 0) | (1u << 3) | (1u << 4), 0},
+        {"rance08", (1u << 4), 0},
+        {"rance09", (1u << 4), 0},
+        {"daibanchou", (1u << 0) | (1u << 2) | (1u << 3), 0},
+        {"daiteikoku", (1u << 0) | (1u << 1) | (1u << 4), 0},
+        {"galzoo", (1u << 0) | (1u << 4), 0},
+        {"toushin3", (1u << 0) | (1u << 4), 0},
+        {"bladebriders", (1u << 0) | (1u << 4), 0},
+        {"yorugakuru", (1u << 0) | (1u << 3), 0},
+        {"waidonyo", (1u << 1), 0},
+        {"sanbiki", (1u << 0) | (1u << 2) | (1u << 3), 0},
+        {"dorapeko", (1u << 1), 0},
+        {"haruurare", (1u << 0) | (1u << 2), 0},
+        {"oyakorankan", (1u << 1), 0},
+        {"tsumashibori", (1u << 0) | (1u << 2) | (1u << 4), 0},
+        {"okusamajun", (1u << 0), 0},
+        {"okusamantr", (1u << 0), 0},
+        {"escalayerreboot", (1u << 1) | (1u << 3), 0},
+        {"ixseal", (1u << 2) | (1u << 3), 0},
+        {"pascha3", (1u << 0) | (1u << 3) | (1u << 4), 0},
+        {"haharanman", (1u << 2), 0},
+        {"tsumamigui3", (1u << 0) | (1u << 3), 0},
+        {"maman", (1u << 0) | (1u << 2), 0},
     };
     for (size_t i = 0; i < SDL_arraysize(sys4_cases); ++i)
-        check_sys4_game(s4, sys4_cases[i].game, sys4_cases[i].high_risk);
+        check_sys4_game(s4, sys4_cases[i].game, sys4_cases[i].high_risk, sys4_cases[i].action_confirm);
+
+    /* Verify Dohna Dohna exposes 8 locks + 4 non-destructive battle/money actions. */
+    {
+        SwitchMenuRow dd_rows[SWITCH_MENU_ROWS];
+        s4_game = "dohnadohna";
+        s4_mask = 0;
+        size_t dd_n = s4->options(NULL, true, dd_rows);
+        assert(dd_n == 12);
+        assert(!dd_rows[8].adjustable && !dd_rows[8].confirm);
+        assert(!dd_rows[11].adjustable && !dd_rows[11].confirm);
+        char status[SWITCH_MENU_STATUS] = {0};
+        s4_last_action[0] = 0;
+        s4->activate(NULL, dd_rows[9].action, 0, status);
+        assert(!strcmp(s4_last_action, "{\"ddBattleBoostAllies\":true}"));
+    }
+
+    /* Verify Rance 08 exposes 6 locks including bit 5 (No random encounters). */
+    {
+        SwitchMenuRow r8_rows[SWITCH_MENU_ROWS];
+        s4_game = "rance08";
+        s4_mask = 0;
+        size_t r8_n = s4->options(NULL, true, r8_rows);
+        assert(r8_n == 6);
+        assert(r8_rows[5].adjustable && !r8_rows[5].confirm);
+    }
 
     /* Verify Sengoku Rance one-shot NG+ and Gallery actions require confirm and dispatch JSON. */
     {
@@ -895,12 +965,19 @@ int main(void)
     const SwitchMenu *s35 = captured_menu;
     assert(s35);
     memset(base, 0, sizeof(base));
-    assert(s35->options(NULL, false, base) == 1 && !base[0].confirm);
+    assert(s35->options(NULL, false, base) == 2 && !base[0].confirm);
+    assert(!strcmp(base[1].label, "Restart game") && base[1].confirm && base[1].close_after);
+    {
+        char rstatus[SWITCH_MENU_STATUS] = {0};
+        s35_last_action[0] = 0;
+        s35->activate(NULL, base[1].action, 0, rstatus);
+        assert(!strcmp(s35_last_action, "sys35_restart_game"));
+    }
 
-    check_sys35_game(s35, "escalayer", 3, 0, 4, (1u << 3));
-    check_sys35_game(s35, "daiakuji", 4, 0x0Fu, 4, (1u << 0) | (1u << 1) | (1u << 3));
-    check_sys35_game(s35, "rance5d", 4, (1u << 1) | (1u << 2) | (1u << 3), 4, (1u << 2) | (1u << 3));
-    check_sys35_game(s35, "tsumamigui", 3, 0x07u, 2, (1u << 0) | (1u << 1));
+    check_sys35_game(s35, "escalayer", 7, (1u << 4) | (1u << 5) | (1u << 6), 4, (1u << 3));
+    check_sys35_game(s35, "daiakuji", 7, 0x7Eu, 4, (1u << 0) | (1u << 1) | (1u << 3));
+    check_sys35_game(s35, "rance5d", 5, (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4), 4, (1u << 2) | (1u << 3));
+    check_sys35_game(s35, "tsumamigui", 4, (1u << 1) | (1u << 2) | (1u << 3), 2, (1u << 0) | (1u << 1));
     check_sys35_game(s35, "kichikuou", 3, (1u << 1), 2, (1u << 0));
     check_sys35_game(s35, "kaerunyo", 3, (1u << 1) | (1u << 2), 2, (1u << 0) | (1u << 1));
     return 0;
@@ -983,6 +1060,14 @@ int main(void)
     expect_text("saves/fresh/GlobalSave.asd", "GlobalSave.asd");
     assert(hub_save_restore_set("saves/fresh", HUB_SAVE_UNLOCK_BACKUP));
     assert(access("saves/fresh/GlobalSave.asd", F_OK) && errno == ENOENT);
+
+    assert(hub_save_install_unlock("saves/custom/nested/deep/SaveData", "assets"));
+    expect_text("saves/custom/nested/deep/SaveData/GlobalSave.asd", "GlobalSave.asd");
+    assert(hub_save_restore_set("saves/custom/nested/deep/SaveData", HUB_SAVE_UNLOCK_BACKUP));
+    assert(access("saves/custom/nested/deep/SaveData/GlobalSave.asd", F_OK) && errno == ENOENT);
+
+    write_text("blocker", "file");
+    assert(!hub_save_install_unlock("blocker/a/b/c", "assets"));
 
     assert(!mkdir("saves/game", 0700) && !mkdir("saves/game/SaveData", 0700));
     write_text("saves/game/GlobalSave.asd", "root original");
@@ -1148,7 +1233,8 @@ int main(void)
     assert(cJSON_IsFalse(cJSON_GetObjectItem(json, "hasCommonSystemData")));
     cJSON_Delete(json);
 }
-""", extra=["-DMODIFIER_OFFLINE_ONLY", str(HUB / "save_presets.c"), str(ENGINE / "src/modifier.c"),
+""", extra=["-DMODIFIER_OFFLINE_ONLY", str(HUB / "save_presets.c"), str(HUB / "model.c"),
+               str(ENGINE / "src/modifier.c"),
                str(ENGINE / "src/cJSON.c"), *(str(SYS4 / f"src/{s}.c") for s in sources)],
             libraries=["-lz", "-lm"], setup=assets)
 
@@ -1603,6 +1689,7 @@ int main(void)
                                          ENTRY("data\\\\sample", "0")), &doc));
     assert(doc.count == 2 && doc.total == ONLINE_FILE_LIMIT);
     assert(!strcmp(doc.folder, "Test Game") && !strcmp(doc.files[0].path, "data/sample"));
+    assert(doc.files[0].order == 1 && doc.files[1].order == 0);
     assert(!strcmp(doc.files[1].sha256,
                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
     assert(online_boot_marker(doc.files[1].path) == HUB_XSYSTEM35);
@@ -1639,6 +1726,259 @@ int main(void)
                 check=True,
             )
             subprocess.run([str(Path(tmp) / "test")], cwd=tmp, check=True)
+
+    def test_online_install_cjk_0x5c_and_manifest_order_overlay(self):
+        import hashlib
+        import json
+
+        def raw_zip(entries):
+            local = bytearray()
+            central = bytearray()
+            for name, data in entries:
+                crc = zlib.crc32(data) & 0xFFFFFFFF
+                central += struct.pack(
+                    "<4s6H3I5H2I", b"PK\x01\x02", 20, 20, 0, 0, 0, 0,
+                    crc, len(data), len(data), len(name), 0, 0, 0, 0, 0, len(local)
+                ) + name
+                local += struct.pack(
+                    "<4s5H3I2H", b"PK\x03\x04", 20, 0, 0, 0, 0,
+                    crc, len(data), len(data), len(name), 0
+                ) + name + data
+            return bytes(local + central + struct.pack(
+                "<4s4H2IH", b"PK\x05\x06", 0, 0, len(entries), len(entries),
+                len(central), len(local), 0
+            ))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sd = root / "sd"
+            sd.mkdir()
+            fixtures = root / "fixtures"
+            fixtures.mkdir()
+
+            sjis_name = "表示/テストソ.txt".encode("cp932")
+            self.assertIn(0x5C, sjis_name)
+            z_base = raw_zip([
+                (b"System40.ini", b"base-ini"),
+                (b"Game.ain", b"base-ain"),
+                (sjis_name, b"sjis-0x5c-ok"),
+            ])
+            a_patch = raw_zip([
+                (b"Game.ain", b"patch-ain"),
+                (b"Overlay.txt", b"from-patch-zip"),
+            ])
+            overlay_direct = b"from-direct-file"
+            alice_ini = b"direct-overlay-ini"
+
+            payloads = {
+                "z_base.zip": z_base,
+                "a_patch.zip": a_patch,
+                "Overlay.txt": overlay_direct,
+                "AliceStart.ini": alice_ini,
+            }
+            for name, data in payloads.items():
+                (fixtures / name).write_bytes(data)
+
+            def entry(name, extract=False):
+                data = payloads[name]
+                item = {
+                    "path": name,
+                    "key": name,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "size": len(data),
+                }
+                if extract:
+                    item["extract"] = True
+                return item
+
+            manifest_a = {
+                "baseName": "OrderA",
+                "files": [
+                    entry("z_base.zip", extract=True),
+                    entry("a_patch.zip", extract=True),
+                    entry("Overlay.txt", extract=False),
+                    entry("AliceStart.ini", extract=False),
+                ],
+            }
+            manifest_b = {
+                "baseName": "OrderB",
+                "files": [
+                    entry("AliceStart.ini", extract=False),
+                    entry("Overlay.txt", extract=False),
+                    entry("z_base.zip", extract=True),
+                    entry("a_patch.zip", extract=True),
+                ],
+            }
+            (fixtures / "game_a.json").write_text(json.dumps(manifest_a), encoding="utf-8")
+            (fixtures / "game_b.json").write_text(json.dumps(manifest_b), encoding="utf-8")
+
+            pkg = subprocess.run(["pkg-config", "--cflags", "--libs", "libarchive", "zlib"],
+                                 check=True, capture_output=True, text=True)
+            exe = root / "test_online_install"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(HUB), "-I", str(REPO / "xsystem4/include"),
+                 str(HUB / "model.c"), str(HUB / "fs_util.c"),
+                 str(HUB / "install_transaction.c"), str(HUB / "online_manifest.c"),
+                 str(HUB / "online_install.c"), str(HUB / "local_import.c"),
+                 str(HUB / "import_zip.c"), str(HUB / "import_iso.c"), str(HUB / "import_fdi.c"),
+                 str(REPO / "xsystem4/src/cJSON.c"),
+                 "-x", "c", "-", "-o", str(exe), *shlex.split(pkg.stdout)],
+                input=r"""
+#include "online_install.h"
+#include "online_download.h"
+#include "platform.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+static const char *g_sd;
+static const char *g_fixtures;
+
+const char *hub_root(void) { return g_sd; }
+static bool never_stop(void *ctx) { (void)ctx; return false; }
+static void noop_report(void *ctx, uint64_t a, uint64_t b) { (void)ctx; (void)a; (void)b; }
+static void noop_step(void *ctx, const char *label, uint64_t done, uint64_t total) {
+    (void)ctx; (void)label; (void)done; (void)total;
+}
+
+bool online_fetch_manifest(const char *id, OnlineManifest *out, OnlineTransfer *transfer)
+{
+    (void)transfer;
+    char path[HUB_PATH_SIZE];
+    snprintf(path, sizeof(path), "%s/%s.json", g_fixtures, id);
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    rewind(fp);
+    char *buf = calloc((size_t)sz + 1, 1);
+    assert(buf && (long)fread(buf, 1, (size_t)sz, fp) == sz);
+    fclose(fp);
+    bool ok = online_manifest_parse(buf, out);
+    free(buf);
+    return ok;
+}
+
+uint64_t online_cached_bytes(const char *id, const OnlineEntry *entry, const char *cache)
+{
+    (void)id; (void)entry; (void)cache;
+    return 0;
+}
+
+bool online_fetch_file(const char *id, const OnlineEntry *entry, const char *cache,
+                       char path[HUB_PATH_SIZE], OnlineTransfer *transfer)
+{
+    (void)id; (void)cache; (void)transfer;
+    return (size_t)snprintf(path, HUB_PATH_SIZE, "%s/%s", g_fixtures, entry->key) < HUB_PATH_SIZE;
+}
+
+bool online_verified_file(const char *path, const OnlineEntry *entry, OnlineTransfer *transfer)
+{
+    (void)transfer;
+    struct stat st;
+    return !stat(path, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == entry->size;
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc == 3);
+    g_sd = argv[1];
+    g_fixtures = argv[2];
+    const char *ids[] = {"game_a", "game_b"};
+    for (size_t i = 0; i < 2; ++i) {
+        OnlinePlan plan = {0};
+        OnlineTransfer tx = {.stopping = never_stop, .report = noop_report};
+        assert(online_inspect(ids[i], &plan, &tx));
+        assert(online_install(ids[i], &plan, &tx, noop_step));
+    }
+    return 0;
+}
+""",
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe), str(sd), str(fixtures)], check=True)
+
+            game_a = sd / "xsystem4/games/OrderA"
+            self.assertEqual((game_a / "表示/テストソ.txt").read_bytes(), b"sjis-0x5c-ok")
+            self.assertEqual((game_a / "Game.ain").read_bytes(), b"patch-ain")
+            self.assertEqual((game_a / "Overlay.txt").read_bytes(), b"from-direct-file")
+            self.assertEqual((game_a / "System40.ini").read_bytes(), b"base-ini")
+            self.assertEqual((game_a / "AliceStart.ini").read_bytes(), b"direct-overlay-ini")
+
+            game_b = sd / "xsystem4/games/OrderB"
+            self.assertEqual((game_b / "表示/テストソ.txt").read_bytes(), b"sjis-0x5c-ok")
+            self.assertEqual((game_b / "Game.ain").read_bytes(), b"patch-ain")
+            self.assertEqual((game_b / "Overlay.txt").read_bytes(), b"from-patch-zip")
+
+    def test_import_zip_duplicate_entry_overwrite_and_symlink_rejection(self):
+        import warnings
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dup_zip = root / "dup.zip"
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                with zipfile.ZipFile(dup_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("Game/System40.ini", b"first-ini")
+                    zf.writestr("Game/System40.ini", b"second-ini")
+                    zf.writestr("Game/Demo.ain", b"first-ain")
+                    zf.writestr("Game/Demo.ain", b"second-ain")
+
+            exe = root / "test_import_zip"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(HUB),
+                 str(HUB / "model.c"), str(HUB / "fs_util.c"),
+                 str(HUB / "install_transaction.c"), str(HUB / "local_import.c"),
+                 str(HUB / "import_zip.c"), str(HUB / "import_iso.c"), str(HUB / "import_fdi.c"),
+                 "-x", "c", "-", "-lz", "-o", str(exe)],
+                input=r"""
+#include "local_import.h"
+#include <assert.h>
+#include <string.h>
+
+static bool always_ok(void *data, const char *detail, uint64_t a, uint64_t b)
+{
+    (void)data; (void)detail; (void)a; (void)b;
+    return true;
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc == 4);
+    ImportCallbacks cb = {.update = always_ok};
+    bool expect_ok = !strcmp(argv[3], "ok");
+    bool actual = import_zip(argv[1], argv[2], &cb);
+    return actual == expect_ok ? 0 : 1;
+}
+""",
+                text=True,
+                check=True,
+            )
+
+            # 1. Duplicate regular entries overwrite deterministically.
+            out_ok = root / "out_ok"
+            out_ok.mkdir()
+            subprocess.run([str(exe), str(dup_zip), str(out_ok), "ok"], check=True)
+            self.assertEqual((out_ok / "Game/System40.ini").read_bytes(), b"second-ini")
+            self.assertEqual((out_ok / "Game/Demo.ain").read_bytes(), b"second-ain")
+
+            # 2. Pre-existing symlink target is rejected without touching outside sentinel.
+            outside = root / "outside.txt"
+            outside.write_bytes(b"untouched")
+            out_link = root / "out_link"
+            (out_link / "Game").mkdir(parents=True)
+            (out_link / "Game/System40.ini").symlink_to(outside)
+            subprocess.run([str(exe), str(dup_zip), str(out_link), "fail"], check=True)
+            self.assertEqual(outside.read_bytes(), b"untouched")
+
+            # 3. Pre-existing directory at file path is rejected.
+            out_dir = root / "out_dir"
+            (out_dir / "Game/System40.ini").mkdir(parents=True)
+            subprocess.run([str(exe), str(dup_zip), str(out_dir), "fail"], check=True)
 
     def test_update_check_defaults_and_release_tags(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3050,3 +3390,917 @@ int main(void)
                 check=True,
             )
             subprocess.run([str(exe)], cwd=work, check=True)
+
+
+class SwitchSupportTextTest(unittest.TestCase):
+    def test_pure_c_html_flattener_and_no_libxml2_dependency(self):
+        # Verify libxml2 has been removed from Hub/Linux build & UI files.
+        for rel in (
+            "cmake/switch/hub/support_text.c",
+            "cmake/switch/hub/CMakeLists.txt",
+            "cmake/switch/hub/support_ui.c",
+        ):
+            text = (REPO / rel).read_text(encoding="utf-8")
+            self.assertNotIn("libxml", text.lower(), f"Unexpected libxml2 reference in {rel}")
+        linux_cm = (REPO / "cmake/linux/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertNotIn("libxml2.txt", linux_cm)
+        self.assertNotIn("find_package(LibXml2", linux_cm)
+        self.assertIn("set(ENABLE_LIBXML2 OFF", linux_cm)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            # 1. UTF-8 with BOM, ignored tags, comments, block tags, whitespace collapsing, entities
+            utf8_html = (
+                "\ufeff<!DOCTYPE html><html>"
+                "<HEAD><title>Hidden Title</title><!-- </head> --><style>.x{color:red}</style></HEAD>"
+                "<body>"
+                "<!-- ignored comment <p>nope</p> -->"
+                "<SCRIPT>if (a < b) { alert('</p>hidden'); }</SCRIPT>"
+                "<h1>  Hello\t\r\n  World  </h1>"
+                "<p>A &amp; B &lt; C &gt; D &quot;E&quot; &apos;F&apos;</p>"
+                "<div>&copy;&reg;&trade;&mdash;&ndash;&hellip;&nbsp;end</div>"
+                "<p>Dec:&#65;&#12354; Hex:&#x42;&#X3044;&#x1F600; Bad:&unknown;&#0;&#xD800;&amp</p>"
+                "<p>Line1<br/>Line2</p>"
+                "<div title=\"a > b\">QuotedAttr</div>"
+                "<p title=\"unclosed>Recovered</p>"
+                "<p>Math: 1 < 2 & 3 > 1</p>"
+                "</body></html>"
+            )
+            (work / "utf8.html").write_bytes(utf8_html.encode("utf-8"))
+
+            # 2. Shift-JIS HTML
+            sjis_html = "<html><head><title>無視</title></head><body><p>日本語マニュアル</p></body></html>"
+            (work / "sjis.html").write_bytes(sjis_html.encode("cp932"))
+
+            # 3. UTF-16LE and UTF-16BE with BOM + surrogate pair (U+1F600)
+            u16_text = "<html><head><title>Skip</title></head><body><p>UTF16 日本語 \U0001F600</p></body></html>"
+            (work / "utf16le.html").write_bytes(b"\xff\xfe" + u16_text.encode("utf-16-le"))
+            (work / "utf16be.html").write_bytes(b"\xfe\xff" + u16_text.encode("utf-16-be"))
+
+            # 4. Malformed / unclosed <head> before <body>, unclosed comment, unclosed script
+            (work / "unclosed_head.html").write_bytes(
+                b"<html><head><title>Secret</title><body><p>BodyVisible</p></body></html>"
+            )
+            (work / "unclosed_comment.html").write_bytes(b"<p>Before</p><!-- unclosed comment <p>Hidden</p>")
+            (work / "unclosed_script.html").write_bytes(b"<p>BeforeScript</p><script>var x = 1; <p>Hidden</p>")
+            (work / "empty_only_head.html").write_bytes(b"<head><title>OnlyHead</title></head>")
+            (work / "implicit_body.html").write_bytes(
+                b"<!doctype html><head><title>Manual</title><meta charset=\"utf-8\">"
+                b"<style>h1{color:red}</style><script>var s=\"<p>Hidden</p>\";</script>"
+                b"<!-- <p>Commented</p> --><h1>Controls</h1><p>Continue &rarr; Caf&eacute; &Gamma;/&gamma;</p>"
+            )
+            (work / "implicit_body_text.html").write_bytes(
+                b"<head><title>SkipMe</title>DirectText &yen;100"
+            )
+
+            # 5. Plain text (html=false) keeps tags literally
+            (work / "plain.txt").write_text("<p>Literal &amp; Text</p>\nSecond\n", encoding="utf-8")
+
+            exe = work / "test_support_text"
+            subprocess.run(
+                [
+                    "cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                    "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                    "-I", str(HUB), "-I", str(SYS4 / "include"),
+                    str(HUB / "support_text.c"),
+                    str(SYS4 / "src/utfsjis.c"),
+                    str(SYS4 / "src/system.c"),
+                    "-x", "c", "-", "-o", str(exe),
+                ],
+                input=r"""
+#include "support_text.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static bool has_line(const SupportText *doc, const char *needle)
+{
+    for (size_t i = 0; i < doc->count; ++i)
+        if (!strcmp(doc->lines[i], needle))
+            return true;
+    return false;
+}
+
+static bool any_contains(const SupportText *doc, const char *needle)
+{
+    for (size_t i = 0; i < doc->count; ++i)
+        if (strstr(doc->lines[i], needle))
+            return true;
+    return false;
+}
+
+int main(void)
+{
+    SupportText doc = {0};
+
+    assert(support_text_load(&doc, "utf8.html", true));
+    assert(!any_contains(&doc, "Hidden"));
+    assert(!any_contains(&doc, "color:red"));
+    assert(!any_contains(&doc, "nope"));
+    assert(has_line(&doc, "Hello World"));
+    assert(has_line(&doc, "A & B < C > D \"E\" 'F'"));
+    assert(has_line(&doc, "\xc2\xa9\xc2\xae\xe2\x84\xa2\xe2\x80\x94\xe2\x80\x93\xe2\x80\xa6\xc2\xa0""end"));
+    assert(any_contains(&doc, "Dec:A\xe3\x81\x82 Hex:B\xe3\x81\x84\xf0\x9f\x98\x80"));
+    assert(any_contains(&doc, "Bad:&unknown;&#0;&#xD800;&amp"));
+    assert(has_line(&doc, "Line1"));
+    assert(has_line(&doc, "Line2"));
+    assert(has_line(&doc, "QuotedAttr"));
+    assert(has_line(&doc, "Recovered"));
+    assert(has_line(&doc, "Math: 1 < 2 & 3 > 1"));
+    support_text_free(&doc);
+
+    assert(support_text_load(&doc, "sjis.html", true));
+    assert(!any_contains(&doc, "\xe7\x84\xa1\xe8\xa6\x96"));
+    assert(has_line(&doc, "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x83\x9e\xe3\x83\x8b\xe3\x83\xa5\xe3\x82\xa2\xe3\x83\xab"));
+    support_text_free(&doc);
+
+    const char *u16_expected = "UTF16 \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xf0\x9f\x98\x80";
+    assert(support_text_load(&doc, "utf16le.html", true));
+    assert(!any_contains(&doc, "Skip"));
+    assert(has_line(&doc, u16_expected));
+    support_text_free(&doc);
+
+    assert(support_text_load(&doc, "utf16be.html", true));
+    assert(!any_contains(&doc, "Skip"));
+    assert(has_line(&doc, u16_expected));
+    support_text_free(&doc);
+
+    assert(support_text_load(&doc, "unclosed_head.html", true));
+    assert(!any_contains(&doc, "Secret"));
+    assert(has_line(&doc, "BodyVisible"));
+    support_text_free(&doc);
+
+    assert(support_text_load(&doc, "unclosed_comment.html", true));
+    assert(has_line(&doc, "Before"));
+    assert(!any_contains(&doc, "Hidden"));
+    support_text_free(&doc);
+
+    assert(support_text_load(&doc, "unclosed_script.html", true));
+    assert(has_line(&doc, "BeforeScript"));
+    assert(!any_contains(&doc, "Hidden"));
+    support_text_free(&doc);
+
+    assert(!support_text_load(&doc, "empty_only_head.html", true));
+
+    assert(support_text_load(&doc, "implicit_body.html", true));
+    assert(!any_contains(&doc, "Manual"));
+    assert(!any_contains(&doc, "Hidden"));
+    assert(!any_contains(&doc, "Commented"));
+    assert(has_line(&doc, "Controls"));
+    assert(has_line(&doc, "Continue \xe2\x86\x92 Caf\xc3\xa9 \xce\x93/\xce\xb3"));
+    support_text_free(&doc);
+
+    assert(support_text_load(&doc, "implicit_body_text.html", true));
+    assert(!any_contains(&doc, "SkipMe"));
+    assert(has_line(&doc, "DirectText \xc2\xa5""100"));
+    support_text_free(&doc);
+
+    assert(support_text_load(&doc, "plain.txt", false));
+    assert(has_line(&doc, "<p>Literal &amp; Text</p>"));
+    assert(has_line(&doc, "Second"));
+    support_text_free(&doc);
+    return 0;
+}
+""",
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], cwd=work, check=True)
+
+
+class SwitchSharedAssetsTest(unittest.TestCase):
+    def test_switch_shared_romfs_deduplication_and_gc_sections_cmake_layout(self):
+        hub_cm = (HUB / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("fonts/MTLc3m.ttf", hub_cm)
+        self.assertIn("fonts/HanaMinA.ttf.gz", hub_cm)
+        self.assertIn("fonts/VL-Gothic-Regular.ttf", hub_cm)
+        self.assertIn("alicehub_switch_artwork(AliceHub", hub_cm)
+        self.assertIn("-ffunction-sections -fdata-sections", hub_cm)
+        self.assertIn("-Wl,--gc-sections", hub_cm)
+
+        pkg_cm = (HUB.parent / "Packaging.cmake").read_text(encoding="utf-8")
+        self.assertNotIn("HanaMinA.ttf.gz", pkg_cm)
+        self.assertNotIn("alicehub_switch_artwork", pkg_cm)
+        self.assertIn("-ffunction-sections -fdata-sections", pkg_cm)
+        self.assertIn("-Wl,--gc-sections", pkg_cm)
+
+        xs4_cm = (ENGINE / "CMakeLists.txt").read_text(encoding="utf-8")
+        xs4_sw = xs4_cm[xs4_cm.index("elseif(NINTENDO_SWITCH)"):xs4_cm.index("elseif(ALICEHUB_LINUX)")]
+        self.assertNotIn("file(COPY fonts", xs4_sw)
+        self.assertIn("file(COPY shaders", xs4_sw)
+
+        xs35_cm = (REPO / "xsystem35/src/CMakeLists.txt").read_text(encoding="utf-8")
+        xs35_sw = xs35_cm[xs35_cm.index("elseif (NINTENDO_SWITCH)"):xs35_cm.index("elseif (ALICEHUB_LINUX)")]
+        self.assertNotIn("MTLc3m.ttf", xs35_sw)
+        self.assertIn("mincho.ttf", xs35_sw)
+        self.assertIn("TimGM6mb.sf2", xs35_sw)
+
+        sys3_cm = (REPO / "cmake/system3/CMakeLists.txt").read_text(encoding="utf-8")
+        sys3_sw = sys3_cm[sys3_cm.index("elseif(NINTENDO_SWITCH)"):sys3_cm.index("elseif(ALICEHUB_LINUX)")]
+        self.assertNotIn("resources/fonts", sys3_sw)
+        self.assertIn("resources/mda", sys3_sw)
+
+        plat_sw = (HUB / "platform_switch.c").read_text(encoding="utf-8")
+        self.assertIn("sync_shared_switch_assets()", plat_sw)
+        app_c = (HUB / "app.c").read_text(encoding="utf-8")
+        self.assertIn("hub_sync_shared_switch_assets()", app_c)
+
+    def test_sync_shared_switch_assets_extracts_stamps_skips_and_replaces_atomically(self):
+        from test_vm_reign_regressions import extract_function
+
+        helpers = "\n".join(
+            extract_function("../cmake/switch/hub/platform_switch.c", name)
+            for name in (
+                "switch_is_dir",
+                "switch_mkdir_p",
+                "switch_file_nonempty",
+                "switch_stamp_matches",
+                "switch_atomic_replace",
+                "switch_stage_copy_file",
+                "switch_stage_gunzip_file",
+                "switch_stage_write_stamp",
+                "sync_shared_switch_assets_at",
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            exe = work / "test_stage"
+            subprocess.run(
+                [
+                    "cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                    "-x", "c", "-", "-lz", "-o", str(exe),
+                ],
+                input=r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zlib.h>
+
+#define HUB_PATH_SIZE 512
+
+static int switch_rename_calls;
+static int switch_rename(const char *src, const char *dst)
+{
+    ++switch_rename_calls;
+    if (access(dst, F_OK) == 0) {
+        errno = EEXIST;
+        return -1;
+    }
+    return rename(src, dst);
+}
+#define rename switch_rename
+""" + helpers + r"""
+static void write_bytes(const char *path, const char *data)
+{
+    FILE *fp = fopen(path, "wb");
+    assert(fp && fwrite(data, 1, strlen(data), fp) == strlen(data) && fclose(fp) == 0);
+}
+
+static void write_gz(const char *path, const char *data)
+{
+    gzFile gz = gzopen(path, "wb");
+    assert(gz && gzwrite(gz, data, (unsigned)strlen(data)) == (int)strlen(data) && gzclose(gz) == Z_OK);
+}
+
+static void assert_file(const char *path, const char *expected)
+{
+    FILE *fp = fopen(path, "rb");
+    assert(fp);
+    char buf[128] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    assert(n == strlen(expected) && memcmp(buf, expected, n) == 0);
+}
+
+int main(void)
+{
+    assert(mkdir("romfs_fonts", 0700) == 0);
+    write_gz("romfs_fonts/HanaMinA.ttf.gz", "HANA-FONT-V1");
+    write_bytes("romfs_fonts/VL-Gothic-Regular.ttf", "VL-FONT-V1");
+    write_bytes("romfs_fonts/MTLc3m.ttf", "MTL-FONT-V1");
+
+    assert(sync_shared_switch_assets_at("romfs_fonts", "sd/assets/fonts", "commit-v1"));
+    assert_file("sd/assets/fonts/HanaMinA.ttf", "HANA-FONT-V1");
+    assert_file("sd/assets/fonts/VL-Gothic-Regular.ttf", "VL-FONT-V1");
+    assert_file("sd/assets/fonts/MTLc3m.ttf", "MTL-FONT-V1");
+    assert_file("sd/assets/fonts/.stamp", "commit-v1\n");
+    assert(access("sd/assets/fonts/HanaMinA.ttf.tmp", F_OK) != 0);
+    assert(access("sd/assets/fonts/HanaMinA.ttf.old", F_OK) != 0);
+
+    /* Fast path: same commit + all 3 files present => zero renames/writes */
+    int calls_before = switch_rename_calls;
+    write_gz("romfs_fonts/HanaMinA.ttf.gz", "SHOULD-NOT-OVERWRITE");
+    assert(sync_shared_switch_assets_at("romfs_fonts", "sd/assets/fonts", "commit-v1"));
+    assert(switch_rename_calls == calls_before);
+    assert_file("sd/assets/fonts/HanaMinA.ttf", "HANA-FONT-V1");
+
+    /* Commit change => atomically replaces existing files even under EEXIST rename semantics */
+    write_gz("romfs_fonts/HanaMinA.ttf.gz", "HANA-FONT-V2");
+    write_bytes("romfs_fonts/VL-Gothic-Regular.ttf", "VL-FONT-V2");
+    write_bytes("romfs_fonts/MTLc3m.ttf", "MTL-FONT-V2");
+    assert(sync_shared_switch_assets_at("romfs_fonts", "sd/assets/fonts", "commit-v2"));
+    assert_file("sd/assets/fonts/HanaMinA.ttf", "HANA-FONT-V2");
+    assert_file("sd/assets/fonts/VL-Gothic-Regular.ttf", "VL-FONT-V2");
+    assert_file("sd/assets/fonts/MTLc3m.ttf", "MTL-FONT-V2");
+    assert_file("sd/assets/fonts/.stamp", "commit-v2\n");
+    assert(access("sd/assets/fonts/HanaMinA.ttf.old", F_OK) != 0);
+
+    /* Missing single staged file => re-stages even if stamp still matches */
+    assert(unlink("sd/assets/fonts/MTLc3m.ttf") == 0);
+    assert(sync_shared_switch_assets_at("romfs_fonts", "sd/assets/fonts", "commit-v2"));
+    assert_file("sd/assets/fonts/MTLc3m.ttf", "MTL-FONT-V2");
+    return 0;
+}
+""",
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], cwd=work, check=True)
+
+
+class OpenSourceLicensesCompletenessTest(unittest.TestCase):
+    def _extract_support_ui_paths(self, define_linux: bool):
+        cmd = ["cc", "-E", "-P"]
+        if define_linux:
+            cmd.append("-DALICEHUB_LINUX")
+        cmd += ["-I", str(HUB), str(HUB / "support_ui.c")]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        m = re.search(
+            r"license_paths\[\]\s*=\s*\{(.*?)\};",
+            proc.stdout,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m)
+        return re.findall(r'"(romfs:/[^"]+)"', m.group(1))
+
+    def test_support_ui_compiles_for_linux_and_switch_and_all_paths_are_staged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for label, flags in (("switch", []), ("linux", ["-DALICEHUB_LINUX"])):
+                obj = work / f"support_ui_{label}.o"
+                subprocess.run(
+                    [
+                        "cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                        *flags, "-I", str(HUB), "-c", str(HUB / "support_ui.c"),
+                        "-o", str(obj),
+                    ],
+                    check=True,
+                )
+
+        linux_paths = self._extract_support_ui_paths(define_linux=True)
+        switch_paths = self._extract_support_ui_paths(define_linux=False)
+        self.assertGreaterEqual(len(linux_paths), 45)
+        self.assertGreaterEqual(len(switch_paths), 45)
+        self.assertEqual(len(linux_paths), len(set(linux_paths)))
+        self.assertEqual(len(switch_paths), len(set(switch_paths)))
+
+        licenses_cmake = (REPO / "cmake/Licenses.cmake").read_text(encoding="utf-8")
+        linux_cm = (REPO / "cmake/linux/CMakeLists.txt").read_text(encoding="utf-8")
+        switch_cm = (REPO / "cmake/switch/CMakeLists.txt").read_text(encoding="utf-8")
+        hub_cm = (REPO / "cmake/switch/hub/CMakeLists.txt").read_text(encoding="utf-8")
+
+        linux_sources = licenses_cmake + "\n" + linux_cm
+        switch_sources = licenses_cmake + "\n" + switch_cm + "\n" + hub_cm
+
+        for p in linux_paths:
+            name = p.rsplit("/", 1)[-1]
+            self.assertIn(name, linux_sources, f"Linux CMake missing staged license for {p}")
+        for p in switch_paths:
+            name = p.rsplit("/", 1)[-1]
+            self.assertIn(name, switch_sources, f"Switch CMake missing staged license for {p}")
+
+        # Verify platform separation
+        self.assertIn("romfs:/support/mbedtls.txt", linux_paths)
+        self.assertNotIn("romfs:/support/libnx.txt", linux_paths)
+        self.assertIn("romfs:/support/libnx.txt", switch_paths)
+        self.assertNotIn("romfs:/support/mbedtls.txt", switch_paths)
+
+    def test_collect_licenses_script_matches_android_and_ios_ui_catalogs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            build = work / "build"
+            mock_files = {
+                "libogg-prefix/src/libogg/COPYING": "libogg license",
+                "libvorbis-prefix/src/libvorbis/COPYING": "libvorbis license",
+                "libopus-prefix/src/libopus/COPYING": "libopus license",
+                "libjpeg-turbo-prefix/src/libjpeg-turbo/LICENSE.md": "libjpeg-turbo license",
+                "libwebp-prefix/src/libwebp/COPYING": "libwebp license",
+                "libpng-prefix/src/libpng/LICENSE": "libpng license",
+                "libffi-prefix/src/libffi/LICENSE": "libffi license",
+                "libsndfile-prefix/src/libsndfile/COPYING": "libsndfile license",
+                "libdeflate-prefix/src/libdeflate/COPYING": "libdeflate license",
+                "xz-prefix/src/xz/COPYING": "xz overview",
+                "xz-prefix/src/xz/COPYING.0BSD": "0BSD full text",
+                "libarchive-prefix/src/libarchive/COPYING": "libarchive license",
+                "xsystem4-prefix/src/xsystem4-build/_deps/cglm-src/LICENSE": "cglm license",
+                "SDL2-prefix/src/SDL2/LICENSE.txt": "SDL2 license",
+                "SDL2_mixer-prefix/src/SDL2_mixer/LICENSE.txt": "SDL2_mixer license",
+                "SDL2_mixer-prefix/src/SDL2_mixer/src/codecs/minimp3/LICENSE": "minimp3 cc0",
+                "freetype-prefix/src/freetype/docs/GPLv2.TXT": "freetype gplv2",
+                "stage/share/system3/licenses/system3-sdl2": "system3 license",
+                "stage/share/system3/licenses/ymfm": "ymfm license",
+                "stage/share/system3/licenses/SDL2_ttf": "SDL2_ttf license",
+                "stage/share/system3/licenses/dr_mp3": "dr_mp3 license",
+                "stage/share/system3/licenses/stb_vorbis": "stb_vorbis license",
+            }
+            for rel, content in mock_files.items():
+                p = build / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content + "\n", encoding="utf-8")
+
+            android_dest = work / "android_licenses"
+            android_dest.mkdir()
+            (android_dest / "stale_file").write_text("stale", encoding="utf-8")
+            subprocess.run(
+                ["sh", str(REPO / "collect-licenses.sh"), str(build), str(android_dest), "android"],
+                check=True,
+            )
+            self.assertFalse((android_dest / "stale_file").exists())
+            android_files = {p.name for p in android_dest.iterdir() if p.is_file()}
+            for f in android_dest.iterdir():
+                self.assertGreater(f.stat().st_size, 0, f"Empty license file: {f.name}")
+            self.assertIn("0BSD full text", (android_dest / "xz").read_text(encoding="utf-8"))
+            self.assertIn("kotlin", android_files)
+            self.assertNotIn("TinySoundFont", android_files)
+            self.assertNotIn("TimGM6mb", android_files)
+
+            android_kt = (
+                REPO / "project/app/src/main/java/io/github/kichikuou/xsystem4/LicensesMenuActivity.kt"
+            ).read_text(encoding="utf-8")
+            kt_entries = set(re.findall(r'Entry\(\s*"[^"]+"\s*,\s*"([^"]+)"', android_kt))
+            self.assertEqual(android_files, kt_entries)
+
+            ios_dest = work / "ios_licenses"
+            subprocess.run(
+                ["sh", str(REPO / "collect-licenses.sh"), str(build), str(ios_dest), "ios"],
+                check=True,
+            )
+            ios_files = {p.name for p in ios_dest.iterdir() if p.is_file()}
+            for f in ios_dest.iterdir():
+                self.assertGreater(f.stat().st_size, 0, f"Empty license file: {f.name}")
+            self.assertIn("TinySoundFont", ios_files)
+            self.assertIn("TimGM6mb", ios_files)
+            self.assertNotIn("kotlin", ios_files)
+            timgm = (ios_dest / "TimGM6mb").read_text(encoding="utf-8")
+            self.assertIn("TimGM6mb.sf2", timgm)
+            self.assertIn("GNU GENERAL PUBLIC LICENSE", timgm)
+
+            ios_swift = (REPO / "ios/App/HubToolsView.swift").read_text(encoding="utf-8")
+            swift_entries = set(re.findall(r'\.init\(fileName:\s*"([^"]+)"', ios_swift))
+            self.assertEqual(ios_files, swift_entries)
+
+
+class LinuxAppImageAndSteamOverlayTest(unittest.TestCase):
+    def test_strip_steam_overlay_preload_filters_only_gameoverlayrenderer(self):
+        src = (HUB / "platform_linux.c").read_text(encoding="utf-8")
+        fn = re.search(
+            r"^static bool strip_steam_overlay_preload\([^\n]*\)\n\{\n.*?^\}",
+            src,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(fn, "strip_steam_overlay_preload missing from platform_linux.c")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_preload"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                input=r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+""" + fn.group(0) + r"""
+int main(void)
+{
+    char out[512];
+    /* Typical Steam Deck Gaming Mode LD_PRELOAD (32-bit + 64-bit) -> becomes empty */
+    assert(strip_steam_overlay_preload(
+        "/home/deck/.local/share/Steam/ubuntu12_32/gameoverlayrenderer.so:"
+        "/home/deck/.local/share/Steam/ubuntu12_64/gameoverlayrenderer.so",
+        out, sizeof(out)) == true);
+    assert(out[0] == '\0');
+
+    /* Preserves non-Steam preloads with colon or space separators */
+    assert(strip_steam_overlay_preload(
+        "/usr/lib/libmangohud.so:/home/deck/.steam/ubuntu12_64/gameoverlayrenderer.so /opt/custom.so",
+        out, sizeof(out)) == true);
+    assert(strcmp(out, "/usr/lib/libmangohud.so:/opt/custom.so") == 0);
+
+    /* Bare basename gameoverlayrenderer.so */
+    assert(strip_steam_overlay_preload("gameoverlayrenderer.so", out, sizeof(out)) == true);
+    assert(out[0] == '\0');
+
+    /* Unrelated LD_PRELOAD is left untouched (returns false) */
+    assert(strip_steam_overlay_preload("/usr/lib/libjemalloc.so.2", out, sizeof(out)) == false);
+    assert(strcmp(out, "/usr/lib/libjemalloc.so.2") == 0);
+
+    /* NULL or empty */
+    assert(strip_steam_overlay_preload(NULL, out, sizeof(out)) == false);
+    assert(strip_steam_overlay_preload("", out, sizeof(out)) == false);
+    return 0;
+}
+""",
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_build_appimage_script_scrubs_and_rejects_host_gpu_display_audio_libs(self):
+        script = REPO / "cmake/linux/build-appimage.sh"
+        text = script.read_text(encoding="utf-8")
+        self.assertIn("libGLESv2.so*", text)
+        self.assertIn("libwayland-*.so*", text)
+        self.assertIn("libpulse*.so*", text)
+        self.assertIn("libsystemd.so*", text)
+        self.assertIn("scrub_forbidden_host_libs", text)
+        self.assertIn("verify_no_forbidden_host_libs", text)
+        self.assertIn("--exclude-library", text)
+        self.assertGreaterEqual(text.count('"${LINUXDEPLOY_EXCLUDE_ARGS[@]}"'), 2)
+
+        cmake_text = (REPO / "xsystem4/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("CGLM_ALL_UNALIGNED", cmake_text)
+        self.assertNotIn("CGLM_ALL_UNALIGNED_ACCESS", cmake_text)
+
+        # Extract the shell helper block and run it against a mock AppDir/usr/lib
+        m = re.search(
+            r"FORBIDDEN_HOST_LIB_PATTERNS=\(.*?^verify_no_forbidden_host_libs\(\) \{.*?^\}",
+            text,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(m, "Could not locate scrub/verify shell helpers in build-appimage.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            lib_dir = Path(tmp) / "usr/lib"
+            lib_dir.mkdir(parents=True)
+            # Forbidden host libs that linuxdeploy previously bundled
+            for bad in (
+                "libGLESv2.so.2",
+                "libEGL.so.1",
+                "libwayland-egl.so.1",
+                "libwayland-cursor.so.0",
+                "libwayland-server.so.0",
+                "libpulse.so.0",
+                "libpulsecommon-15.99.so",
+                "libdbus-1.so.3",
+                "libsystemd.so.0",
+                "libXext.so.6",
+                "libxcb-randr.so.0",
+                "libxkbcommon.so.0",
+            ):
+                (lib_dir / bad).write_bytes(b"mock")
+            # Legitimate portable codec libs + mock libSDL2-2.0.so.0
+            for good in ("libSDL2-2.0.so.0", "libsndfile.so.1", "libpng16.so.16", "libwebp.so.7"):
+                (lib_dir / good).write_bytes(b"mock")
+
+            check_sh = m.group(0) + f"""
+set -euo pipefail
+# Before scrub: verification MUST fail
+if verify_no_forbidden_host_libs "{lib_dir}" >/dev/null 2>&1; then
+  echo "Expected verify_no_forbidden_host_libs to reject bundled host libs" >&2
+  exit 1
+fi
+scrub_forbidden_host_libs "{lib_dir}" >/dev/null
+# After scrub: verification MUST succeed
+verify_no_forbidden_host_libs "{lib_dir}" >/dev/null
+"""
+            subprocess.run(["bash", "-c", check_sh], check=True)
+            remaining = {p.name for p in lib_dir.iterdir()}
+            self.assertEqual(remaining, {"libSDL2-2.0.so.0", "libsndfile.so.1", "libpng16.so.16", "libwebp.so.7"})
+
+    def test_settings_persists_ui_language_and_stays_backwards_compatible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_lang_settings"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(HUB), str(HUB / "model.c"), "-x", "c", "-", "-o", str(exe)],
+                input=r"""
+#include "model.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void)
+{
+    HubSettings s;
+    assert(hub_settings_load(".", &s));
+    assert(s.sort == HUB_SORT_NAME && s.language == HUB_LANG_AUTO);
+
+    /* Legacy 2-line settings file loads with HUB_LANG_AUTO */
+    FILE *fp = fopen("settings", "wb");
+    assert(fp && fputs("alicehub-settings 1\nengine\n", fp) >= 0 && !fclose(fp));
+    assert(hub_settings_load(".", &s));
+    assert(s.sort == HUB_SORT_ENGINE && s.language == HUB_LANG_AUTO);
+
+    /* Explicit language round-trips for ZH, JA, EN and AUTO */
+    s.language = HUB_LANG_ZH;
+    assert(hub_settings_save(".", &s));
+    assert(hub_settings_load(".", &s) && s.sort == HUB_SORT_ENGINE && s.language == HUB_LANG_ZH);
+
+    s.sort = HUB_SORT_NAME;
+    s.language = HUB_LANG_JA;
+    assert(hub_settings_save(".", &s));
+    assert(hub_settings_load(".", &s) && s.sort == HUB_SORT_NAME && s.language == HUB_LANG_JA);
+
+    s.language = HUB_LANG_EN;
+    assert(hub_settings_save(".", &s));
+    assert(hub_settings_load(".", &s) && s.language == HUB_LANG_EN);
+
+    s.language = HUB_LANG_AUTO;
+    assert(hub_settings_save(".", &s));
+    assert(hub_settings_load(".", &s) && s.language == HUB_LANG_AUTO);
+
+    /* Explicit "auto" on line 3 is also accepted */
+    fp = fopen("settings", "wb");
+    assert(fp && fputs("alicehub-settings 1\nname\nauto\n", fp) >= 0 && !fclose(fp));
+    assert(hub_settings_load(".", &s) && s.sort == HUB_SORT_NAME && s.language == HUB_LANG_AUTO);
+
+    /* Unknown language token or extra lines are rejected and reset defaults */
+    fp = fopen("settings", "wb");
+    assert(fp && fputs("alicehub-settings 1\nname\nfr\n", fp) >= 0 && !fclose(fp));
+    assert(!hub_settings_load(".", &s) && s.sort == HUB_SORT_NAME && s.language == HUB_LANG_AUTO);
+
+    fp = fopen("settings", "wb");
+    assert(fp && fputs("alicehub-settings 1\nname\nzh\nextra\n", fp) >= 0 && !fclose(fp));
+    assert(!hub_settings_load(".", &s) && s.sort == HUB_SORT_NAME && s.language == HUB_LANG_AUTO);
+
+    /* hub_language_apply + hub_tr */
+    hub_language_apply(HUB_LANG_AUTO, 2);
+    assert(hub_effective_language() == HUB_LANG_ZH);
+    assert(!strcmp(hub_tr("中", "日", "EN"), "中"));
+    hub_language_apply(HUB_LANG_JA, 2);
+    assert(hub_effective_language() == HUB_LANG_JA);
+    assert(!strcmp(hub_tr("中", "日", "EN"), "日"));
+    hub_language_apply(HUB_LANG_EN, 2);
+    assert(hub_effective_language() == HUB_LANG_EN);
+    assert(!strcmp(hub_tr("中", "日", "EN"), "EN"));
+    hub_language_apply(HUB_LANG_AUTO, 1);
+    assert(hub_effective_language() == HUB_LANG_JA);
+    return 0;
+}
+""",
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], cwd=tmp, check=True)
+
+    def test_linux_system_language_honors_gnu_language_env_and_c_boundaries(self):
+        src = (HUB / "platform_linux.c").read_text(encoding="utf-8")
+        m = re.search(
+            r"static bool locale_tag_matches\(.*?^int hub_system_language\(void\)\n\{.*?^\}",
+            src,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(m, "hub_system_language helper missing from platform_linux.c")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_linux_lang"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                input=r"""
+#define _GNU_SOURCE
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+""" + m.group(0) + r"""
+static void clear_env(void)
+{
+    unsetenv("LANGUAGE");
+    unsetenv("LC_ALL");
+    unsetenv("LC_MESSAGES");
+    unsetenv("LANG");
+    unsetenv("LC_CTYPE");
+}
+
+int main(void)
+{
+    /* CachyOS / KDE Plasma: LANG=en_US.UTF-8 + LANGUAGE=zh_CN:en_US -> Chinese (2) */
+    clear_env();
+    setenv("LANG", "en_US.UTF-8", 1);
+    setenv("LANGUAGE", "zh_CN:en_US", 1);
+    assert(hub_system_language() == 2);
+
+    /* LANGUAGE colon list skips empty and C/POSIX entries */
+    clear_env();
+    setenv("LANGUAGE", ":C:POSIX:ja_JP:en_US", 1);
+    assert(hub_system_language() == 1);
+
+    /* LANGUAGE skips unsupported locales to reach a supported fallback */
+    clear_env();
+    setenv("LANG", "en_US.UTF-8", 1);
+    setenv("LANGUAGE", "ko_KR:ja_JP", 1);
+    assert(hub_system_language() == 1);
+
+    /* LANGUAGE with only unsupported locales falls back to English instead of LANG */
+    clear_env();
+    setenv("LANG", "zh_CN.UTF-8", 1);
+    setenv("LANGUAGE", "fr_FR:de_DE", 1);
+    assert(hub_system_language() == 0);
+
+    /* LANGUAGE explicit en_US wins over LANG=zh_CN.UTF-8 */
+    clear_env();
+    setenv("LANGUAGE", "en_US:zh_CN", 1);
+    setenv("LANG", "zh_CN.UTF-8", 1);
+    assert(hub_system_language() == 0);
+
+    /* Strict LC_ALL=C disables LANGUAGE per GNU gettext */
+    clear_env();
+    setenv("LC_ALL", "C", 1);
+    setenv("LANGUAGE", "zh_CN", 1);
+    assert(hub_system_language() == 0);
+
+    /* Strict LC_MESSAGES=C without LC_ALL disables LANGUAGE and LANG fallback */
+    clear_env();
+    setenv("LANG", "en_US.UTF-8", 1);
+    setenv("LC_MESSAGES", "C", 1);
+    setenv("LANGUAGE", "ja", 1);
+    assert(hub_system_language() == 0);
+
+    /* Strict LANG=POSIX without LC_ALL/LC_MESSAGES disables LANGUAGE and LC_CTYPE fallback */
+    clear_env();
+    setenv("LANG", "POSIX", 1);
+    setenv("LC_CTYPE", "zh_CN.UTF-8", 1);
+    setenv("LANGUAGE", "zh_CN", 1);
+    assert(hub_system_language() == 0);
+
+    /* LC_ALL=C.UTF-8 does NOT block LANGUAGE or LANG fallback */
+    clear_env();
+    setenv("LC_ALL", "C.UTF-8", 1);
+    setenv("LANG", "zh_CN.UTF-8", 1);
+    assert(hub_system_language() == 2);
+
+    /* Czech cs_CZ.UTF-8 must NOT be mistaken for C locale */
+    clear_env();
+    setenv("LANG", "cs_CZ.UTF-8", 1);
+    setenv("LC_CTYPE", "zh_CN.UTF-8", 1);
+    assert(hub_system_language() == 0);
+
+    /* LC_MESSAGES overrides LANG */
+    clear_env();
+    setenv("LC_MESSAGES", "ja_JP.UTF-8", 1);
+    setenv("LANG", "en_US.UTF-8", 1);
+    assert(hub_system_language() == 1);
+
+    /* LC_CTYPE fallback when others unset */
+    clear_env();
+    setenv("LC_CTYPE", "zh_TW.UTF-8", 1);
+    assert(hub_system_language() == 2);
+
+    /* All unset -> English (0) */
+    clear_env();
+    assert(hub_system_language() == 0);
+    return 0;
+}
+""",
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_settings_screen_switches_ui_language_live_with_dynamic_action_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_settings_lang_screen"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(HUB), str(HUB / "settings.c"), str(HUB / "model.c"),
+                 "-x", "c", "-", "-o", str(exe)],
+                input=r"""
+#include "hub.h"
+#include "platform.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+struct HubApp {
+    HubSettings settings;
+    const HubScreen *screens[8];
+    size_t screen_count;
+    const HubActionEntry *action;
+    char pushed[32];
+    int pops;
+    char heading_title[128];
+    char row_titles[8][128];
+    char row_subtitles[8][128];
+    size_t row_count;
+};
+
+static int fake_sys_lang = 0;
+
+int hub_system_language(void) { return fake_sys_lang; }
+const char *hub_storage_label(void) { return hub_tr("本地存储", "ローカルストレージ", "Local storage"); }
+bool hub_register_screen(HubApp *app, const HubScreen *s) { app->screens[app->screen_count++] = s; return true; }
+const HubActionEntry *hub_action_entry(const HubApp *app, HubActionGroup g, const HubGame *game, size_t idx)
+{
+    (void)g; (void)game;
+    return idx == 0 ? app->action : NULL;
+}
+bool hub_push(HubApp *app, const char *id, const HubGame *g) { (void)g; snprintf(app->pushed, sizeof(app->pushed), "%s", id); return true; }
+bool hub_pop(HubApp *app) { app->pops++; return true; }
+void hub_dialog(HubApp *app, const char *t, const char *d) { (void)app; (void)t; (void)d; assert(0); }
+void hub_toast(HubApp *app, const char *m) { (void)app; (void)m; }
+bool hub_refresh_library(HubApp *app) { (void)app; return true; }
+HubSettings *hub_settings(HubApp *app) { return &app->settings; }
+bool hub_apply_settings(HubApp *app, const HubSettings *s)
+{
+    if (!hub_settings_save(".", s)) return false;
+    app->settings = *s;
+    hub_language_apply(s->language, hub_system_language());
+    return true;
+}
+bool hub_move_focus(size_t *f, size_t count, size_t cols, size_t page, HubInput ev)
+{
+    (void)cols; (void)page;
+    if (ev == HUB_DOWN && *f + 1 < count) { ++*f; return true; }
+    if (ev == HUB_UP && *f > 0) { --*f; return true; }
+    return false;
+}
+void hub_heading(HubApp *app, const char *title, const char *sub)
+{
+    (void)sub;
+    snprintf(app->heading_title, sizeof(app->heading_title), "%s", title);
+}
+void hub_list(HubApp *app, size_t count, size_t focus, HubItems items, const void *data)
+{
+    (void)focus;
+    app->row_count = count;
+    for (size_t i = 0; i < count && i < 8; ++i) {
+        HubItem it = items(data, i);
+        snprintf(app->row_titles[i], sizeof(app->row_titles[i]), "%s", it.title ? it.title : "");
+        snprintf(app->row_subtitles[i], sizeof(app->row_subtitles[i]), "%s", it.subtitle ? it.subtitle : "");
+    }
+}
+void hub_hints_extra(HubApp *app, const char *c, const char *b, const char *a, const char *s, bool p)
+{
+    (void)app; (void)c; (void)b; (void)a; (void)s; (void)p;
+}
+
+static const char *sample_dynamic_label(void)
+{
+    return hub_tr("导入本地游戏", "ローカルゲームをインポート", "Import local game");
+}
+
+int main(void)
+{
+    static const HubActionEntry dyn = {.screen_id = "local-import.files", .label_fn = sample_dynamic_label};
+    HubApp app = {.action = &dyn};
+    assert(hub_register_settings_screen(&app));
+    assert(app.screen_count == 2);
+    const HubScreen *settings = app.screens[0];
+    const HubScreen *lang_screen = app.screens[1];
+    assert(!strcmp(settings->id, "settings"));
+    assert(!strcmp(lang_screen->id, "settings.language"));
+
+    /* Initial English auto */
+    hub_language_apply(HUB_LANG_AUTO, 0);
+    size_t focus = 0;
+    settings->draw(&app, &focus, NULL);
+    assert(!strcmp(app.heading_title, "Settings"));
+    assert(!strcmp(app.row_titles[0], "Language"));
+    assert(!strcmp(app.row_titles[3], "Import local game"));
+
+    /* Press confirm on row 0 -> opens settings.language */
+    assert(settings->input(&app, &focus, NULL, HUB_CONFIRM));
+    assert(!strcmp(app.pushed, "settings.language"));
+
+    /* Select Simplified Chinese (index 1) -> applies immediately and persists */
+    size_t lfocus = (size_t)-1;
+    lang_screen->draw(&app, &lfocus, NULL);
+    assert(lfocus == HUB_LANG_AUTO);
+    assert(!strcmp(app.row_titles[1], "简体中文"));
+    assert(!strcmp(app.row_titles[2], "日本語"));
+    assert(!strcmp(app.row_titles[3], "English"));
+    assert(lang_screen->input(&app, &lfocus, NULL, HUB_DOWN));
+    assert(lfocus == HUB_LANG_ZH);
+    assert(lang_screen->input(&app, &lfocus, NULL, HUB_CONFIRM));
+    assert(app.pops == 1);
+    assert(app.settings.language == HUB_LANG_ZH);
+
+    /* Settings & dynamic HubActionEntry immediately render in Chinese */
+    settings->draw(&app, &focus, NULL);
+    assert(!strcmp(app.heading_title, "设置"));
+    assert(!strcmp(app.row_titles[0], "界面语言"));
+    assert(!strcmp(app.row_subtitles[0], "简体中文"));
+    assert(!strcmp(app.row_titles[3], "导入本地游戏"));
+
+    /* Left/Right on row 0 cycles language inline (ZH -> JA) */
+    assert(settings->input(&app, &focus, NULL, HUB_RIGHT));
+    assert(app.settings.language == HUB_LANG_JA);
+    settings->draw(&app, &focus, NULL);
+    assert(!strcmp(app.heading_title, "設定"));
+    assert(!strcmp(app.row_titles[3], "ローカルゲームをインポート"));
+
+    /* Reload from disk verifies persistence */
+    HubSettings reloaded;
+    assert(hub_settings_load(".", &reloaded));
+    assert(reloaded.language == HUB_LANG_JA);
+    return 0;
+}
+""",
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], cwd=tmp, check=True)

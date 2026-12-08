@@ -19,6 +19,7 @@
 
 #include "system4/ain.h"
 
+#include "audio.h"
 #include "gfx/gfx.h"
 #include "parts.h"
 #include "../parts/parts_internal.h"
@@ -72,7 +73,6 @@ static void GUIEngine_ReleaseAllWithoutSystem(possibly_unused struct page **eras
 //static void GUIEngine_SetFocus(int PartsNumber);
 //static bool GUIEngine_IsFocus(int PartsNumber);
 //static void GUIEngine_StopSoundWithoutSystemSound(void);
-HLL_WARN_UNIMPLEMENTED(, void, GUIEngine, StopSoundWithoutSystemSound);
 //static void GUIEngine_ReleaseMessage(void);
 HLL_QUIET_UNIMPLEMENTED(, void, GUIEngine, ReleaseMessage);
 //static void GUIEngine_PopMessage(void);
@@ -625,7 +625,7 @@ HLL_LIBRARY(GUIEngine,
 	    HLL_EXPORT(UpdateParts, PE_UpdateParts),
 	    HLL_TODO_EXPORT(SetFocus, GUIEngine_SetFocus),
 	    HLL_TODO_EXPORT(IsFocus, GUIEngine_IsFocus),
-	    HLL_EXPORT(StopSoundWithoutSystemSound, GUIEngine_StopSoundWithoutSystemSound),
+	    HLL_EXPORT(StopSoundWithoutSystemSound, audio_stop_non_system_channels),
 	    HLL_EXPORT(ReleaseMessage, GUIEngine_ReleaseMessage),
 	    HLL_TODO_EXPORT(PopMessage, GUIEngine_PopMessage),
 	    HLL_TODO_EXPORT(GetMessagePartsNumber, GUIEngine_GetMessagePartsNumber),

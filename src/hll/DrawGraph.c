@@ -275,7 +275,8 @@ static void DrawGraph_SetFontSize(int size)
 
 static void DrawGraph_SetFontName(struct string *text)
 {
-	gfx_set_font_name(text->text);
+	if (text)
+		gfx_set_font_name(text->text);
 }
 
 static void DrawGraph_SetFontWeight(int weight)
@@ -298,7 +299,10 @@ static void DrawGraph_SetFontSpace(int space)
 	gfx_set_font_space(space);
 }
 
-HLL_WARN_UNIMPLEMENTED(string_ref(&EMPTY_STRING), struct string*, DrawGraph, GetFontName, void);
+static struct string *DrawGraph_GetFontName(void)
+{
+	return cstr_to_string(gfx_get_font_name());
+}
 
 static void DrawGraph_SetFontColor(int r, int g, int b)
 {

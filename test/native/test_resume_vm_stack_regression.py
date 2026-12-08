@@ -57,6 +57,7 @@ static enum savefile_error load_rsave_image(const char *key, const char *path) {
 static void load_json_image(const char *key, const char *path) { json_loads++; }
 static void modifier_on_config_loaded(void) {}
 static void modifier_on_globals_loaded(void) {}
+void vm_delegate_reset_call_stack(void) {}
 #undef VM_ERROR
 #define VM_ERROR(...) abort()
 """ + functions + r"""

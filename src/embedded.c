@@ -114,6 +114,8 @@ int xsystem4_host_run(const struct xsystem4_host *host, const char *game,
 	set_utf8_release(false);
 	sys4_set_text_gbk(false);
 	if (!setjmp(embedded_exit)) {
+		if (host->fixed_encoding && encoding)
+			set_encoding(encoding);
 		if (!config_init_with_dir(game))
 			ERROR("No System40.ini or AliceStart.ini in %s", game);
 		if (config.view_width < 1 || config.view_height < 1 ||
@@ -122,7 +124,9 @@ int xsystem4_host_run(const struct xsystem4_host *host, const char *game,
 		free(config.home_dir);
 		config.home_dir = xstrdup(save_directory);
 		read_user_config();
-		if (encoding && *encoding)
+		if (host->fixed_encoding && encoding)
+			set_encoding(encoding);
+		else if (config.text_encoding == TEXT_ENCODING_AUTO && encoding && *encoding)
 			sys4_set_text_gbk(!strcasecmp(encoding, "GBK"));
 		free(config.save_dir);
 		config.save_dir = xstrdup(save_directory);
@@ -134,25 +138,14 @@ int xsystem4_host_run(const struct xsystem4_host *host, const char *game,
 		int error;
 		char *path = resolve_configured_ain_path(NULL);
 		if (!path) ERROR("AIN script does not exist: %s", config.ain_filename);
+		free(config.ain_basename_utf8);
 		config.ain_basename_utf8 = xstrdup(path_basename(path));
-		ain = ain_open(path, &error);
-		if (ain && !sys4_source_is_utf8 && ain_content_is_utf8(ain)) {
-			ain_free(ain);
-			set_utf8_release(true);
-			ain = ain_open(path, &error);
-		}
+		ain = open_game_ain(path, &error);
 		free(path);
 		if (!ain) ERROR("%s", ain_strerror(error));
 		mkdir_p(config.save_dir);
 		savedir_begin_memory_session();
-		apply_game_specific_hacks(ain);
-		parts_set_mixed_display_text(
-			game_has_mixed_gbk_sjis_text || game_maman || game_haharanman || game_escalayer_reboot
-			|| game_pascha3 || game_night_remaster || game_evenicle2_rance
-			|| game_rance01 || game_rance8 || game_haniwapetit);
-		init_mai_word_table();
-		init_text_dict();
-		if (config.msgskip_delay) set_msgskip_delay(ain, config.msgskip_delay);
+		configure_game_text(ain);
 		asset_manager_init();
 		embedded_exit_code = vm_execute_ain(ain);
 		xsystem4_host_game_exit(embedded_exit_code);

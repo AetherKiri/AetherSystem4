@@ -38,6 +38,14 @@ uint32_t test_SDL_GetTicks(void) { return test_ticks; }
 
 NACTINFO nact_data;
 NACTINFO *nact = &nact_data;
+static int test_nact_quit_calls = 0;
+static bool test_nact_quit_restart = false;
+void nact_quit(bool restart) {
+	test_nact_quit_calls++;
+	test_nact_quit_restart = restart;
+	nact->is_quit = true;
+	nact->restart = restart;
+}
 
 void sys_error(char *format, ...) {
 	va_list args;
@@ -51,6 +59,22 @@ void sys_error(char *format, ...) {
 void sys_message(int level, char *format, ...) {
 	(void)level;
 	(void)format;
+}
+
+bool ald_exists(DRIFILETYPE type, int no) {
+	(void)type;
+	(void)no;
+	return false;
+}
+
+dridata *ald_getdata(DRIFILETYPE type, int no) {
+	(void)type;
+	(void)no;
+	return NULL;
+}
+
+void ald_freedata(dridata *data) {
+	(void)data;
 }
 
 /* Real Daiakuji System39.ain variable indices */
@@ -361,6 +385,214 @@ int main(void) {
         mod_src = (XSYS35_SRC / "escalayer_modifier.c").read_text()
         self.assertNotIn("☆金／事務所", mod_src)
         self.assertIn('find_var_names("GOLD", "GOLD")', mod_src)
+
+    def test_escalayer_modifier_indexed_enemy_base_stats_d2_and_fallback_real_c(self):
+        """Real-C regression test for Escalayer indexed enemy HP, base stat sync,
+        esc_d2_max, stripped-VARI fixed-index fallback, and immediate live-state publish."""
+        cflags, libs = _sdl2_flags()
+        harness = r"""
+#include <assert.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cJSON.h"
+#include "nact.h"
+#include "utfsjis.h"
+#include "variable.h"
+#include "escalayer_modifier.h"
+
+static uint32_t test_ticks = 1000;
+uint32_t test_SDL_GetTicks(void) { return test_ticks; }
+
+NACTINFO nact_data;
+NACTINFO *nact = &nact_data;
+static int test_nact_quit_calls = 0;
+static bool test_nact_quit_restart = false;
+void nact_quit(bool restart) {
+	test_nact_quit_calls++;
+	test_nact_quit_restart = restart;
+	nact->is_quit = true;
+	nact->restart = restart;
+}
+
+void sys_error(char *format, ...) {
+	va_list args;
+	va_start(args, format);
+	vfprintf(stderr, format, args);
+	va_end(args);
+	fprintf(stderr, "\n");
+	exit(1);
+}
+
+void sys_message(int level, char *format, ...) {
+	(void)level;
+	(void)format;
+}
+
+bool ald_exists(DRIFILETYPE type, int no) {
+	(void)type;
+	(void)no;
+	return false;
+}
+
+dridata *ald_getdata(DRIFILETYPE type, int no) {
+	(void)type;
+	(void)no;
+	return NULL;
+}
+
+void ald_freedata(dridata *data) {
+	(void)data;
+}
+
+int main(void) {
+	v_init();
+	/* 1. Stripped System39.ain (varnum == 0) + XSYSTEM35_MODIFIER_GAME=escalayer
+	 *    must resolve Escalayer via fixed indices and honor XSYSTEM35_MODIFIER_LOCKS. */
+	setenv("XSYSTEM35_MODIFIER_GAME", "escalayer", 1);
+	setenv("XSYSTEM35_MODIFIER_LOCKS", "4", 1); /* bit 2: enemy 1 HP */
+	v_reset();
+	memset(&nact_data, 0, sizeof(nact_data));
+	nact->files.cnt[DRIFILE_SCO] = 1;
+	nact->files.game_fname[DRIFILE_SCO][0] = "DOKI_SA.ALD";
+	escalayer_modifier_reset(true);
+
+	assert(escalayer_modifier_available());
+	assert(strcmp(xsystem35_modifier_current_game(), "escalayer") == 0);
+	assert(xsystem35_modifier_get_locks() == 4);
+
+	/* Bind ☆敵／総体力 (V[89]) and ☆敵／現体力 (V[90]) as real arrays indexed by V[155]. */
+	assert(v_allocatePage(20, 8, true));
+	assert(v_allocatePage(21, 8, true));
+	assert(v_bindArray(89, &sysVar[155], 0, 20));
+	assert(v_bindArray(90, &sysVar[155], 0, 21));
+	sysVar[155] = 2; /* selected enemy slot #2 */
+	varPage[20].value[1] = 500; varPage[21].value[1] = 450;
+	varPage[20].value[2] = 800; varPage[21].value[2] = 750;
+	varPage[20].value[3] = 0;   varPage[21].value[3] = 0;
+
+	/* Player initial values (real Escalayer System39.ain indices) */
+	sysVar[52] = 10;  /* ☆愛情 */
+	sysVar[53] = 10;  /* ☆調教 */
+	sysVar[54] = 12;  /* ☆Ｄ２ */
+	sysVar[55] = 20;  /* ☆リビドー */
+	sysVar[56] = 100; /* ☆リビドーＭＡＸ */
+	sysVar[57] = 50;  /* ☆ピース */
+	sysVar[58] = 100; /* ☆Ｄ２最大値 */
+	sysVar[59] = 25;  /* ☆愛情最大値 */
+	sysVar[60] = 25;  /* ☆調教最大値 */
+	sysVar[62] = 30;  /* ☆ＨＰ */
+	sysVar[63] = 100; /* ☆ＨＰＭＡＸ */
+	sysVar[65] = 40;  /* ☆攻撃力 */
+	sysVar[66] = 30;  /* ☆防御力 */
+	sysVar[67] = 20;  /* ☆反応力 */
+	sysVar[68] = 200; /* ☆ＨＰＭＡＸ最大値 */
+	sysVar[69] = 100; /* ☆攻撃力最大値 */
+	sysVar[70] = 100; /* ☆防御力最大値 */
+	sysVar[71] = 100; /* ☆反応力最大値 */
+	sysVar[434] = 40; /* ∴通常攻撃力 */
+	sysVar[435] = 30; /* ∴通常防御力 */
+	sysVar[436] = 20; /* ∴通常反応力 */
+
+	/* Tick applies enemy 1 HP lock to bound array elements (not scalar sysVar[90]) */
+	escalayer_modifier_tick();
+	assert(varPage[21].value[1] == 1);
+	assert(varPage[21].value[2] == 1);
+	assert(varPage[21].value[3] == 0);
+	assert(sysVar[90] == 0);
+
+	/* 2. esc_d2_max fills ☆Ｄ２ to at least max(☆Ｄ２最大値, 300) immediately (bypassing 250ms throttle) */
+	xsystem35_modifier_set_locks(0);
+	xsystem35_modifier_apply_action("esc_d2_max");
+	escalayer_modifier_tick(); /* same test_ticks -> throttle must bypass on action */
+	assert(sysVar[54] == 300 && sysVar[58] == 300);
+	char *js = xsystem35_modifier_live_state();
+	assert(js != NULL);
+	cJSON *root = cJSON_Parse(js);
+	assert(root && cJSON_GetObjectItem(root, "d2")->valueint == 300);
+	assert(cJSON_GetObjectItem(root, "enemyHp")->valueint == 1);
+	cJSON_Delete(root);
+	free(js);
+
+	/* 3. esc_atk_add=100 syncs ∴通常攻撃力 and raises ☆攻撃力最大値 so battle doesn't revert it */
+	xsystem35_modifier_apply_action("esc_atk_add=100");
+	escalayer_modifier_tick();
+	assert(sysVar[65] == 140);
+	assert(sysVar[434] == 140);
+	assert(sysVar[69] >= 140);
+
+	/* 4. esc_stats_boost keeps D2 >= D2Max >= 9999 and HPMax >= 999 so battle-start HP fill won't empty D2 */
+	xsystem35_modifier_apply_action("esc_stats_boost");
+	escalayer_modifier_tick();
+	assert(sysVar[62] >= 999 && sysVar[63] >= 999 && sysVar[68] >= 999);
+	assert(sysVar[54] >= 9999 && sysVar[58] >= 9999);
+	assert(sysVar[65] == 440 && sysVar[434] == 440 && sysVar[69] >= 440);
+
+	/* 5. esc_love_max raises ☆愛情最大値 / ☆調教最大値 so game doesn't clamp back to 25 */
+	xsystem35_modifier_apply_action("esc_love_max");
+	escalayer_modifier_tick();
+	assert(sysVar[52] == 100 && sysVar[59] >= 100);
+	assert(sysVar[53] == 60 && sysVar[60] >= 60);
+
+	/* 6. Daiakuji stripped-VARI + XSYSTEM35_MODIFIER_GAME=daiakuji fallback */
+	setenv("XSYSTEM35_MODIFIER_GAME", "daiakuji", 1);
+	unsetenv("XSYSTEM35_MODIFIER_LOCKS");
+	v_reset();
+	memset(&nact_data, 0, sizeof(nact_data));
+	escalayer_modifier_reset(true);
+	assert(escalayer_modifier_available());
+	assert(strcmp(xsystem35_modifier_current_game(), "daiakuji") == 0);
+	sysVar[238] = 50; /* GOLD */
+	xsystem35_modifier_apply_action("da_gold_add=10000");
+	escalayer_modifier_tick();
+	assert(sysVar[238] == 10050);
+
+	/* 7. Tsumamigui2 / unverified VARI must NOT inherit Tsumamigui 1 cheats via env hint */
+	setenv("XSYSTEM35_MODIFIER_GAME", "tsumamigui", 1);
+	v_reset();
+	memset(&nact_data, 0, sizeof(nact_data));
+	escalayer_modifier_reset(true);
+	assert(!escalayer_modifier_available());
+	assert(strcmp(xsystem35_modifier_current_game(), "") == 0);
+
+	unsetenv("XSYSTEM35_MODIFIER_GAME");
+	return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            inc_dir = tmp_path / "inc"
+            inc_dir.mkdir()
+            (inc_dir / "config.h").write_text("#define XSYSTEM35_SDL_VERSION 2\n")
+            c_file = tmp_path / "test_escalayer_modifier.c"
+            c_file.write_text(harness)
+            bin_file = tmp_path / "test_escalayer_modifier"
+
+            cmd = [
+                os.environ.get("CC", "cc"),
+                "-Wall",
+                "-Wno-pointer-sign",
+                f"-I{inc_dir}",
+                f"-I{XSYS35_SRC}",
+                *cflags,
+                "-DSDL_GetTicks=test_SDL_GetTicks",
+                str(c_file),
+                str(XSYS35_SRC / "escalayer_modifier.c"),
+                str(XSYS35_SRC / "variable.c"),
+                str(XSYS35_SRC / "utfsjis.c"),
+                str(XSYS35_SRC / "cJSON.c"),
+                *libs,
+                "-lpthread",
+                "-lm",
+                "-o",
+                str(bin_file),
+            ]
+            subprocess.run(cmd, check=True)
+            subprocess.run([str(bin_file)], check=True)
 
 
 if __name__ == "__main__":

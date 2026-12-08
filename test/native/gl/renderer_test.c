@@ -8,6 +8,10 @@
 #include "../../../src/parts/parts_internal.h"
 
 struct config config = { .view_width = 128, .view_height = 128 };
+struct ain *ain = NULL;
+void icon_fini(void) {}
+int vm_time(void) { return 0; }
+const char *parts_utf8_to_cjk_literal_enc(const char *literal, bool gbk) { (void)gbk; return literal; }
 extern bool test_blur(struct parts_construction_process *, struct parts_cp_filter *, bool);
 extern bool test_gray(struct parts_construction_process *, struct parts_cp_filter *);
 extern bool test_v14(struct parts_construction_process *, struct parts_cp_v14 *);
@@ -21,6 +25,7 @@ int test_bone_texture_unit(void);
 GLuint test_create_bone_texture(void);
 extern void test_height_detector_gles3(void);
 extern void test_skinned_shader_normals_and_unweighted(void);
+extern void test_reign_disabled_vertex_color_and_billboard_gles3(void);
 extern void test_skinned_identity_bone_texture_reset(void (*)(void));
 extern void *test_re_renderer_create_with_billboard(int);
 extern GLuint test_re_renderer_get_billboard_tex(void *, int);
@@ -438,6 +443,11 @@ static void skinned_shader_gles3_test(void) {
     no_error();
     puts("PASS: skinned reign.v.glsl rotates normals accurately (+Y not transposed -Y) and preserves unweighted vertices");
 }
+static void disabled_vertex_color_gles3_test(void) {
+    test_reign_disabled_vertex_color_and_billboard_gles3();
+    no_error();
+    puts("PASS: reign.v.glsl ignores poisoned disabled VATTR_COLOR via use_vertex_color uniform");
+}
 static void trigger_unshared_context_reset(void) {
     gfx_release_context_backup();
     SDL_GLContext old_ctx=sdl.gl.context;
@@ -643,6 +653,71 @@ static void sprite_tests(bool activity, bool v2) {
            activity?"activity loader":"HLL API", v2?2:1);
 }
 
+static void parts_color_order_test(void) {
+    /* AliceSoft Parts color formula: clamp(tex.rgb * multiply_color + add_color, 0, 1).
+     * Reversing the order (clamp(tex + add) * mul) turns solid-recolor bars (mul=0, add=RGB)
+     * pitch black and clips white raid routes (mul=color-120, add=130) to dark maroon. */
+    unsigned char white[4*4*4];
+    for (int i = 0; i < 16; i++) {
+        white[i*4+0] = 255; white[i*4+1] = 255; white[i*4+2] = 255; white[i*4+3] = 255;
+    }
+    struct parts p = {0};
+    struct parts_common c = {0};
+    parts_v2 = true;
+    p.local.pos = p.global.pos = (SDL_FPoint){8, 8};
+    p.local.scale.x = p.local.scale.y = p.global.scale.x = p.global.scale.y = 1.f;
+    p.world_matrix_self = &p;
+    fixture_part = &p;
+    p.global.alpha = 255;
+    c.w = 4; c.h = 4;
+    gfx_init_texture_with_pixels(&c.texture, 4, 4, white);
+    Texture target = {0};
+    gfx_init_texture_blank(&target, 16, 16);
+
+    /* Case 1: Dohna Dohna EXP gauge solid recolor: mul=(0,0,0), add=(71,141,235) -> (71,141,235) */
+    p.global.multiply_color = (SDL_Color){0, 0, 0, 255};
+    p.global.add_color = (SDL_Color){71, 141, 235, 0};
+    p.sub_color_mode = false;
+    GLuint fb = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, &target, 0, 0, 16, 16);
+    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+    test_render_cg(&p, &c);
+    gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fb);
+    unsigned char *got = gfx_get_pixels(&target);
+    const unsigned char exp1[4] = {71, 141, 235, 255};
+    check_pixels(got + (9 * 16 + 9) * 4, exp1, 4, 1);
+    free(got);
+
+    /* Case 2: Dohna Dohna unreached raid route: white * (100,40,60) + (130,130,130) -> (230,170,190) */
+    p.global.multiply_color = (SDL_Color){100, 40, 60, 255};
+    p.global.add_color = (SDL_Color){130, 130, 130, 0};
+    fb = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, &target, 0, 0, 16, 16);
+    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+    test_render_cg(&p, &c);
+    gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fb);
+    got = gfx_get_pixels(&target);
+    const unsigned char exp2[4] = {230, 170, 190, 255};
+    check_pixels(got + (9 * 16 + 9) * 4, exp2, 4, 1);
+    free(got);
+
+    /* Case 3: Subtractive tint: white * (255,0,186) - (0,0,128) -> (255,0,58) */
+    p.global.multiply_color = (SDL_Color){255, 0, 186, 255};
+    p.global.add_color = (SDL_Color){0, 0, 128, 0};
+    p.sub_color_mode = true;
+    fb = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, &target, 0, 0, 16, 16);
+    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+    test_render_cg(&p, &c);
+    gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fb);
+    got = gfx_get_pixels(&target);
+    const unsigned char exp3[4] = {255, 0, 58, 255};
+    check_pixels(got + (9 * 16 + 9) * 4, exp3, 4, 1);
+    free(got);
+
+    gfx_delete_texture(&target);
+    gfx_delete_texture(&c.texture);
+    no_error();
+    puts("PASS: Parts fragment shader applies multiply_color before add_color/sub_color");
+}
+
 /* Position tracking is inside the FLAT's coordinate system. The component
  * transform (including its origin offset) must still place mode-0 particles.
  * Mode 1 follows animated emitter keys; mode 2 keeps its captured birth point.
@@ -733,7 +808,8 @@ int main(void) {
     sdl.format=SDL_AllocFormat(SDL_PIXELFORMAT_RGBA32); sdl.w=sdl.h=128;
     gl_initialize(); main_surface_init(128,128); gfx_draw_init(); parts_render_init(); no_error();
     job_attribute_test();
-    flat_emitter_origin_tests(); shader3d_tests(); height_detector_gles3_test(); skinned_shader_gles3_test(); blur_tests(); straight_alpha_cut_test(); gray_v14_and_fill_shader_tests(); sprite_tests(false,true);
+    parts_color_order_test();
+    flat_emitter_origin_tests(); shader3d_tests(); height_detector_gles3_test(); skinned_shader_gles3_test(); disabled_vertex_color_gles3_test(); blur_tests(); straight_alpha_cut_test(); gray_v14_and_fill_shader_tests(); sprite_tests(false,true);
     sprite_tests(true,false); sprite_tests(true,true);
     resume_surface_tests(); replacement_context_negative_control();
     replacement_context_recovery_with_backup(); replacement_context_deferred_until_surface_ready(); replacement_context_recovery_without_backup();

@@ -14,6 +14,7 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <limits.h>
 #include <math.h>
 #include <time.h>
 #include <ctype.h>
@@ -21,6 +22,7 @@
 #include "system4.h"
 #include "system4/ain.h"
 #include "system4/cg.h"
+#include "system4/little_endian.h"
 #include "system4/string.h"
 #include "system4/utfsjis.h"
 
@@ -31,6 +33,7 @@
 #include "queue.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
+#include "scene.h"
 #include "sact.h"
 #include "vm/page.h"
 #include "xsystem4.h"
@@ -189,7 +192,23 @@ float StoatSpriteEngine_FPS_Get(void)
 	return gfx_get_frame_rate();
 }
 
-HLL_WARN_UNIMPLEMENTED( , void, StoatSpriteEngine, VIEW_SetOffsetPos, int x, int y);
+static void StoatSpriteEngine_VIEW_SetOffsetPos(int x, int y)
+{
+	gfx_set_view_offset(x, y);
+	scene_dirty();
+}
+
+static bool StoatSpriteEngine_Sound_PrepareFromFile(int ch, struct string *filename)
+{
+	if (!filename || !filename->size)
+		return false;
+	char *path = gamedir_path_icase(filename->text);
+	if (!path)
+		path = gamedir_path(filename->text);
+	int r = wav_prepare_from_file(ch, path);
+	free(path);
+	return !!r;
+}
 
 static bool keep_previous_view = true;
 HLL_QUIET_UNIMPLEMENTED((keep_previous_view = on, true), bool, StoatSpriteEngine, KeepPreviousView_SetMode, bool on);
@@ -521,6 +540,7 @@ static bool StoatSpriteEngine_MultiSprite_CharSpriteProperty_SetType(int type, i
 	struct multisprite *ms = multisprite_get(type, n);
 	if (!ms) return false;
 	ms->ts.face = font_type;
+	ms->ts.font_size = NULL;
 	return true;
 }
 
@@ -531,6 +551,7 @@ static bool StoatSpriteEngine_MultiSprite_CharSpriteProperty_SetSize(int type, i
 	struct multisprite *ms = multisprite_get(type, n);
 	if (!ms) return false;
 	ms->ts.size = size;
+	ms->ts.font_size = NULL;
 	return true;
 }
 
@@ -767,8 +788,21 @@ static bool StoatSpriteEngine_MultiSprite_UpdateView(void)
 	return true;
 }
 
-//static void StoatSpriteEngine_MultiSprite_Rebuild(void);
-HLL_WARN_UNIMPLEMENTED( , void, StoatSpriteEngine, MultiSprite_Rebuild);
+static void StoatSpriteEngine_MultiSprite_Rebuild(void)
+{
+	for (int i = 0; i < NR_SP_TYPES; i++) {
+		for (int j = 0; j < sp_types[i].nr_sprites; j++) {
+			struct multisprite *ms = sp_types[i].sprites[j];
+			if (!ms)
+				continue;
+			if (ms->type != 5)
+				ms->cg_dirty = true;
+			multisprite_update(ms);
+			sprite_dirty(&ms->sp);
+		}
+	}
+	scene_dirty();
+}
 
 static bool StoatSpriteEngine_MultiSprite_Encode(struct page **data)
 {
@@ -841,12 +875,243 @@ static bool StoatSpriteEngine_MultiSprite_Encode(struct page **data)
 	return true;
 }
 
+struct mst_reader {
+	const uint8_t *data;
+	size_t size;
+	size_t pos;
+	bool error;
+};
+
+static uint8_t mst_read_u8(struct mst_reader *r)
+{
+	if (r->error || r->pos >= r->size) {
+		r->error = true;
+		return 0;
+	}
+	return r->data[r->pos++];
+}
+
+static int32_t mst_read_i32(struct mst_reader *r)
+{
+	if (r->error || r->size - r->pos < 4) {
+		r->error = true;
+		return 0;
+	}
+	int32_t v = (int32_t)LittleEndian_getDW(r->data, r->pos);
+	r->pos += 4;
+	return v;
+}
+
+static float mst_read_f32(struct mst_reader *r)
+{
+	union { int32_t i; float f; } u = { .i = mst_read_i32(r) };
+	return u.f;
+}
+
+static const char *mst_read_cstr(struct mst_reader *r, size_t *len_out)
+{
+	if (r->error || r->pos >= r->size) {
+		r->error = true;
+		if (len_out) *len_out = 0;
+		return "";
+	}
+	const uint8_t *start = r->data + r->pos;
+	const uint8_t *end = memchr(start, 0, r->size - r->pos);
+	if (!end) {
+		r->error = true;
+		if (len_out) *len_out = 0;
+		return "";
+	}
+	size_t len = (size_t)(end - start);
+	r->pos += len + 1;
+	if (len_out) *len_out = len;
+	return (const char *)start;
+}
+
+struct mst_sprite_rec {
+	bool present;
+	int32_t type, cg, x, y, z, alpha, def_x, def_y, origin_mode;
+	bool show, show_msg_frame, linked_msg_frame;
+	const char *text;
+	size_t text_len;
+	int32_t font_type, font_size, char_space;
+	uint8_t cr, cg_col, cb, ca, er, eg, eb, ea;
+	float bold_w, edge_w;
+	int32_t trans_type, trans_time;
+};
+
+/* Native PC StoatSpriteEngine.dll packed "MST\0" v0 MultiSprite decoder (Rance 02 / Momoiro). */
+static bool multisprite_decode_native_mst(struct page *data)
+{
+	if (!data || data->nr_vars < 3 || data->nr_vars > INT_MAX / 4)
+		return false;
+	size_t cap = (size_t)data->nr_vars * 4;
+	uint8_t *raw = xmalloc(cap);
+	for (int i = 0; i < data->nr_vars; i++)
+		LittleEndian_putDW(raw, (size_t)i * 4, (uint32_t)data->values[i].i);
+
+	if (memcmp(raw, "MST\0", 4) != 0) {
+		free(raw);
+		return false;
+	}
+	struct mst_reader r = { .data = raw, .size = cap, .pos = 4, .error = false };
+	int32_t version = mst_read_i32(&r);
+	int32_t num_types = mst_read_i32(&r);
+	if (r.error || version != 0 || num_types < 0 || num_types > NR_SP_TYPES) {
+		free(raw);
+		return false;
+	}
+
+	int32_t *t_cnt = xcalloc((size_t)max(num_types, 1), sizeof(int32_t));
+	int32_t **t_ids = xcalloc((size_t)max(num_types, 1), sizeof(int32_t *));
+	int32_t **t_pool = xcalloc((size_t)max(num_types, 1), sizeof(int32_t *));
+	struct mst_sprite_rec *pool = NULL;
+	int32_t pool_size = 0;
+	bool ok = true;
+
+	for (int32_t t = 0; t < num_types; t++) {
+		int32_t c1 = mst_read_i32(&r);
+		if (r.error || c1 < 0 || c1 > 65536 || (size_t)c1 > (r.size - r.pos) / 4) {
+			ok = false; break;
+		}
+		if (c1 > 0) {
+			t_ids[t] = xmalloc((size_t)c1 * sizeof(int32_t));
+			for (int32_t k = 0; k < c1; k++)
+				t_ids[t][k] = mst_read_i32(&r);
+		}
+		int32_t c2 = mst_read_i32(&r);
+		if (r.error || c2 != c1 || (size_t)c2 > (r.size - r.pos) / 4) {
+			ok = false; break;
+		}
+		if (c2 > 0) {
+			t_pool[t] = xmalloc((size_t)c2 * sizeof(int32_t));
+			for (int32_t k = 0; k < c2; k++)
+				t_pool[t][k] = mst_read_i32(&r);
+		}
+		t_cnt[t] = c1;
+	}
+
+	if (ok) {
+		pool_size = mst_read_i32(&r);
+		if (r.error || pool_size < 0 || pool_size > 65536 || (size_t)pool_size > (r.size - r.pos) / 4)
+			ok = false;
+	}
+	if (ok && pool_size > 0) {
+		pool = xcalloc((size_t)pool_size, sizeof(*pool));
+		for (int32_t s = 0; s < pool_size; s++) {
+			int32_t present = mst_read_i32(&r);
+			if (r.error) { ok = false; break; }
+			if (!present)
+				continue;
+			struct mst_sprite_rec *rec = &pool[s];
+			rec->present = true;
+			rec->type = mst_read_i32(&r);
+			rec->cg = mst_read_i32(&r);
+			rec->x = mst_read_i32(&r);
+			rec->y = mst_read_i32(&r);
+			rec->z = mst_read_i32(&r);
+			rec->alpha = mst_read_i32(&r);
+			rec->def_x = mst_read_i32(&r);
+			rec->def_y = mst_read_i32(&r);
+			rec->show = mst_read_i32(&r) != 0;
+			rec->origin_mode = mst_read_i32(&r);
+			rec->text = mst_read_cstr(&r, &rec->text_len);
+			rec->font_type = mst_read_i32(&r);
+			rec->font_size = mst_read_i32(&r);
+			rec->cr = mst_read_u8(&r);
+			rec->cg_col = mst_read_u8(&r);
+			rec->cb = mst_read_u8(&r);
+			rec->ca = mst_read_u8(&r);
+			rec->er = mst_read_u8(&r);
+			rec->eg = mst_read_u8(&r);
+			rec->eb = mst_read_u8(&r);
+			rec->ea = mst_read_u8(&r);
+			rec->bold_w = mst_read_f32(&r);
+			rec->edge_w = mst_read_f32(&r);
+			rec->char_space = mst_read_i32(&r);
+			rec->show_msg_frame = mst_read_i32(&r) != 0;
+			rec->linked_msg_frame = mst_read_i32(&r) != 0;
+			(void)mst_read_i32(&r); /* parent_message_frame_num */
+			rec->trans_type = mst_read_i32(&r);
+			rec->trans_time = mst_read_i32(&r);
+			(void)mst_read_i32(&r); /* move_current_time */
+			(void)mst_read_i32(&r); /* is_moving (move keyframes are not serialized) */
+			if (r.error) { ok = false; break; }
+		}
+	}
+	if (ok && r.size - r.pos > 3)
+		ok = false;
+	for (int32_t t = 0; ok && t < num_types; t++) {
+		for (int32_t k = 0; k < t_cnt[t]; k++) {
+			int32_t n = t_ids[t][k];
+			int32_t pidx = t_pool[t][k];
+			if (n < 0 || n > 65536 || pidx < 0 || pidx >= pool_size || !pool[pidx].present) {
+				ok = false;
+				break;
+			}
+		}
+	}
+
+	if (ok) {
+		multisprite_clear();
+		for (int32_t t = 0; t < num_types; t++) {
+			for (int32_t k = 0; k < t_cnt[t]; k++) {
+				int32_t n = t_ids[t][k];
+				const struct mst_sprite_rec *rec = &pool[t_pool[t][k]];
+				struct multisprite *sp = multisprite_get(t, n);
+				if (!sp)
+					continue;
+				sp->z = rec->z;
+				sp->pos.x = rec->x;
+				sp->pos.y = rec->y;
+				sp->default_pos.x = rec->def_x;
+				sp->default_pos.y = rec->def_y;
+				sp->origin_mode = rec->origin_mode;
+				sp->alpha = rec->alpha;
+				sp->cg = rec->cg;
+				sp->cg_dirty = true;
+				sp->moving = false;
+				sp->trans.no = rec->trans_type;
+				sp->trans.time = rec->trans_time;
+				sp->linked_message_frame = rec->linked_msg_frame;
+				sp->ts.face = (unsigned)max(0, rec->font_type);
+				sp->ts.size = (float)rec->font_size;
+				sp->ts.font_size = NULL;
+				sp->ts.color = (SDL_Color){ rec->cr, rec->cg_col, rec->cb, rec->ca };
+				sp->ts.edge_color = (SDL_Color){ rec->er, rec->eg, rec->eb, rec->ea };
+				sp->ts.weight = isfinite(rec->bold_w) ? (int)(rec->bold_w * 1000.0f) : 0;
+				text_style_set_edge_width(&sp->ts, isfinite(rec->edge_w) ? rec->edge_w : 0.0f);
+				sp->ts.font_spacing = (float)rec->char_space;
+				sprite_set_show(&sp->sp, rec->show && (!rec->linked_msg_frame || rec->show_msg_frame));
+				if (t == 5 && rec->text_len > 0) {
+					struct string *ts = make_string(rec->text, rec->text_len);
+					StoatSpriteEngine_MultiSprite_SetText(t, n, ts);
+					free_string(ts);
+				}
+			}
+		}
+	}
+
+	free(pool);
+	for (int32_t t = 0; t < num_types; t++) {
+		free(t_ids[t]);
+		free(t_pool[t]);
+	}
+	free(t_ids);
+	free(t_pool);
+	free(t_cnt);
+	free(raw);
+	return ok;
+}
+
 static bool StoatSpriteEngine_MultiSprite_Decode(struct page **data)
 {
 	if (!data || !*data)
 		return false;
 	struct iarray_reader in;
 	if (!iarray_init_reader(&in, *data, "MSP")) {
+		if (multisprite_decode_native_mst(*data))
+			return true;
 		WARNING("MultiSprite_Decode: invalid data");
 		return false;
 	}
@@ -1128,9 +1393,9 @@ HLL_LIBRARY(StoatSpriteEngine,
 	    HLL_EXPORT(Sound_ReverseLR, wav_reverse_LR),
 	    HLL_EXPORT(Sound_GetVolume, wav_get_volume),
 	    HLL_EXPORT(Sound_GetTimeLength, wav_get_time_length),
-	    HLL_TODO_EXPORT(Sound_GetGroupNum, wav_get_group_num),
+	    HLL_EXPORT(Sound_GetGroupNum, wav_get_group_num),
 	    HLL_EXPORT(Sound_GetGroupNumFromDataNum, wav_get_group_num_from_data_num),
-	    HLL_TODO_EXPORT(Sound_PrepareFromFile, wav_prepare_from_file),
+	    HLL_EXPORT(Sound_PrepareFromFile, StoatSpriteEngine_Sound_PrepareFromFile),
 	    HLL_EXPORT(System_GetDate, get_date),
 	    HLL_EXPORT(System_GetTime, get_time),
 	    HLL_TODO_EXPORT(CG_RotateRGB, SACT2_CG_RotateRGB),

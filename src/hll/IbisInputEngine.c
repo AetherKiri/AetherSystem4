@@ -43,19 +43,19 @@ static void IbisInputEngine_Joystick_ClearCaptureFlag(void)
 
 static int IbisInputEngine_Joystick_GetNumofDevice(void)
 {
-	handle_events();
+	handle_events_once_per_ms();
 	return joy_get_num_controllers();
 }
 
 bool IbisInputEngine_Joystick_IsKeyDown(int DeviceNumber, int JoystickCode)
 {
-	handle_events();
+	handle_events_once_per_ms();
 	return joy_is_button_down(DeviceNumber, JoystickCode);
 }
 
 static float IbisInputEngine_Joystick_GetAxis(int DeviceNumber, int AxisType)
 {
-	handle_events();
+	handle_events_once_per_ms();
 	return joy_get_axis_value(DeviceNumber, AxisType);
 }
 

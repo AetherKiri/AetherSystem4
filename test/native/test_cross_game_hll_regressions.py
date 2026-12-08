@@ -1008,6 +1008,8 @@ bool asset_exists_by_name(enum asset_type t, const char *n, int *id) { (void)t; 
 struct archive_data *asset_get(enum asset_type t, int no) { (void)t; (void)no; return NULL; }
 struct archive_data *asset_get_by_name(enum asset_type t, const char *n, int *id) { (void)t; (void)n; (void)id; return NULL; }
 void static_library_replace(struct static_library *l, const char *n, void *f) { (void)l; (void)n; (void)f; }
+char *gamedir_path_icase(const char *p) { return p ? strdup(p) : NULL; }
+char *gamedir_path(const char *p) { return p ? strdup(p) : NULL; }
 
 #include "audio_mixer.c"
 #include "audio.c"
@@ -1078,8 +1080,7 @@ int main(void) {
         )
         self.assertEqual(out.strip(), "OK")
 
-    def test_hacks_and_vm_zero_vector_guard(self):
-        guard_fn = extract_function("src/vm.c", "vm_zero_vector_div_guard")
+    def test_hacks_and_vm_float_div_zero(self):
         harness = f"""
 #define VM_PRIVATE
 #include <assert.h>
@@ -1102,8 +1103,6 @@ int32_t call_stack_ptr = 0;
 
 bool message_layout_init_rance03(struct ain *a) {{ (void)a; return false; }}
 _Noreturn void _vm_error(const char *fmt, ...) {{ (void)fmt; abort(); }}
-
-{guard_fn}
 
 static void reset_cfg(const char *name) {{
     memset(&config, 0, sizeof(config));
@@ -1220,24 +1219,6 @@ int main(void) {{
     assert(game_dungeons_and_dolls == false && game_evenicle_rance_cn == false);
     assert(sys4_text_is_gbk == true);
     ain_free(neutral);
-
-    // 8. vm_zero_vector_div_guard BladeBriders methods.
-    struct ain *vm_ain = ain_new(6, 0);
-    int f_other = ain_add_function(vm_ain, "Other@Func");
-    int f_p = ain_add_function(vm_ain, "CParticleObject@SetDirection");
-    int f_poly = ain_add_function(vm_ain, "CPolygonUnitObject@GetDirectionAngle");
-    int f_bb = ain_add_function(vm_ain, "CBillBoardUnitObject@GetDirectionAngle");
-    ain = vm_ain;
-    call_stack_ptr = 1;
-    call_stack[0].fno = f_other;
-    assert(!vm_zero_vector_div_guard());
-    call_stack[0].fno = f_p;
-    assert(vm_zero_vector_div_guard());
-    call_stack[0].fno = f_poly;
-    assert(vm_zero_vector_div_guard());
-    call_stack[0].fno = f_bb;
-    assert(vm_zero_vector_div_guard());
-    ain_free(vm_ain);
 
     puts("OK");
     return 0;

@@ -234,10 +234,13 @@ static void interpolate_motion_frame(struct mot_frame *m1, struct mot_frame *m2,
 	glm_quat_nlerp(m1->rotq, m2->rotq, t, out->rotq);
 }
 
-static void update_motion(struct motion *m, float delta_frame)
+static bool update_motion(struct motion *m, float delta_frame)
 {
 	if (!m || m->state == RE_MOTION_STATE_STOP)
-		return;
+		return false;
+	if (delta_frame == 0.0f && m->current_frame >= m->frame_begin)
+		return false;
+	float prev_frame = m->current_frame;
 	m->current_frame += delta_frame;
 	if (m->current_frame < m->frame_begin)
 		m->current_frame = m->frame_begin;
@@ -262,6 +265,7 @@ static void update_motion(struct motion *m, float delta_frame)
 	uint32_t anim_frame = anim_f >= 0.0f ? (uint32_t)anim_f : 0;
 	m->texture_index = (m->mot && anim_frame < m->mot->nr_texture_indices)
 		? m->mot->texture_indices[anim_frame] : 0;
+	return m->current_frame != prev_frame;
 }
 
 static void calc_motion_frame(struct motion *m, int bone, struct mot_frame *out)
@@ -979,10 +983,13 @@ bool RE_build_model(struct RE_plugin *plugin, int elapsed_ms)
 		float delta_frame = inst->fps * elapsed_ms / 1000.0;
 		if (inst->use_mag_speed)
 			delta_frame *= plugin->mag_speed;
-		update_motion(inst->motion, delta_frame);
-		update_motion(inst->next_motion, delta_frame);
+		bool moved = update_motion(inst->motion, delta_frame);
+		moved |= update_motion(inst->next_motion, delta_frame);
+		if (moved)
+			inst->bones_dirty = true;
 
-		if (inst->type == RE_ITYPE_SKINNED)
+		if (inst->type == RE_ITYPE_SKINNED && inst->motion &&
+		    (inst->bones_dirty || !inst->bone_transforms_texture))
 			update_bones(inst);
 		inst->texture_animation_index = inst->motion ? inst->motion->texture_index : 0;
 	}
@@ -2310,10 +2317,12 @@ float RE_particle_get_offset_y(struct particle_object *po)
 
 bool RE_effect_get_frame_range(struct RE_instance *instance, int *begin_frame, int *end_frame)
 {
-	if (!instance || !instance->effect || !instance->motion)
+	if (!instance || (!instance->effect && !instance->s3de_effect) || !instance->motion)
 		return false;
-	*begin_frame = instance->motion->frame_begin;
-	*end_frame = instance->motion->frame_end;
+	if (begin_frame)
+		*begin_frame = instance->motion->frame_begin;
+	if (end_frame)
+		*end_frame = instance->motion->frame_end;
 	return true;
 }
 

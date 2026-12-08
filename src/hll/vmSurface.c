@@ -37,14 +37,22 @@ struct vm_surface *vm_surface_create(int width, int height)
 
 struct vm_surface *vm_surface_get(int no)
 {
-	return id_pool_get(&pool, no);
+	struct vm_surface *sf = id_pool_get(&pool, no);
+	if (sf && no == ID_POOL_HANDLE_BASE) {
+		Texture *t = gfx_main_surface();
+		sf->texture = *t;
+		sf->w = t->w;
+		sf->h = t->h;
+	}
+	return sf;
 }
 
 void vm_surface_delete(int no)
 {
 	struct vm_surface *sf = id_pool_release(&pool, no);
 	if (sf) {
-		gfx_delete_texture(&sf->texture);
+		if (no != ID_POOL_HANDLE_BASE)
+			gfx_delete_texture(&sf->texture);
 		free(sf);
 	}
 }

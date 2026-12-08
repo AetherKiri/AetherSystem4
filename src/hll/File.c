@@ -268,8 +268,9 @@ static int File_Read(struct page **_page)
 		}
 		buf[file_size] = '\0';
 
-		// Check if it's ZLIB compressed
-		if (file_size > 6 && buf[4] == 0x78 && buf[5] == 0x9c) {
+		// Check if it's ZLIB compressed (any standard zlib header: CM=8, CINFO<=7, FCHECK%31==0)
+		if (file_size > 6 && (buf[4] & 0x0f) == 8 && (buf[4] >> 4) <= 7
+				&& (((unsigned)buf[4] << 8) | buf[5]) % 31 == 0) {
 			size_t raw_size = LittleEndian_getDW(buf, 0);
 			uint8_t *raw_buf = xmalloc(raw_size);
 			bool ok = zlib_decompress_exact(raw_buf, raw_size, buf + 4, file_size - 4);

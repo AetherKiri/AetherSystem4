@@ -398,8 +398,49 @@ void variable_set(struct page *page, int varno, enum ain_data_type type, union v
 	page->values[varno] = val;
 }
 
+static inline bool data_type_is_scalar(enum ain_data_type type)
+{
+	switch (type) {
+	case AIN_INT:
+	case AIN_FLOAT:
+	case AIN_BOOL:
+	case AIN_LONG_INT:
+	case AIN_FUNC_TYPE:
+	case AIN_ENUM:
+	case AIN_ENUM2:
+	case AIN_IMAIN_SYSTEM:
+	case AIN_HLL_FUNC:
+	case AIN_VOID:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static inline bool array_page_is_scalar(const struct page *page)
+{
+	if (page->type != ARRAY_PAGE)
+		return false;
+	if (page->a_type == AIN_ARRAY)
+		return data_type_is_scalar(page->array.element_type.data);
+	if (page->array.rank > 1)
+		return false;
+	switch (page->a_type) {
+	case AIN_ARRAY_INT:
+	case AIN_ARRAY_FLOAT:
+	case AIN_ARRAY_BOOL:
+	case AIN_ARRAY_LONG_INT:
+	case AIN_ARRAY_FUNC_TYPE:
+		return true;
+	default:
+		return false;
+	}
+}
+
 void delete_page_vars(struct page *page)
 {
+	if (array_page_is_scalar(page))
+		return;
 	for (int i = page->nr_vars - 1; i >= 0; i--) {
 		page_var_fini(page, i, true);
 	}
@@ -463,6 +504,12 @@ struct page *copy_page(struct page *src)
 	} else if (src->type == LOCAL_PAGE) {
 		dst->local = src->local;
 		heap_ref(src->local.parent_page);
+	}
+
+	if (array_page_is_scalar(src)) {
+		if (src->nr_vars > 0)
+			memcpy(dst->values, src->values, (size_t)src->nr_vars * sizeof(union vm_value));
+		return dst;
 	}
 
 	for (int i = 0; i < src->nr_vars; i++) {
@@ -627,69 +674,154 @@ struct page *alloc_array(int rank, union vm_value *dimensions, enum ain_data_typ
 	return page;
 }
 
-struct page *realloc_array(struct page *src, int rank, union vm_value *dimensions, enum ain_data_type data_type, int struct_type, bool init_structs)
+static struct page *realloc_array_impl(struct page *src, int slot, int rank, union vm_value *dimensions, enum ain_data_type data_type, int struct_type, bool init_structs)
 {
 	if (rank < 1)
 		VM_ERROR("Tried to allocate 0-rank array");
 	if (src && src->type == ARRAY_PAGE && src->a_type == AIN_ARRAY && rank == 1) {
-		int width = ain_type_slot_width(&src->array.element_type);
+		struct ain_type elem_type = src->array.element_type;
+		int width = ain_type_slot_width(&elem_type);
 		int old_count = src->nr_vars / width;
 		int new_count = max(0, dimensions->i);
+		int keep_elems = min(new_count, old_count);
+		int keep = keep_elems * width;
+		int nr_new = new_count - keep_elems;
 		struct page *page = alloc_page(ARRAY_PAGE, AIN_ARRAY, new_count * width);
 		page->array = src->array;
-		int keep = min(new_count, old_count) * width;
 		memcpy(page->values, src->values, keep * sizeof(*page->values));
+		int stack_slots[16];
+		int *new_slots = NULL;
+		if (init_structs && elem_type.data == AIN_STRUCT && nr_new > 0)
+			new_slots = nr_new > 16 ? xmalloc(sizeof(int) * nr_new) : stack_slots;
+		for (int i = keep_elems; i < new_count; i++) {
+			bool alloc_new_struct = (init_structs && elem_type.data == AIN_STRUCT);
+			variable_init_typed(&page->values[i * width], &elem_type, alloc_new_struct, false);
+			if (new_slots) {
+				int s = page->values[i * width].i;
+				new_slots[i - keep_elems] = s;
+				if (page_index_valid(s))
+					heap_ref(s);
+			}
+		}
+		if (slot >= 0)
+			heap_set_page(slot, page);
 		for (int i = src->nr_vars - 1; i >= keep; i--)
 			page_var_fini(src, i, true);
 		free_page(src);
-		for (int i = keep / width; i < new_count; i++) {
-			variable_init_typed(&page->values[i * width], &page->array.element_type, false, init_structs);
+		if (new_slots) {
+			for (int k = 0; k < nr_new; k++) {
+				if (page_index_valid(new_slots[k])) {
+					init_struct(elem_type.struc, new_slots[k]);
+					heap_unref(new_slots[k]);
+				}
+			}
+			if (new_slots != stack_slots)
+				free(new_slots);
 		}
+		return slot >= 0 ? (page_index_valid(slot) ? heap[slot].page : NULL) : page;
+	}
+	if (!src && (!ain || ain->version < 11 || rank > 1) && dimensions->i <= 0) {
+		if (slot >= 0)
+			heap_set_page(slot, NULL);
+		return NULL;
+	}
+	if (!src) {
+		if (slot >= 0)
+			heap_set_page(slot, NULL);
+		struct page *page = alloc_array(rank, dimensions, data_type, struct_type, init_structs);
+		if (slot >= 0)
+			heap_set_page(slot, page);
 		return page;
 	}
-	if (!src && (!ain || ain->version < 11 || rank > 1) && !dimensions->i)
-		return NULL;
-	if (!src)
-		return alloc_array(rank, dimensions, data_type, struct_type, init_structs);
 	if (src->type != ARRAY_PAGE)
 		VM_ERROR("Not an array");
 	if (src->array.rank != rank)
 		VM_ERROR("Attempt to reallocate array with different rank");
-	if (!dimensions->i) {
+	if (dimensions->i <= 0) {
+		if (slot >= 0)
+			heap_set_page(slot, NULL);
 		delete_page_vars(src);
 		free_page(src);
 		return NULL;
 	}
 
-	// if shrinking array, unref orphaned children
+	// If shrinking array, detach orphaned children and commit shrunk page BEFORE running destructors
+	union vm_value orphans_stack[16];
+	union vm_value *orphans = NULL;
+	enum ain_data_type orphan_type = AIN_VOID;
+	int nr_orphans = 0;
 	if (dimensions->i < src->nr_vars) {
-		for (int i = dimensions->i; i < src->nr_vars; i++) {
-			variable_fini(src->values[i], variable_type(src, i, NULL, NULL), true);
-		}
+		nr_orphans = src->nr_vars - dimensions->i;
+		orphan_type = variable_type(src, dimensions->i, NULL, NULL);
+		orphans = nr_orphans > 16 ? xmalloc(sizeof(union vm_value) * nr_orphans) : orphans_stack;
+		memcpy(orphans, &src->values[dimensions->i], sizeof(union vm_value) * nr_orphans);
 	}
 
+	int old_nr_vars = src->nr_vars;
 	src = xrealloc(src, sizeof(struct page) + sizeof(union vm_value) * dimensions->i);
 
 	// if growing array, init new children
 	enum ain_data_type type = array_type(data_type);
-	if (dimensions->i > src->nr_vars) {
-		for (int i = src->nr_vars; i < dimensions->i; i++) {
+	int new_slots_stack[16];
+	int *new_struct_slots = NULL;
+	int nr_new_structs = 0;
+	if (dimensions->i > old_nr_vars) {
+		if (rank == 1 && type == AIN_STRUCT && init_structs) {
+			nr_new_structs = dimensions->i - old_nr_vars;
+			new_struct_slots = nr_new_structs > 16 ? xmalloc(sizeof(int) * nr_new_structs) : new_slots_stack;
+		}
+		for (int i = old_nr_vars; i < dimensions->i; i++) {
 			if (rank == 1) {
-				if (type == AIN_STRUCT && init_structs)
-					create_struct(struct_type, &src->values[i]);
-				else
+				if (type == AIN_STRUCT && init_structs) {
+					int s = alloc_struct(struct_type);
+					src->values[i].i = s;
+					new_struct_slots[i - old_nr_vars] = s;
+					if (page_index_valid(s))
+						heap_ref(s);
+				} else {
 					src->values[i] = variable_initval(type);
+				}
 			} else {
 				struct page *child = alloc_array(rank - 1, dimensions + 1, data_type, struct_type, init_structs);
-				int slot = heap_alloc_slot(VM_PAGE);
-				heap_set_page(slot, child);
-				src->values[i].i = slot;
+				int cslot = heap_alloc_slot(VM_PAGE);
+				heap_set_page(cslot, child);
+				src->values[i].i = cslot;
 			}
 		}
 	}
 
 	src->nr_vars = dimensions->i;
-	return src;
+	if (slot >= 0)
+		heap_set_page(slot, src);
+
+	for (int i = 0; i < nr_orphans; i++) {
+		variable_fini(orphans[i], orphan_type, true);
+	}
+	if (orphans && orphans != orphans_stack)
+		free(orphans);
+
+	for (int i = 0; i < nr_new_structs; i++) {
+		if (page_index_valid(new_struct_slots[i])) {
+			init_struct(struct_type, new_struct_slots[i]);
+			heap_unref(new_struct_slots[i]);
+		}
+	}
+	if (new_struct_slots && new_struct_slots != new_slots_stack)
+		free(new_struct_slots);
+
+	return slot >= 0 ? (page_index_valid(slot) ? heap[slot].page : NULL) : src;
+}
+
+struct page *realloc_array(struct page *src, int rank, union vm_value *dimensions, enum ain_data_type data_type, int struct_type, bool init_structs)
+{
+	return realloc_array_impl(src, -1, rank, dimensions, data_type, struct_type, init_structs);
+}
+
+void realloc_array_in_slot(int slot, int rank, union vm_value *dimensions, enum ain_data_type data_type, int struct_type, bool init_structs)
+{
+	if (!page_index_valid(slot))
+		return;
+	realloc_array_impl(heap[slot].page, slot, rank, dimensions, data_type, struct_type, init_structs);
 }
 
 int array_numof(struct page *page, int rank)
@@ -729,9 +861,15 @@ void array_copy(struct page *dst, int dst_i, struct page *src, int src_i, int n)
 	if (dst->a_type != src->a_type)
 		VM_ERROR("Array types do not match");
 
-	for (int i = 0; i < n; i++) {
-		enum ain_data_type type = array_type(dst->a_type);
-		variable_set(dst, dst_i+i, type, vm_copy(src->values[src_i+i], type));
+	enum ain_data_type type = array_type(dst->a_type);
+	if (dst == src && dst_i > src_i) {
+		for (int i = n - 1; i >= 0; i--) {
+			variable_set(dst, dst_i + i, type, vm_copy(src->values[src_i + i], type));
+		}
+	} else {
+		for (int i = 0; i < n; i++) {
+			variable_set(dst, dst_i + i, type, vm_copy(src->values[src_i + i], type));
+		}
 	}
 }
 
@@ -742,19 +880,25 @@ int array_fill(struct page *dst, int dst_i, int n, union vm_value v)
 	if (dst->type != ARRAY_PAGE)
 		VM_ERROR("Not an array");
 
+	enum ain_data_type type = array_type(dst->a_type);
 	// clamp (dst_i, dst_i+n) to range of array
 	if (dst_i < 0) {
+		if (n <= -dst_i) {
+			variable_fini(v, type, true);
+			return 0;
+		}
 		n += dst_i;
 		dst_i = 0;
 	}
-	if (dst_i >= dst->nr_vars)
+	if (n <= 0 || dst_i >= dst->nr_vars) {
+		variable_fini(v, type, true);
 		return 0;
-	if (dst_i + n >= dst->nr_vars)
+	}
+	if (n > dst->nr_vars - dst_i)
 		n = dst->nr_vars - dst_i;
 
-	enum ain_data_type type = array_type(dst->a_type);
 	for (int i = 0; i < n; i++) {
-		variable_set(dst, dst_i+i, type, vm_copy(v, type));
+		variable_set(dst, dst_i + i, type, vm_copy(v, type));
 	}
 	variable_fini(v, type, true);
 	return n;
@@ -804,7 +948,23 @@ struct page *array_popback(struct page *dst)
 	return dst;
 }
 
-struct page *array_erase(struct page *page, int i, bool *success)
+void array_popback_in_slot(int slot)
+{
+	if (!page_index_valid(slot))
+		return;
+	struct page *dst = heap[slot].page;
+	if (!dst)
+		return;
+	if (dst->type != ARRAY_PAGE)
+		VM_ERROR("Not an array");
+	if (dst->array.rank != 1)
+		VM_ERROR("Tried popping from a multi-dimensional array");
+
+	union vm_value dims[1] = { (union vm_value) { .i = dst->nr_vars - 1 } };
+	realloc_array_in_slot(slot, 1, dims, dst->a_type, dst->array.struct_type, false);
+}
+
+static struct page *array_erase_impl(struct page *page, int slot, int i, bool *success)
 {
 	*success = false;
 	if (!page)
@@ -816,24 +976,44 @@ struct page *array_erase(struct page *page, int i, bool *success)
 	if (!array_index_ok(page, i))
 		return page;
 
+	enum ain_data_type elem_type = variable_type(page, i, NULL, NULL);
+	union vm_value victim = page->values[i];
+
 	// if array will be empty...
 	if (page->nr_vars == 1) {
-		delete_page_vars(page);
+		if (slot >= 0)
+			heap_set_page(slot, NULL);
 		free_page(page);
 		*success = true;
+		variable_fini(victim, elem_type, true);
 		return NULL;
 	}
 
-	// delete variable, shift subsequent variables, then realloc page
-	variable_fini(page->values[i], array_type(page->a_type), true);
+	// detach victim, shift subsequent variables, shrink and commit page BEFORE destructor runs
 	for (int j = i + 1; j < page->nr_vars; j++) {
-		page->values[j-1] = page->values[j];
+		page->values[j - 1] = page->values[j];
 	}
 	page->nr_vars--;
 	page = xrealloc(page, sizeof(struct page) + sizeof(union vm_value) * page->nr_vars);
+	if (slot >= 0)
+		heap_set_page(slot, page);
 
 	*success = true;
+	variable_fini(victim, elem_type, true);
 	return page;
+}
+
+struct page *array_erase(struct page *page, int i, bool *success)
+{
+	return array_erase_impl(page, -1, i, success);
+}
+
+void array_erase_in_slot(int slot, int i, bool *success)
+{
+	*success = false;
+	if (!page_index_valid(slot))
+		return;
+	array_erase_impl(heap[slot].page, slot, i, success);
 }
 
 struct page *array_insert(struct page *page, int i, union vm_value v, enum ain_data_type data_type, int struct_type)
@@ -1188,6 +1368,7 @@ static void delegate_remove_at(struct page *page, int offset)
 		page->delegate.cursor--;
 	if (index < page->delegate.end)
 		page->delegate.end--;
+	vm_delegate_on_remove(page, index);
 	if (environment >= 0) heap_unref(environment);
 }
 

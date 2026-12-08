@@ -12,6 +12,9 @@
 #include "parts.h"
 #include "parts_message_window.h"
 #include "vm.h"
+#include "vm/heap.h"
+#include "vm/page.h"
+#include "xsystem4.h"
 #include "parts_internal.h"
 
 static void set_string(struct string **out, struct string *value)
@@ -151,6 +154,10 @@ void parts_message_window_rebuild_text(struct parts *parts)
 	t->ts.font_size = NULL;
 	t->ruby_ts = ruby_base;
 	t->ruby_ts.font_size = NULL;
+	if (w->use_read_color) {
+		t->ts.color = w->read_color;
+		t->ruby_ts.color = w->read_color;
+	}
 	t->ruby_char_space = ruby_char_space;
 	t->line_space = line_space;
 	struct message_font_frame *fonts = NULL;
@@ -211,6 +218,8 @@ void parts_message_window_rebuild_text(struct parts *parts)
 	free(times);
 	t->ts = base;
 	t->ts.font_size = NULL;
+	t->ruby_ts = ruby_base;
+	t->ruby_ts.font_size = NULL;
 	t->line_space = line_space;
 	parts_text_update_dims(parts, t);
 	if (parts_get_modifier_font_scale() > 100 && w->text_area.h > 0 && t->nr_lines > 1) {
@@ -333,14 +342,84 @@ void PE_SetKeyWaitShow(int no, bool show)
 }
 bool PE_IsKeyWaitShow(int no) { return window(no)->key_show; }
 
+static uint8_t clamp_color_channel(int value)
+{
+	if (value < 0) return 0;
+	if (value > 255) return 255;
+	return (uint8_t)value;
+}
+
+static bool message_window_resolve_read_color(struct parts_message_window *w, SDL_Color *out_color)
+{
+	static bool querying_read_color = false;
+	if (querying_read_color || !ain)
+		return false;
+	bool is_read = (w->message >= 0 && msgskip_get_flag(w->message))
+		|| (w->function && w->function->size > 0
+			&& msgskip_get_adv_flag(w->function->text, w->version, w->step));
+	if (!is_read)
+		return false;
+	int fn = ain_get_function(ain, "message::detail::GetReadMessageTextColor");
+	if (fn < 0 || ain->functions[fn].nr_args != 6
+			|| ain->functions[fn].return_type.data != AIN_VOID
+			|| ain->functions[fn].vars[0].type.data != AIN_REF_INT
+			|| ain->functions[fn].vars[2].type.data != AIN_REF_INT
+			|| ain->functions[fn].vars[4].type.data != AIN_REF_INT)
+		return false;
+
+	SDL_Color base = w->label.text.ts.color;
+	struct page *rgb = alloc_page(ARRAY_PAGE, AIN_ARRAY_INT, 3);
+	rgb->array.rank = 1;
+	rgb->values[0].i = base.r;
+	rgb->values[1].i = base.g;
+	rgb->values[2].i = base.b;
+	int slot = heap_alloc_page(rgb);
+
+	stack_push(slot);
+	stack_push(0);
+	stack_push(slot);
+	stack_push(1);
+	stack_push(slot);
+	stack_push(2);
+
+	querying_read_color = true;
+	vm_call(fn, -1);
+	querying_read_color = false;
+
+	struct page *res = heap_get_page(slot);
+	uint8_t r = res ? clamp_color_channel(res->values[0].i) : base.r;
+	uint8_t g = res ? clamp_color_channel(res->values[1].i) : base.g;
+	uint8_t b = res ? clamp_color_channel(res->values[2].i) : base.b;
+	heap_unref(slot);
+
+	if (r == base.r && g == base.g && b == base.b)
+		return false;
+	*out_color = (SDL_Color){ r, g, b, base.a };
+	return true;
+}
+
 void PE_SetMessageWindowText(int no, struct string *text, int message,
 		struct string *function, int version, int step)
 {
 	struct parts_message_window *w = window(no);
 	w->message = message; w->version = version; w->step = step;
 	set_string(&w->function, function);
+	SDL_Color next_read_color = w->label.text.ts.color;
+	bool next_use_read_color = message_window_resolve_read_color(w, &next_read_color);
+	w = window(no);
+	bool read_color_changed = (next_use_read_color != w->use_read_color)
+		|| (next_use_read_color && (next_read_color.r != w->read_color.r
+			|| next_read_color.g != w->read_color.g
+			|| next_read_color.b != w->read_color.b
+			|| next_read_color.a != w->read_color.a));
+	w->use_read_color = next_use_read_color;
+	w->read_color = next_read_color;
 	// Reassigning identical text preserves an already completed fade.
-	if (!strcmp(w->text->text, text->text)) return;
+	if (!strcmp(w->text->text, text->text)) {
+		if (read_color_changed)
+			parts_message_window_rebuild_text(parts_get(no));
+		return;
+	}
 	set_string(&w->text, text);
 	w->elapsed = 0;
 	w->fixed = false;
@@ -349,6 +428,7 @@ void PE_SetMessageWindowText(int no, struct string *text, int message,
 	if (fn >= 0 && ain->functions[fn].nr_args == 0 && ain->functions[fn].return_type.data == AIN_FLOAT) {
 		vm_call(fn, -1);
 		float rate = stack_pop().f;
+		w = window(no);
 		if (isfinite(rate)) w->speed_rate = min(1000.f, max(0.f, rate));
 	}
 	parts_message_window_rebuild_text(parts_get(no));

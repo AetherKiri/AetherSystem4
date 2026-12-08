@@ -174,46 +174,53 @@ static int vmDrawMsg_Draw(int handle)
 			dm->pos.x += gfx_render_text(&sf->texture, dm->pos.x, dm->pos.y, s, &dm->style.ts, false);
 			if (lb)
 				*lb = '<';
-		} else if (sscanf(s, "<@C%d,%d,%d,%d,%d,%d>%n", &a1, &a2, &a3, &a4, &a5, &a6, &skiplen) == 6) {
+		} else if (sscanf(s, "<@C%d,%d,%d,%d,%d,%d>%n", &a1, &a2, &a3, &a4, &a5, &a6, &skiplen) == 6 && skiplen > 0) {
 			// FIXME: This tag specifies a vertical gradient from (a1, a2, a3)
 			//        to (a4, a5, a6), but we just use the average color.
 			dm->initial_style.ts.color = dm->style.ts.color =
 				COLOR((a1 + a4) / 2, (a2 + a5) / 2, (a3 + a6) / 2, 255);
-		} else if (sscanf(s, "<C%d,%d,%d>%n", &a1, &a2, &a3, &skiplen) == 3) {
+		} else if (sscanf(s, "<C%d,%d,%d,%d,%d,%d>%n", &a1, &a2, &a3, &a4, &a5, &a6, &skiplen) == 6 && skiplen > 0) {
+			// FIXME: This tag specifies a vertical gradient from (a1, a2, a3)
+			//        to (a4, a5, a6), but we just use the average color.
+			dm->style.ts.color = COLOR((a1 + a4) / 2, (a2 + a5) / 2, (a3 + a6) / 2, 255);
+		} else if (sscanf(s, "<C%d,%d,%d>%n", &a1, &a2, &a3, &skiplen) == 3 && skiplen > 0) {
 			dm->style.ts.color = COLOR(a1, a2, a3, 255);
-		} else if (sscanf(s, "<@C%d,%d,%d>%n", &a1, &a2, &a3, &skiplen) == 3) {
+		} else if (sscanf(s, "<@C%d,%d,%d>%n", &a1, &a2, &a3, &skiplen) == 3 && skiplen > 0) {
 			dm->initial_style.ts.color = dm->style.ts.color = COLOR(a1, a2, a3, 255);
 		} else if (!strncmp(s, "</C>", 4)) {
 			skiplen = 4;
 			dm->style.ts.color = dm->initial_style.ts.color;
-		} else if (sscanf(s, "<B%d>%n", &a1, &skiplen) == 1) {
+		} else if (sscanf(s, "<B%d>%n", &a1, &skiplen) == 1 && skiplen > 0) {
 			dm->style.ts.weight = a1 ? FW_HEAVY : FW_BOLD;
-		} else if (sscanf(s, "<F%d>%n", &a1, &skiplen) == 1) {
+		} else if (sscanf(s, "<F%d>%n", &a1, &skiplen) == 1 && skiplen > 0) {
 			dm->style.ts.font_size = NULL;
 			dm->style.ts.face = a1 ? FONT_MINCHO : FONT_GOTHIC;
-		} else if (sscanf(s, "<E%d>%n", &a1, &skiplen) == 1) {
+		} else if (sscanf(s, "<E%d>%n", &a1, &skiplen) == 1 && skiplen > 0) {
 			dm->style.bold = a1;
-		} else if (sscanf(s, "<@E%d>%n", &a1, &skiplen) == 1) {
+		} else if (sscanf(s, "<@E%d>%n", &a1, &skiplen) == 1 && skiplen > 0) {
 			dm->initial_style.bold = dm->style.bold = a1;
-		} else if (sscanf(s, "<EC%d,%d,%d>%n", &a1, &a2, &a3, &skiplen) == 3) {
+		} else if (sscanf(s, "<EC%d,%d,%d>%n", &a1, &a2, &a3, &skiplen) == 3 && skiplen > 0) {
 			dm->style.bold_color = COLOR(a1, a2, a3, 255);
-		} else if (sscanf(s, "<@EC%d,%d,%d>%n", &a1, &a2, &a3, &skiplen) == 3) {
+		} else if (sscanf(s, "<@EC%d,%d,%d>%n", &a1, &a2, &a3, &skiplen) == 3 && skiplen > 0) {
 			dm->initial_style.bold_color = dm->style.bold_color = COLOR(a1, a2, a3, 255);
-		} else if (sscanf(s, "<K%d>%n", &a1, &skiplen) == 1) {
+		} else if (sscanf(s, "<K%d>%n", &a1, &skiplen) == 1 && skiplen > 0) {
 			dm->style.drop_shadow = a1;
-		} else if (sscanf(s, "<@K%d>%n", &a1, &skiplen) == 1) {
+		} else if (sscanf(s, "<@K%d>%n", &a1, &skiplen) == 1 && skiplen > 0) {
 			dm->initial_style.drop_shadow = dm->style.drop_shadow = a1;
-		} else if (sscanf(s, "<KC%d,%d,%d>%n", &a1, &a2, &a3, &skiplen) == 3) {
+		} else if (sscanf(s, "<KC%d,%d,%d>%n", &a1, &a2, &a3, &skiplen) == 3 && skiplen > 0) {
 			dm->style.drop_shadow_color = COLOR(a1, a2, a3, 255);
-		} else if (sscanf(s, "<@KC%d,%d,%d>%n", &a1, &a2, &a3, &skiplen) == 3) {
+		} else if (sscanf(s, "<@KC%d,%d,%d>%n", &a1, &a2, &a3, &skiplen) == 3 && skiplen > 0) {
 			dm->initial_style.drop_shadow_color = dm->style.drop_shadow_color = COLOR(a1, a2, a3, 255);
-		} else if (sscanf(s, "<S%d>%n", &a1, &skiplen) == 1) {
+		} else if (sscanf(s, "<S%d>%n", &a1, &skiplen) == 1 && skiplen > 0) {
+			dm->style.ts.font_size = NULL;
 			dm->style.ts.size = a1;
-		} else if (sscanf(s, "<@S%d>%n", &a1, &skiplen) == 1) {
+		} else if (sscanf(s, "<@S%d>%n", &a1, &skiplen) == 1 && skiplen > 0) {
+			dm->initial_style.ts.font_size = NULL;
+			dm->style.ts.font_size = NULL;
 			dm->initial_style.ts.size = dm->style.ts.size = a1;
-		} else if (sscanf(s, "<P%d,%d>%n", &a1, &a2, &skiplen) == 2) {
+		} else if (sscanf(s, "<P%d,%d>%n", &a1, &a2, &skiplen) == 2 && skiplen > 0) {
 			dm->pos = POINT(a1, a2);
-		} else if (sscanf(s, "<@P%d,%d>%n", &a1, &a2, &skiplen) == 2) {
+		} else if (sscanf(s, "<@P%d,%d>%n", &a1, &a2, &skiplen) == 2 && skiplen > 0) {
 			dm->initial_pos = dm->pos = POINT(a1, a2);
 		} else if (!strncmp(s, "<WCR>", 5)) {
 			skiplen = 5;
@@ -236,13 +243,16 @@ static int vmDrawMsg_Draw(int handle)
 		} else {
 			char *rb = strchr(s, '>');
 			if (rb) {
-				WARNING("Unknown command %.*s", ++rb - s, s);
+				rb++;
+				WARNING("Unknown command %.*s", (int)(rb - s), s);
 				skiplen = rb - s;
 			} else {
 				WARNING("Unfinished command in message '%s'", dm->text->text);
 				break;
 			}
 		}
+		if (skiplen <= 0)
+			break;
 		s += skiplen;
 	}
 	string_clear_ref(&dm->text);

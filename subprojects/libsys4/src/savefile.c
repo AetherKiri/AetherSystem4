@@ -322,13 +322,21 @@ static bool gsave_validate_value(int32_t val, enum ain_data_type type, struct gs
 	case AIN_ENUM2:
 	case AIN_REF_TYPE:
 		return true;
+	case AIN_WRAP:
+	case AIN_OPTION:
+	case AIN_REF_OPTION:
+	case AIN_IFACE:
+		return gs->version >= 9;
 	case AIN_STRING:
-		return (0 <= val && val < gs->nr_strings) || val == GSAVE7_EMPTY_STRING;
+		return (0 <= val && val < gs->nr_strings) || val == GSAVE7_EMPTY_STRING
+			|| (gs->version >= 9 && val == -1);
 	case AIN_STRUCT:
-		return 0 <= val && val < gs->nr_records;
+		return (0 <= val && val < gs->nr_records)
+			|| (gs->version >= 9 && val == -1);
 	case AIN_ARRAY_TYPE:
 	case AIN_ARRAY:
-		return 0 <= val && val < gs->nr_arrays;
+		return (0 <= val && val < gs->nr_arrays)
+			|| (gs->version >= 9 && val == -1);
 	default:
 		return false;
 	}
@@ -343,7 +351,7 @@ enum savefile_error gsave_parse(uint8_t *buf, size_t len, struct gsave *gs)
 	    !sf_read_i32(&r, &gs->uk1) ||
 	    !sf_read_i32(&r, &gs->version))
 		return SAVEFILE_INVALID;
-	if (gs->version != 4 && gs->version != 5 && gs->version != 7 && gs->version != 8)
+	if (gs->version != 4 && gs->version != 5 && gs->version != 7 && gs->version != 8 && gs->version != 9)
 		return SAVEFILE_UNSUPPORTED_FORMAT;
 	if (!sf_read_i32(&r, &gs->uk2) ||
 	    !sf_read_i32(&r, &gs->nr_ain_globals) ||
@@ -446,17 +454,31 @@ enum savefile_error gsave_parse(uint8_t *buf, size_t len, struct gsave *gs)
 	gs->globals = xcalloc(gs->nr_globals, sizeof(struct gsave_global));
 	for (struct gsave_global *g = gs->globals; g < gs->globals + gs->nr_globals; g++) {
 		int32_t gtype;
-		if (!sf_read_i32(&r, &gtype) ||
-		    !sf_read_i32(&r, &g->value) ||
-		    !sf_read_cstr(&r, &g->name))
-			return SAVEFILE_INVALID;
+		if (gs->version >= 9) {
+			if (!sf_read_i32(&r, &gtype) ||
+			    !sf_read_i32(&r, &g->sub_type) ||
+			    !sf_read_i32(&r, &g->value) ||
+			    !sf_read_i32(&r, &g->value2) ||
+			    !sf_read_cstr(&r, &g->name))
+				return SAVEFILE_INVALID;
+		} else {
+			if (!sf_read_i32(&r, &gtype) ||
+			    !sf_read_i32(&r, &g->value) ||
+			    !sf_read_cstr(&r, &g->name))
+				return SAVEFILE_INVALID;
+		}
 		g->type = gtype;
 		if (gs->version <= 5) {
 			if (!sf_read_i32(&r, &g->unknown))
 				return SAVEFILE_INVALID;
 		}
-		if (!gsave_validate_value(g->value, g->type, gs))
+		if (gs->version >= 9 && g->type == AIN_OPTION) {
+			if (g->sub_type == AIN_OPTION ||
+			    !gsave_validate_value(g->value2 != 0 ? -1 : g->value, (enum ain_data_type)g->sub_type, gs))
+				return SAVEFILE_INVALID;
+		} else if (!gsave_validate_value(g->value, g->type, gs)) {
 			return SAVEFILE_INVALID;
+		}
 	}
 
 	// strings
@@ -575,7 +597,11 @@ enum savefile_error gsave_parse(uint8_t *buf, size_t len, struct gsave *gs)
 			sd->fields = xcalloc(sd->nr_fields, sizeof(struct gsave_field_def));
 			for (struct gsave_field_def *fd = sd->fields; fd < sd->fields + sd->nr_fields; fd++) {
 				int32_t ftype;
-				if (!sf_read_i32(&r, &ftype) || !sf_read_cstr(&r, &fd->name))
+				if (!sf_read_i32(&r, &ftype))
+					return SAVEFILE_INVALID;
+				if (gs->version >= 9 && !sf_read_i32(&r, &fd->sub_type))
+					return SAVEFILE_INVALID;
+				if (!sf_read_cstr(&r, &fd->name))
 					return SAVEFILE_INVALID;
 				fd->type = ftype;
 			}
@@ -653,7 +679,11 @@ enum savefile_error gsave_write(struct gsave *gs, FILE *out, bool encrypt, int c
 	buffer_write_int32_at(&w, globals_offset_loc, w.index);
 	for (struct gsave_global *g = gs->globals; g < gs->globals + gs->nr_globals; g++) {
 		buffer_write_int32(&w, g->type);
+		if (gs->version >= 9)
+			buffer_write_int32(&w, g->sub_type);
 		buffer_write_int32(&w, g->value);
+		if (gs->version >= 9)
+			buffer_write_int32(&w, g->value2);
 		buffer_write_cstringz(&w, g->name);
 		if (gs->version <= 5)
 			buffer_write_int32(&w, g->unknown);
@@ -702,6 +732,8 @@ enum savefile_error gsave_write(struct gsave *gs, FILE *out, bool encrypt, int c
 			buffer_write_int32(&w, sd->nr_fields);
 			for (struct gsave_field_def *fd = sd->fields; fd < sd->fields + sd->nr_fields; fd++) {
 				buffer_write_int32(&w, fd->type);
+				if (gs->version >= 9)
+					buffer_write_int32(&w, fd->sub_type);
 				buffer_write_cstringz(&w, fd->name);
 			}
 		}
@@ -877,6 +909,7 @@ void rsave_free(struct rsave *rs)
 			free(rs->return_records[i].caller_func);
 		free(rs->return_records);
 	}
+	free(rs->uk4_pairs);
 	if (rs->heap) {
 		for (int i = 0; i < rs->nr_heap_objs; i++) {
 			enum rsave_heap_tag *tag = rs->heap[i];
@@ -1057,7 +1090,7 @@ static struct rsave_heap_frame *parse_heap_frame(struct buffer *r, int32_t versi
 		if (!parse_int_array(r, &f.nr_types, &f.types))
 			goto err;
 	}
-	if (tag == RSAVE_LOCALS && version >= 9) {
+	if (tag == RSAVE_LOCALS && version >= 8) {
 		if (!sf_read_i32(r, &f.struct_ptr))
 			goto err;
 	}
@@ -1102,10 +1135,17 @@ static struct rsave_heap_string *parse_heap_string(struct buffer *r, int32_t ver
 	}
 	if (s.uk != 0 && s.uk != 1)
 		return NULL;
-	if (!sf_read_i32(r, &s.len) || s.len < 1 || (size_t)s.len > buffer_remaining(r))
+	if (!sf_read_i32(r, &s.len) || s.len < 0 || (version < 14 && s.len < 1) ||
+	    (size_t)s.len > buffer_remaining(r))
 		return NULL;
-	struct rsave_heap_string *obj = xmalloc(sizeof(struct rsave_heap_string) + (size_t)s.len);
+	int32_t alloc_len = s.len > 0 ? s.len : 1;
+	struct rsave_heap_string *obj = xmalloc(sizeof(struct rsave_heap_string) + (size_t)alloc_len);
 	*obj = s;
+	obj->len = alloc_len;
+	if (s.len == 0) {
+		obj->text[0] = '\0';
+		return obj;
+	}
 	if (!sf_read_bytes(r, obj->text, (size_t)s.len)) {
 		free(obj);
 		return NULL;
@@ -1116,8 +1156,160 @@ static struct rsave_heap_string *parse_heap_string(struct buffer *r, int32_t ver
 	return obj;
 }
 
-static struct rsave_heap_array *parse_heap_array(struct buffer *r, int32_t version)
+struct native_v14_ctype {
+	int32_t data;
+	int32_t nr_subtypes;
+	struct native_v14_ctype *subtypes;
+	char *sym;
+};
+
+static void native_v14_ctype_free(struct native_v14_ctype *ct)
 {
+	if (!ct)
+		return;
+	for (int32_t i = 0; i < ct->nr_subtypes; i++)
+		native_v14_ctype_free(&ct->subtypes[i]);
+	free(ct->subtypes);
+	free(ct->sym);
+	memset(ct, 0, sizeof(*ct));
+}
+
+static bool parse_native_v14_ctype(struct buffer *r, struct native_v14_ctype *out, int depth)
+{
+	memset(out, 0, sizeof(*out));
+	if (depth > 16)
+		return false;
+	int32_t dtype, nr_subtypes;
+	if (!sf_read_i32(r, &dtype) || !sf_read_i32(r, &nr_subtypes))
+		return false;
+	if (nr_subtypes < 0 || nr_subtypes > 16)
+		return false;
+	out->data = dtype;
+	out->nr_subtypes = nr_subtypes;
+	if (nr_subtypes > 0) {
+		out->subtypes = xcalloc((size_t)nr_subtypes, sizeof(*out->subtypes));
+		for (int32_t i = 0; i < nr_subtypes; i++) {
+			if (!parse_native_v14_ctype(r, &out->subtypes[i], depth + 1)) {
+				native_v14_ctype_free(out);
+				return false;
+			}
+		}
+	}
+
+	/* Matches dohnadohna.exe CType::Load (0x652ea0) symbol-reading rules exactly */
+	int32_t leaf = dtype;
+	const struct native_v14_ctype *cur = out;
+	while (leaf == AIN_WRAP && cur->nr_subtypes > 0) {
+		cur = &cur->subtypes[0];
+		leaf = cur->data;
+	}
+	bool need_sym = false;
+	if (dtype == AIN_STRUCT || dtype == AIN_REF_STRUCT ||
+	    dtype == AIN_IFACE || dtype == AIN_IFACE_WRAP ||
+	    dtype == AIN_DELEGATE || dtype == AIN_REF_DELEGATE ||
+	    dtype == AIN_ENUM || dtype == AIN_REF_ENUM) {
+		need_sym = true;
+	} else if (dtype == AIN_WRAP) {
+		if (leaf == AIN_STRUCT || leaf == AIN_REF_STRUCT ||
+		    leaf == AIN_IFACE || leaf == AIN_IFACE_WRAP ||
+		    leaf == AIN_ENUM || leaf == AIN_REF_ENUM) {
+			need_sym = true;
+		}
+	}
+	if (need_sym && !sf_read_cstr(r, &out->sym)) {
+		native_v14_ctype_free(out);
+		return false;
+	}
+	return true;
+}
+
+static void encode_native_ctype_node(struct buffer *w, const struct native_v14_ctype *ct)
+{
+	const char *sym = ct->sym ? ct->sym : "";
+	size_t sym_len = strlen(sym);
+	char hdr[64];
+	int n = snprintf(hdr, sizeof(hdr), "%d:%zu:", ct->data, sym_len);
+	buffer_write_bytes(w, (const uint8_t *)hdr, (size_t)n);
+	if (sym_len > 0)
+		buffer_write_bytes(w, (const uint8_t *)sym, sym_len);
+	if (ct->nr_subtypes > 0) {
+		buffer_write_bytes(w, (const uint8_t *)":1:", 3);
+		encode_native_ctype_node(w, &ct->subtypes[0]);
+	} else {
+		buffer_write_bytes(w, (const uint8_t *)":0", 2);
+	}
+}
+
+static char *encode_native_ctype_x4t(const struct native_v14_ctype *ct)
+{
+	struct buffer w;
+	buffer_init(&w, NULL, 0);
+	buffer_write_bytes(&w, (const uint8_t *)"@x4t:", 5);
+	encode_native_ctype_node(&w, ct);
+	buffer_write_int8(&w, 0);
+	return (char *)w.buf;
+}
+
+static struct rsave_heap_array *parse_heap_array_native_v14(struct buffer *r)
+{
+	struct rsave_heap_array a = { .tag = RSAVE_ARRAY };
+	struct native_v14_ctype ct = {0};
+	if (!sf_read_i32(r, &a.ref))
+		goto err;
+	if (!parse_native_v14_ctype(r, &ct, 0))
+		goto err;
+
+	/* Convert CType element_type into rsave_heap_array fields */
+	const struct native_v14_ctype *cur = &ct;
+	int32_t rank_minus_1 = 0;
+	while (cur->data == AIN_ARRAY && cur->nr_subtypes == 1) {
+		rank_minus_1++;
+		cur = &cur->subtypes[0];
+	}
+	if (ct.nr_subtypes > 0 && !(ct.data == AIN_ARRAY && cur->nr_subtypes == 0)) {
+		/* Complex element type (e.g. AIN_WRAP / AIN_OPTION / nested): encode via @x4t */
+		a.rank_minus_1 = 0;
+		a.root_rank = 1;
+		a.data_type = ct.data;
+		a.struct_type.name = encode_native_ctype_x4t(&ct);
+	} else {
+		a.rank_minus_1 = rank_minus_1;
+		a.root_rank = rank_minus_1 + 1;
+		a.data_type = cur->data;
+		a.struct_type.name = xstrdup(cur->sym ? cur->sym : "");
+	}
+	native_v14_ctype_free(&ct);
+
+	if (!sf_read_i32(r, &a.is_not_empty))
+		goto err;
+	if (a.is_not_empty != 0 && a.is_not_empty != 1)
+		goto err;
+
+	int32_t slots_size;
+	if (!sf_read_i32(r, &slots_size) ||
+	    slots_size < 0 || (size_t)slots_size > buffer_remaining(r) || slots_size % sizeof(int32_t) != 0)
+		goto err;
+	a.nr_slots = slots_size / sizeof(int32_t);
+	struct rsave_heap_array *obj = xmalloc(sizeof(struct rsave_heap_array) + (size_t)slots_size);
+	*obj = a;
+	for (int i = 0; i < a.nr_slots; i++) {
+		if (!sf_read_i32(r, &obj->slots[i])) {
+			rsave_free_array(obj);
+			return NULL;
+		}
+	}
+	return obj;
+
+err:
+	native_v14_ctype_free(&ct);
+	free(a.struct_type.name);
+	return NULL;
+}
+
+static struct rsave_heap_array *parse_heap_array(struct buffer *r, int32_t version, bool native_v14)
+{
+	if (version == 14 && native_v14)
+		return parse_heap_array_native_v14(r);
 	struct rsave_heap_array a = { .tag = RSAVE_ARRAY };
 	int32_t data_type;
 	if (!sf_read_i32(r, &a.ref))
@@ -1161,7 +1353,7 @@ err:
 	return NULL;
 }
 
-static struct rsave_heap_struct *parse_heap_struct(struct buffer *r, int32_t version)
+static struct rsave_heap_struct *parse_heap_struct(struct buffer *r, int32_t version, bool native_v14)
 {
 	struct rsave_heap_struct s = { .tag = RSAVE_STRUCT };
 	if (!sf_read_i32(r, &s.ref))
@@ -1196,6 +1388,14 @@ static struct rsave_heap_struct *parse_heap_struct(struct buffer *r, int32_t ver
 	*obj = s;
 	for (int i = 0; i < s.nr_slots; i++) {
 		if (!sf_read_i32(r, &obj->slots[i])) {
+			rsave_free_struct(obj);
+			return NULL;
+		}
+	}
+	if (version == 14 && native_v14) {
+		/* Native System 4.3 (dohnadohna.exe 0x681608) writes trailing bool i32 */
+		int32_t trailing_bool;
+		if (!sf_read_i32(r, &trailing_bool) || (trailing_bool != 0 && trailing_bool != 1)) {
 			rsave_free_struct(obj);
 			return NULL;
 		}
@@ -1256,6 +1456,82 @@ static struct rsave_heap_delegate *parse_heap_delegate(struct buffer *r, int32_t
 	return obj;
 }
 
+static void rsave_free_heap(struct rsave *rs)
+{
+	if (!rs->heap)
+		return;
+	for (int i = 0; i < rs->nr_heap_objs; i++) {
+		if (!rs->heap[i])
+			continue;
+		enum rsave_heap_tag *tag = rs->heap[i];
+		switch (*tag) {
+		case RSAVE_GLOBALS:
+		case RSAVE_LOCALS:
+			rsave_free_frame(rs->heap[i]);
+			break;
+		case RSAVE_STRING:
+			free(rs->heap[i]);
+			break;
+		case RSAVE_ARRAY:
+			rsave_free_array(rs->heap[i]);
+			break;
+		case RSAVE_STRUCT:
+			rsave_free_struct(rs->heap[i]);
+			break;
+		case RSAVE_DELEGATE:
+			rsave_free_delegate(rs->heap[i]);
+			break;
+		case RSAVE_NULL:
+			break;
+		}
+	}
+	free(rs->heap);
+	rs->heap = NULL;
+	rs->nr_heap_objs = 0;
+}
+
+static bool parse_rsave_heap_section(struct buffer *r, struct rsave *rs, bool native_v14)
+{
+	int32_t nr_heap_objs;
+	if (!sf_read_i32(r, &nr_heap_objs) || nr_heap_objs < 0 ||
+	    (size_t)nr_heap_objs > buffer_remaining(r) / 4)
+		return false;
+	rs->nr_heap_objs = nr_heap_objs;
+	rs->heap = xcalloc(rs->nr_heap_objs, sizeof(void*));
+	for (int i = 0; i < rs->nr_heap_objs; i++) {
+		int32_t tag_val;
+		if (!sf_read_i32(r, &tag_val))
+			return false;
+		enum rsave_heap_tag tag = tag_val;
+		switch (tag) {
+		case RSAVE_GLOBALS:
+		case RSAVE_LOCALS:
+			rs->heap[i] = parse_heap_frame(r, rs->version, tag);
+			break;
+		case RSAVE_STRING:
+			rs->heap[i] = parse_heap_string(r, rs->version);
+			break;
+		case RSAVE_ARRAY:
+			rs->heap[i] = parse_heap_array(r, rs->version, native_v14);
+			break;
+		case RSAVE_STRUCT:
+			rs->heap[i] = parse_heap_struct(r, rs->version, native_v14);
+			break;
+		case RSAVE_DELEGATE:
+			rs->heap[i] = parse_heap_delegate(r, rs->version);
+			break;
+		case RSAVE_NULL:
+			rs->heap[i] = rsave_null;
+			break;
+		default:
+			return false;
+		}
+		if (!rs->heap[i])
+			return false;
+	}
+	return true;
+}
+
 enum savefile_error rsave_parse(uint8_t *buf, size_t len, enum rsave_read_mode mode, struct rsave *rs)
 {
 	struct buffer r;
@@ -1267,7 +1543,8 @@ enum savefile_error rsave_parse(uint8_t *buf, size_t len, enum rsave_read_mode m
 
 	if (!sf_read_i32(&r, &rs->version))
 		return SAVEFILE_INVALID;
-	if (rs->version != 4 && rs->version != 6 && rs->version != 7 && rs->version != 9 && rs->version != 14)
+	if (rs->version != 4 && rs->version != 5 && rs->version != 6 &&
+	    rs->version != 7 && rs->version != 8 && rs->version != 9 && rs->version != 14)
 		return SAVEFILE_UNSUPPORTED_FORMAT;
 	if (!sf_read_cstr(&r, &rs->key))
 		return SAVEFILE_INVALID;
@@ -1312,51 +1589,37 @@ enum savefile_error rsave_parse(uint8_t *buf, size_t len, enum rsave_read_mode m
 	if (rs->version < 14) {
 		if (!sf_read_i32(&r, &rs->uk3) || !sf_read_i32(&r, &rs->uk4))
 			return SAVEFILE_INVALID;
+		if (rs->uk4 < 0 || (size_t)rs->uk4 > buffer_remaining(&r) / 8)
+			return SAVEFILE_INVALID;
+		if (rs->uk4 > 0) {
+			size_t n_uk4 = (size_t)rs->uk4 * 2;
+			rs->uk4_pairs = xcalloc(n_uk4, sizeof(int32_t));
+			for (size_t i = 0; i < n_uk4; i++) {
+				if (!sf_read_i32(&r, &rs->uk4_pairs[i]))
+					return SAVEFILE_INVALID;
+			}
+		}
 	}
 	if (rs->version >= 9 && rs->version < 14) {
 		if (!sf_read_i32(&r, &rs->next_seq))
 			return SAVEFILE_INVALID;
 	}
-	if (rs->uk2 || rs->uk3 || rs->uk4)
+	if (rs->uk2 || rs->uk3)
 		return SAVEFILE_INVALID;
 
-	int32_t nr_heap_objs;
-	if (!sf_read_i32(&r, &nr_heap_objs) || nr_heap_objs < 0 ||
-	    (size_t)nr_heap_objs > buffer_remaining(&r) / 4)
-		return SAVEFILE_INVALID;
-	rs->nr_heap_objs = nr_heap_objs;
-	rs->heap = xcalloc(rs->nr_heap_objs, sizeof(void*));
-	for (int i = 0; i < rs->nr_heap_objs; i++) {
-		int32_t tag_val;
-		if (!sf_read_i32(&r, &tag_val))
+	if (rs->version == 14) {
+		size_t heap_start = r.index;
+		if (parse_rsave_heap_section(&r, rs, true) && buffer_remaining(&r) == 0)
+			return SAVEFILE_SUCCESS;
+		rsave_free_heap(rs);
+		r.index = heap_start;
+		if (!parse_rsave_heap_section(&r, rs, false) || buffer_remaining(&r) != 0)
 			return SAVEFILE_INVALID;
-		enum rsave_heap_tag tag = tag_val;
-		switch (tag) {
-		case RSAVE_GLOBALS:
-		case RSAVE_LOCALS:
-			rs->heap[i] = parse_heap_frame(&r, rs->version, tag);
-			break;
-		case RSAVE_STRING:
-			rs->heap[i] = parse_heap_string(&r, rs->version);
-			break;
-		case RSAVE_ARRAY:
-			rs->heap[i] = parse_heap_array(&r, rs->version);
-			break;
-		case RSAVE_STRUCT:
-			rs->heap[i] = parse_heap_struct(&r, rs->version);
-			break;
-		case RSAVE_DELEGATE:
-			rs->heap[i] = parse_heap_delegate(&r, rs->version);
-			break;
-		case RSAVE_NULL:
-			rs->heap[i] = rsave_null;
-			break;
-		default:
-			return SAVEFILE_INVALID;
-		}
-		if (!rs->heap[i])
-			return SAVEFILE_INVALID;
+		return SAVEFILE_SUCCESS;
 	}
+
+	if (!parse_rsave_heap_section(&r, rs, false))
+		return SAVEFILE_INVALID;
 
 	if (rs->version >= 6 && rs->version < 14) {
 		if (!parse_string_array(&r, &rs->nr_func_names, &rs->func_names))
@@ -1399,7 +1662,7 @@ static void write_heap_frame(struct buffer *w, enum rsave_heap_tag tag, int32_t 
 		for (int i = 0; i < f->nr_types; i++)
 			buffer_write_int32(w, f->types[i]);
 	}
-	if (tag == RSAVE_LOCALS && version >= 9)
+	if (tag == RSAVE_LOCALS && version >= 8)
 		buffer_write_int32(w, f->struct_ptr);
 	if (tag == RSAVE_LOCALS && version == 14)
 		buffer_write_int32(w, f->parent_ptr);
@@ -1527,7 +1790,14 @@ enum savefile_error rsave_write(struct rsave *rs, FILE *out, bool encrypt, int c
 		buffer_write_int32(&w, rs->uk2);
 		if (rs->version < 14) {
 			buffer_write_int32(&w, rs->uk3);
-			buffer_write_int32(&w, rs->uk4);
+			if (rs->uk4 > 0 && rs->uk4_pairs) {
+				buffer_write_int32(&w, rs->uk4);
+				size_t n_uk4 = (size_t)rs->uk4 * 2;
+				for (size_t i = 0; i < n_uk4; i++)
+					buffer_write_int32(&w, rs->uk4_pairs[i]);
+			} else {
+				buffer_write_int32(&w, 0);
+			}
 		}
 		if (rs->version >= 9 && rs->version < 14)
 			buffer_write_int32(&w, rs->next_seq);

@@ -30,6 +30,13 @@ enum resume_save_format {
 	SAVE_FORMAT_RSM,
 };
 
+enum text_encoding_override {
+	TEXT_ENCODING_AUTO = 0,
+	TEXT_ENCODING_SJIS = 1,
+	TEXT_ENCODING_GBK = 2,
+	TEXT_ENCODING_UTF8 = 3,
+};
+
 struct config {
 	char *game_name;
 	char *boot_name;
@@ -60,6 +67,7 @@ struct config {
 	bool manual_text_x_scale;
 	bool proportional_text;
 	enum resume_save_format save_format;
+	enum text_encoding_override text_encoding;
 	int msgskip_delay;
 };
 
@@ -93,6 +101,9 @@ void savedir_cache_invalidate(void);
 void savedir_begin_memory_session(void);
 void savedir_cleanup_memory_saves(void);
 int savedir_memory_find(const char *pattern, int *count, char **match_out);
+#ifdef __SWITCH__
+bool switch_is_applet_mode(void);
+#endif
 
 static inline bool savedir_is_memory_save_path(const char *path)
 {
@@ -174,5 +185,7 @@ extern bool game_sanbiki;
 extern bool game_haniwapetit;
 
 bool sys_is_sdl_main_thread(void);
+bool msgskip_get_flag(int msgnum);
+bool msgskip_get_adv_flag(const char *adv_name, int version, int step);
 
 #endif /* XSYSTEM4_H */

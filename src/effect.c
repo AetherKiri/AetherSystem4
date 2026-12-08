@@ -88,6 +88,7 @@ struct effect_shader {
 };
 
 struct effect_data {
+	Texture *dst;
 	Texture *old;
 	Texture *new;
 	float progress;
@@ -110,7 +111,7 @@ static void prepare_effect_shader(struct gfx_render_job *job, void *data)
 	glBindTexture(GL_TEXTURE_2D, d->old->handle);
 	glUniform1i(s->old, 1);
 
-	glUniform2f(s->resolution, config.view_width, config.view_height);
+	glUniform2f(s->resolution, d->dst->w, d->dst->h);
 	glUniform1f(s->progress, d->progress);
 }
 
@@ -132,9 +133,9 @@ static void render_effect_shader(struct effect_shader *shader, Texture *dst, Tex
 		return;
 	if (!shader->s.program)
 		load_effect_shader(shader);
-	struct effect_data data = { .old = old, .new = new, .progress = progress };
-	mat4 world_transform = WORLD_TRANSFORM(new->w, new->h, 0, 0);
-	mat4 wv_transform = WV_TRANSFORM(config.view_width, config.view_height);
+	struct effect_data data = { .dst = dst, .old = old, .new = new, .progress = progress };
+	mat4 world_transform = WORLD_TRANSFORM(dst->w, dst->h, 0, 0);
+	mat4 wv_transform = WV_TRANSFORM(dst->w, dst->h);
 	struct gfx_render_job job = {
 		.shader = &shader->s,
 		.shape = GFX_RECTANGLE,
@@ -410,10 +411,7 @@ int effect_update(float rate)
 	if (effect_functions[effect.type]) {
 		effect_functions[effect.type](&effect.view, &effect.old, gfx_main_surface(), rate);
 	} else {
-		Texture new;
-		gfx_copy_main_surface(&new);
-		render_effect_shader(effect_shaders[effect.type], &effect.view, &effect.old, &new, rate);
-		gfx_delete_texture(&new);
+		render_effect_shader(effect_shaders[effect.type], &effect.view, &effect.old, gfx_main_surface(), rate);
 	}
 
 	gfx_swap();

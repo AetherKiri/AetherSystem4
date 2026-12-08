@@ -96,6 +96,7 @@ static int message_type_v12(int type)
 	case PARTS_MSG_DROP_LEAVE: return 14;
 	case PARTS_MSG_KEY_TRIGGER: return 15;
 	case PARTS_MSG_KEY_DOWN: return 16;
+	case PARTS_MSG_KEY_PRESS: return 17;
 	case PARTS_MSG_KEY_UP: return 18;
 	case PARTS_MSG_FOCUS_IN: return 19;
 	case PARTS_MSG_FOCUS_OUT: return 20;

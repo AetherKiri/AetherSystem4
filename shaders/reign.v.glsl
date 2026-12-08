@@ -16,6 +16,7 @@
 
 const float PI = 3.14159265358979323846;
 
+#define DIFFUSE_LIGHT_MAP 2
 #define FOG_LIGHT_SCATTERING 2
 
 #define ENABLE_SPECULAR (ENGINE == REIGN_ENGINE || ENGINE == SEAL_ENGINE)
@@ -85,6 +86,9 @@ vec3 safe_normalize(vec3 v, vec3 fallback) {
 }
 
 uniform bool use_normal_map;
+uniform int diffuse_type;
+uniform bool use_vertex_color;
+uniform bool use_blend_texture;
 
 uniform vec3 camera_pos;
 uniform mat4 shadow_transform;
@@ -151,10 +155,10 @@ void main() {
 	gl_Position = proj_transform * view_pos;
 
 	tex_coord = (vertex_uv + uv_scroll) * uv_tiling.xy;
-	light_tex_coord = vertex_light_uv + uv_scroll;
-	color_mod = vertex_color;
-	blend_weight = vertex_blend_weight;
-	blend_tex_coord = (vertex_blend_uv + uv_scroll) * uv_tiling.zw;
+	light_tex_coord = (diffuse_type == DIFFUSE_LIGHT_MAP) ? (vertex_light_uv + uv_scroll) : vec2(0.0);
+	color_mod = use_vertex_color ? vertex_color : vec4(1.0);
+	blend_weight = use_blend_texture ? vertex_blend_weight : 0.0;
+	blend_tex_coord = use_blend_texture ? (vertex_blend_uv + uv_scroll) * uv_tiling.zw : vec2(0.0);
 	dist = -view_pos.z;
 	shadow_frag_pos = shadow_transform * world_pos;
 

@@ -68,7 +68,8 @@ void ain_index_functions(struct ain *ain)
 		ht_foreach_value(ain->_func_ht, free);
 		ht_free(ain->_func_ht);
 	}
-	ain->_func_ht = ht_create(1024);
+	int ht_size = ain->nr_functions > 42 ? (ain->nr_functions * 3) / 2 : 64;
+	ain->_func_ht = ht_create(ht_size);
 	for (int i = 0; i < ain->nr_functions; i++) {
 		func_ht_add(ain, i);
 	}
@@ -89,7 +90,8 @@ void ain_index_structures(struct ain *ain)
 	if (ain->_struct_ht) {
 		ht_free(ain->_struct_ht);
 	}
-	ain->_struct_ht = ht_create(1024);
+	int ht_size = ain->nr_structures > 42 ? (ain->nr_structures * 3) / 2 : 64;
+	ain->_struct_ht = ht_create(ht_size);
 	for (int i = 0; i < ain->nr_structures; i++) {
 		struct_ht_add(ain, i);
 	}
@@ -112,7 +114,8 @@ static intptr_t string_ht_add(struct ain *ain, const char *str, intptr_t i)
 
 static void init_string_ht(struct ain *ain)
 {
-	ain->_string_ht = ht_create(1024);
+	int ht_size = ain->nr_strings > 42 ? (ain->nr_strings * 3) / 2 : 64;
+	ain->_string_ht = ht_create(ht_size);
 	for (int i = 0; i < ain->nr_strings; i++) {
 		if (string_ht_add(ain, ain->strings[i]->text, i) != i) {
 			WARNING("Duplicate string in string table");

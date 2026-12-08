@@ -100,8 +100,7 @@ def compile_and_run(c_source: str) -> None:
 
 
 class VmAndReignRegressionTests(unittest.TestCase):
-    def test_zero_vector_normalization_and_set_length(self) -> None:
-        guard_fn = extract_function("src/vm.c", "vm_zero_vector_div_guard")
+    def test_float_divide_by_zero_returns_zero(self) -> None:
         fdiv_block = extract_case_block("src/vm.c", "F_DIV")
         fdiva_block = extract_case_block("src/vm.c", "F_DIVA")
         compile_and_run(f"""
@@ -109,35 +108,11 @@ class VmAndReignRegressionTests(unittest.TestCase):
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
-#include <string.h>
 
 #define unlikely(x) (x)
 enum {{ F_DIV, F_DIVA }};
 union vm_value {{ float f; }};
-struct ain_function {{ const char *name; }};
-struct ain {{ int nr_functions; struct ain_function *functions; }};
-struct function_call {{ int fno; }};
 
-static struct ain_function funcs[] = {{
-    {{ "Other" }},
-    {{ "VECTOR3D@Normalize" }},
-    {{ "VECTOR2D@Normalize" }},
-    {{ "VECTOR3D@SetLength" }},
-    {{ "VECTOR2D@SetLength" }},
-    {{ "fxyz_t@Normalize" }},
-    {{ "VECTOR2D@Rotate" }},
-    {{ "CASVector3D@Normalize" }},
-    {{ "CASVector2D@Normalize" }},
-    {{ "CASVector3D@SetLength" }},
-    {{ "CASVector2D@SetLength" }},
-}};
-static struct ain program = {{
-    .nr_functions = (int)(sizeof(funcs) / sizeof(funcs[0])),
-    .functions = funcs,
-}};
-static struct ain *ain = &program;
-static struct function_call call_stack[2];
-static int call_stack_ptr;
 static union vm_value stack[4];
 static int sp;
 static union vm_value target_var;
@@ -150,13 +125,8 @@ static union vm_value *stack_pop_var(void)
     return &target_var;
 }}
 
-{guard_fn}
-
-static float divide(float lhs, float rhs, int fno, int depth)
+static float divide(float lhs, float rhs)
 {{
-    call_stack[0].fno = 0;
-    call_stack[1].fno = fno;
-    call_stack_ptr = depth;
     stack[0].f = lhs;
     stack[1].f = rhs;
     sp = 2;
@@ -167,11 +137,8 @@ static float divide(float lhs, float rhs, int fno, int depth)
     return stack[0].f;
 }}
 
-static float divide_assign(float lhs, float rhs, int fno, int depth)
+static float divide_assign(float lhs, float rhs)
 {{
-    call_stack[0].fno = 0;
-    call_stack[1].fno = fno;
-    call_stack_ptr = depth;
     target_var.f = lhs;
     stack[0].f = rhs;
     sp = 1;
@@ -185,37 +152,27 @@ static float divide_assign(float lhs, float rhs, int fno, int depth)
 
 int main(void)
 {{
-    // VECTOR3D@Normalize and VECTOR2D@Normalize keep 0/0 finite across all games
-    assert(divide(0.0f, 0.0f, 1, 2) == 0.0f);
-    assert(divide(0.0f, 0.0f, 2, 2) == 0.0f);
-    assert(divide(-0.0f, 0.0f, 1, 2) == 0.0f);
-    assert(divide(3.0f, 5.0f, 1, 2) == 0.6f);
-    assert(isinf(divide(1.0f, 0.0f, 1, 2)));
+    // Official Sys43VM (Evenicle.exe / Rance03.exe / Rance01.exe) returns 0.0f
+    // whenever F_DIV or F_DIVA divides by +/-0.0f (used by AFL_Mouse_MovePos
+    // instant mode: fDistance / 0.0f == 0.0f, as well as zero-vector normalize).
+    assert(divide(0.0f, 0.0f) == 0.0f && !signbit(divide(0.0f, 0.0f)));
+    assert(divide(-0.0f, 0.0f) == 0.0f && !signbit(divide(-0.0f, 0.0f)));
+    assert(divide(0.0f, -0.0f) == 0.0f && !signbit(divide(0.0f, -0.0f)));
+    assert(divide(420.5f, 0.0f) == 0.0f && !signbit(divide(420.5f, 0.0f)));
+    assert(divide(-123.0f, 0.0f) == 0.0f && !signbit(divide(-123.0f, 0.0f)));
+    assert(divide(1.0f, -0.0f) == 0.0f && !signbit(divide(1.0f, -0.0f)));
+    assert(divide(NAN, 0.0f) == 0.0f && !signbit(divide(NAN, 0.0f)));
 
-    // SetLength, Rotate, CASVector*, and fxyz_t@Normalize keep 0/0 finite
-    assert(divide_assign(0.0f, 0.0f, 3, 2) == 0.0f);
-    assert(divide_assign(0.0f, 0.0f, 4, 2) == 0.0f);
-    assert(divide_assign(0.0f, 0.0f, 5, 2) == 0.0f);
-    assert(divide_assign(0.0f, 0.0f, 6, 2) == 0.0f);
-    assert(divide(0.0f, 0.0f, 6, 2) == 0.0f);
-    assert(divide_assign(3.0f, 5.0f, 6, 2) == 0.6f);
-    assert(isinf(divide_assign(1.0f, 0.0f, 6, 2)));
-    for (int fno = 7; fno <= 10; fno++) {{
-        assert(divide(0.0f, 0.0f, fno, 2) == 0.0f);
-        assert(divide_assign(0.0f, 0.0f, fno, 2) == 0.0f);
-        assert(divide(3.0f, 5.0f, fno, 2) == 0.6f);
-        assert(isinf(divide(1.0f, 0.0f, fno, 2)));
-    }}
-    assert(divide_assign(3.0f, 5.0f, 3, 2) == 0.6f);
-    assert(isinf(divide_assign(1.0f, 0.0f, 3, 2)));
+    assert(divide_assign(0.0f, 0.0f) == 0.0f && !signbit(divide_assign(0.0f, 0.0f)));
+    assert(divide_assign(420.5f, 0.0f) == 0.0f && !signbit(divide_assign(420.5f, 0.0f)));
+    assert(divide_assign(-123.0f, -0.0f) == 0.0f && !signbit(divide_assign(-123.0f, -0.0f)));
+    assert(divide_assign(NAN, 0.0f) == 0.0f && !signbit(divide_assign(NAN, 0.0f)));
 
-    // Unrelated functions, empty call stack, and out-of-range fno remain IEEE NaN
-    assert(isnan(divide(0.0f, 0.0f, 0, 2)));
-    assert(isnan(divide(0.0f, 0.0f, 1, 1)));
-    assert(isnan(divide(0.0f, 0.0f, 1, 0)));
-    assert(isnan(divide(0.0f, 0.0f, 99, 2)));
-    assert(isnan(divide_assign(0.0f, 0.0f, 0, 2)));
-    assert(isnan(divide_assign(0.0f, 0.0f, 3, 0)));
+    // Normal finite division and NaN divisor behave per IEEE-754.
+    assert(divide(3.0f, 5.0f) == 0.6f);
+    assert(divide_assign(3.0f, 5.0f) == 0.6f);
+    assert(isnan(divide(1.0f, NAN)));
+    assert(isnan(divide_assign(1.0f, NAN)));
 }}
 """)
 

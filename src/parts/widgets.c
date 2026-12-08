@@ -46,7 +46,7 @@ void parts_widget_free(struct parts *parts)
  * Convert a static UTF-8 string literal to the active game encoding (SJIS/GBK),
  * memoized permanently to avoid repeated allocations during UI rebuilds.
  */
-const char *parts_utf8_to_cjk_literal(const char *literal)
+const char *parts_utf8_to_cjk_literal_enc(const char *literal, bool gbk)
 {
 	if (!literal || !literal[0])
 		return "";
@@ -57,7 +57,6 @@ const char *parts_utf8_to_cjk_literal(const char *literal)
 	} cache[2048];
 	static size_t nr_cached = 0;
 
-	bool gbk = sys4_text_is_gbk;
 	size_t n = sizeof(cache) / sizeof(cache[0]);
 	size_t idx = (size_t)(((uintptr_t)literal >> 3) ^ ((uintptr_t)gbk << 7)) & (n - 1);
 	for (size_t step = 0; step < n; step++) {
@@ -65,7 +64,7 @@ const char *parts_utf8_to_cjk_literal(const char *literal)
 		if (!cache[slot].src) {
 			if (nr_cached >= n - 1)
 				return "";
-			char *enc = utf2sjis(literal, strlen(literal));
+			char *enc = utf2cjk(literal, strlen(literal), gbk);
 			cache[slot].src = literal;
 			cache[slot].enc = enc;
 			cache[slot].gbk = gbk;
@@ -76,6 +75,11 @@ const char *parts_utf8_to_cjk_literal(const char *literal)
 			return cache[slot].enc;
 	}
 	return "";
+}
+
+const char *parts_utf8_to_cjk_literal(const char *literal)
+{
+	return parts_utf8_to_cjk_literal_enc(literal, sys4_text_is_gbk);
 }
 
 static bool load_skin_with_encoded_suffix(struct parts *parts, struct parts_state *state,
@@ -100,9 +104,7 @@ static bool load_skin(struct parts *parts, struct parts_state *state,
 	if (sys4_text_is_gbk && suffix && suffix[0]) {
 		// Hybrid GBK-AIN / Shift-JIS-PACT titles (e.g. Evenicle 2 Rance CN)
 		// store Shift-JIS base asset names in PACT and Shift-JIS skins in AFA.
-		sys4_set_text_gbk(false);
-		const char *sjis_suffix = parts_utf8_to_cjk_literal(suffix);
-		sys4_set_text_gbk(true);
+		const char *sjis_suffix = parts_utf8_to_cjk_literal_enc(suffix, false);
 		return load_skin_with_encoded_suffix(parts, state, base, flat, sjis_suffix);
 	}
 	return false;
@@ -233,9 +235,7 @@ static void rebuild_background(struct parts *parts)
 				if (enc_try == 0) {
 					suffix = parts_utf8_to_cjk_literal(checked_suffixes[cs]);
 				} else {
-					sys4_set_text_gbk(false);
-					suffix = parts_utf8_to_cjk_literal(checked_suffixes[cs]);
-					sys4_set_text_gbk(true);
+					suffix = parts_utf8_to_cjk_literal_enc(checked_suffixes[cs], false);
 				}
 				struct string *cand = string_dup(base);
 				string_append_cstr(&cand, suffix, strlen(suffix));

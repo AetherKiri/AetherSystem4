@@ -8,5 +8,6 @@ struct page *v12_array_new(const struct ain_type *element, int count, bool const
 int v12_array_length(struct page *page);
 bool v12_builtin_library(const char *name);
 bool v12_hll_call(int library, int function, int type_parameter);
+void v12_reset_caches(void);
 void vm_system_call(int code);
 #endif

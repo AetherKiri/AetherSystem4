@@ -48,6 +48,7 @@ struct parts_context *parts_current = &live_context;
 #define root_pos (parts_current->origin)
 
 bool parts_multi_controller;
+parts_motion_save_snapshot_t parts_motion_save_snapshot_fn = NULL;
 bool parts_v2 = false;
 bool parts_hierarchical_matrix = true;
 
@@ -305,7 +306,9 @@ void parts_common_set_alpha_from_cg(struct parts_common *common, const struct cg
 #define PARTS_CG_HASH_BUCKETS 2048
 
 #ifndef PARTS_CG_IDLE_VRAM_BUDGET
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#if defined(__SWITCH__)
+#define PARTS_CG_IDLE_VRAM_BUDGET (48u * 1024u * 1024u)
+#elif defined(__ANDROID__) || defined(ALICEHUB_IOS)
 #define PARTS_CG_IDLE_VRAM_BUDGET (96u * 1024u * 1024u)
 #else
 #define PARTS_CG_IDLE_VRAM_BUDGET (192u * 1024u * 1024u)
@@ -313,7 +316,9 @@ void parts_common_set_alpha_from_cg(struct parts_common *common, const struct cg
 #endif
 
 #ifndef PARTS_CG_IDLE_MAX_COUNT
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#if defined(__SWITCH__)
+#define PARTS_CG_IDLE_MAX_COUNT 128
+#elif defined(__ANDROID__) || defined(ALICEHUB_IOS)
 #define PARTS_CG_IDLE_MAX_COUNT 256
 #else
 #define PARTS_CG_IDLE_MAX_COUNT 512
@@ -492,6 +497,27 @@ static void parts_cg_asset_unref(struct parts_cg_asset *asset)
 		}
 		parts_cg_asset_evict_idle(parts_cg_idle_vram_budget, parts_cg_idle_max_count);
 	}
+}
+
+static void parts_cg_async_set_ready_budget(size_t max_bytes, int max_count);
+
+void parts_configure_switch_memory_budgets(bool applet_mode)
+{
+	parts_cg_idle_vram_budget = applet_mode ? (16u * 1024u * 1024u) : (48u * 1024u * 1024u);
+	parts_cg_idle_max_count = applet_mode ? 48 : 128;
+	parts_cg_asset_evict_idle(parts_cg_idle_vram_budget, parts_cg_idle_max_count);
+	parts_cproc_set_cache_budget(
+		applet_mode ? (8u * 1024u * 1024u) : (16u * 1024u * 1024u),
+		applet_mode ? 16 : 32);
+	parts_flat_set_idle_limit(applet_mode ? 4 : 16);
+	parts_flat_set_idle_vram_budget(
+		applet_mode ? (12u * 1024u * 1024u) : (32u * 1024u * 1024u));
+	parts_text_set_cache_limit(applet_mode ? 512 : 1024);
+	asset_cg_set_base_cache_budget(
+		applet_mode ? (4u * 1024u * 1024u) : (8u * 1024u * 1024u));
+	parts_cg_async_set_ready_budget(
+		applet_mode ? (8u * 1024u * 1024u) : (16u * 1024u * 1024u),
+		applet_mode ? 6 : 16);
 }
 
 static struct parts_cg_asset *parts_cg_asset_find_by_name(const char *name)
@@ -791,11 +817,23 @@ struct parts_cg_async_job {
 	int alpha_w, alpha_h;
 	bool alpha_mask_built;
 	bool sync_claimed;
+	size_t decoded_bytes;
 	struct parts_cg_async_target *targets;
 	struct parts_cg_async_target *targets_tail;
 	TAILQ_ENTRY(parts_cg_async_job) queue_entry;
 	struct parts_cg_async_job *hash_next;
 };
+
+#ifdef __SWITCH__
+#define PARTS_CG_ASYNC_DEFAULT_READY_BYTES (16u * 1024u * 1024u)
+#define PARTS_CG_ASYNC_DEFAULT_READY_COUNT 16
+#elif defined(__ANDROID__) || defined(ALICEHUB_IOS)
+#define PARTS_CG_ASYNC_DEFAULT_READY_BYTES (24u * 1024u * 1024u)
+#define PARTS_CG_ASYNC_DEFAULT_READY_COUNT 24
+#else
+#define PARTS_CG_ASYNC_DEFAULT_READY_BYTES (64u * 1024u * 1024u)
+#define PARTS_CG_ASYNC_DEFAULT_READY_COUNT 32
+#endif
 
 static struct {
 	SDL_mutex *mutex;
@@ -808,10 +846,42 @@ static struct {
 	int nr_queued;
 	int nr_decoding;
 	int nr_ready;
+	size_t ready_bytes;
+	size_t max_ready_bytes;
+	int max_ready_count;
 	TAILQ_HEAD(, parts_cg_async_job) pending_q;
 	TAILQ_HEAD(, parts_cg_async_job) ready_q;
 	struct parts_cg_async_job *active_buckets[PARTS_CG_ASYNC_BUCKETS];
-} cg_async;
+} cg_async = {
+	.max_ready_bytes = PARTS_CG_ASYNC_DEFAULT_READY_BYTES,
+	.max_ready_count = PARTS_CG_ASYNC_DEFAULT_READY_COUNT,
+};
+
+static size_t parts_cg_async_job_bytes(const struct cg *cg, int alpha_w, int alpha_h, bool alpha_built)
+{
+	size_t bytes = 0;
+	if (cg && cg->metrics.w > 0 && cg->metrics.h > 0)
+		bytes += (size_t)cg->metrics.w * (size_t)cg->metrics.h * 4u;
+	if (alpha_built && alpha_w > 0 && alpha_h > 0)
+		bytes += (((size_t)alpha_w * (size_t)alpha_h) + 7u) / 8u;
+	return bytes;
+}
+
+static void parts_cg_async_set_ready_budget(size_t max_bytes, int max_count)
+{
+	if (max_count < 1)
+		max_count = 1;
+	if (cg_async.initialized && cg_async.mutex) {
+		SDL_LockMutex(cg_async.mutex);
+		cg_async.max_ready_bytes = max_bytes;
+		cg_async.max_ready_count = max_count;
+		SDL_CondBroadcast(cg_async.work_cond);
+		SDL_UnlockMutex(cg_async.mutex);
+	} else {
+		cg_async.max_ready_bytes = max_bytes;
+		cg_async.max_ready_count = max_count;
+	}
+}
 
 static void parts_cg_attach_asset(struct parts *parts, struct parts_cg *parts_cg,
 		struct parts_cg_asset *asset, struct string *name);
@@ -867,7 +937,11 @@ static int parts_cg_worker_main(void *unused)
 	(void)unused;
 	SDL_LockMutex(cg_async.mutex);
 	for (;;) {
-		while (!cg_async.shutdown && TAILQ_EMPTY(&cg_async.pending_q)) {
+		while (!cg_async.shutdown &&
+				(TAILQ_EMPTY(&cg_async.pending_q) ||
+				 (cg_async.nr_ready > 0 &&
+				  (cg_async.nr_ready >= cg_async.max_ready_count ||
+				   (cg_async.max_ready_bytes > 0 && cg_async.ready_bytes >= cg_async.max_ready_bytes))))) {
 			SDL_CondWait(cg_async.work_cond, cg_async.mutex);
 		}
 		if (cg_async.shutdown)
@@ -890,6 +964,7 @@ static int parts_cg_worker_main(void *unused)
 					cg->metrics.has_alpha, &alpha_mask, &alpha_w, &alpha_h);
 			alpha_built = true;
 		}
+		size_t decoded_bytes = parts_cg_async_job_bytes(cg, alpha_w, alpha_h, alpha_built);
 
 		SDL_LockMutex(cg_async.mutex);
 		job->cg = cg;
@@ -898,11 +973,13 @@ static int parts_cg_worker_main(void *unused)
 		job->alpha_w = alpha_w;
 		job->alpha_h = alpha_h;
 		job->alpha_mask_built = alpha_built;
+		job->decoded_bytes = decoded_bytes;
 		job->state = CG_JOB_DONE;
 		cg_async.nr_decoding--;
 		if (!job->sync_claimed) {
 			TAILQ_INSERT_TAIL(&cg_async.ready_q, job, queue_entry);
 			cg_async.nr_ready++;
+			cg_async.ready_bytes += decoded_bytes;
 		}
 		SDL_CondBroadcast(cg_async.done_cond);
 	}
@@ -933,17 +1010,31 @@ static bool parts_cg_async_ensure_started(void)
 	cg_async.nr_queued = 0;
 	cg_async.nr_decoding = 0;
 	cg_async.nr_ready = 0;
+	cg_async.ready_bytes = 0;
+	if (!cg_async.max_ready_count)
+		cg_async.max_ready_count = PARTS_CG_ASYNC_DEFAULT_READY_COUNT;
+	if (!cg_async.max_ready_bytes)
+		cg_async.max_ready_bytes = PARTS_CG_ASYNC_DEFAULT_READY_BYTES;
 
+#ifdef __SWITCH__
+	int n = 1;
+#else
 	int cpus = SDL_GetCPUCount();
 	int n = cpus / 2;
 	if (n < 2)
 		n = 2;
 	if (n > PARTS_CG_MAX_WORKERS)
 		n = PARTS_CG_MAX_WORKERS;
+#endif
 
 	cg_async.nr_workers = 0;
 	for (int i = 0; i < n; i++) {
+#ifdef __SWITCH__
+		SDL_Thread *th = SDL_CreateThreadWithStackSize(
+			parts_cg_worker_main, "parts-cg", 512 * 1024, NULL);
+#else
 		SDL_Thread *th = SDL_CreateThread(parts_cg_worker_main, "parts-cg", NULL);
+#endif
 		if (th)
 			cg_async.workers[cg_async.nr_workers++] = th;
 	}
@@ -991,6 +1082,7 @@ static void parts_cg_async_shutdown(void)
 	cg_async.nr_queued = 0;
 	cg_async.nr_decoding = 0;
 	cg_async.nr_ready = 0;
+	cg_async.ready_bytes = 0;
 
 	SDL_DestroyCond(cg_async.done_cond);
 	SDL_DestroyCond(cg_async.work_cond);
@@ -1106,7 +1198,10 @@ void parts_cg_async_flush_part(int parts_no)
 			struct parts_cg_async_job *job = TAILQ_FIRST(&cg_async.ready_q);
 			TAILQ_REMOVE(&cg_async.ready_q, job, queue_entry);
 			cg_async.nr_ready--;
+			cg_async.ready_bytes = (cg_async.ready_bytes >= job->decoded_bytes)
+				? (cg_async.ready_bytes - job->decoded_bytes) : 0;
 			cg_async_remove_job_locked(job);
+			SDL_CondBroadcast(cg_async.work_cond);
 			SDL_UnlockMutex(cg_async.mutex);
 
 			parts_cg_async_finish_job(job, false);
@@ -1151,7 +1246,10 @@ void parts_cg_async_flush_all(void)
 			struct parts_cg_async_job *job = TAILQ_FIRST(&cg_async.ready_q);
 			TAILQ_REMOVE(&cg_async.ready_q, job, queue_entry);
 			cg_async.nr_ready--;
+			cg_async.ready_bytes = (cg_async.ready_bytes >= job->decoded_bytes)
+				? (cg_async.ready_bytes - job->decoded_bytes) : 0;
 			cg_async_remove_job_locked(job);
+			SDL_CondBroadcast(cg_async.work_cond);
 			SDL_UnlockMutex(cg_async.mutex);
 
 			parts_cg_async_finish_job(job, false);
@@ -1184,7 +1282,10 @@ static void parts_cg_async_drain_ready(int budget_ms)
 		struct parts_cg_async_job *job = TAILQ_FIRST(&cg_async.ready_q);
 		TAILQ_REMOVE(&cg_async.ready_q, job, queue_entry);
 		cg_async.nr_ready--;
+		cg_async.ready_bytes = (cg_async.ready_bytes >= job->decoded_bytes)
+			? (cg_async.ready_bytes - job->decoded_bytes) : 0;
 		cg_async_remove_job_locked(job);
+		SDL_CondBroadcast(cg_async.work_cond);
 		SDL_UnlockMutex(cg_async.mutex);
 
 		parts_cg_async_finish_job(job, false);
@@ -1226,7 +1327,10 @@ static bool parts_cg_async_claim_sync(const char *cg_name, struct parts_cg_asset
 	if (job->state == CG_JOB_DONE) {
 		TAILQ_REMOVE(&cg_async.ready_q, job, queue_entry);
 		cg_async.nr_ready--;
+		cg_async.ready_bytes = (cg_async.ready_bytes >= job->decoded_bytes)
+			? (cg_async.ready_bytes - job->decoded_bytes) : 0;
 		cg_async_remove_job_locked(job);
+		SDL_CondBroadcast(cg_async.work_cond);
 		SDL_UnlockMutex(cg_async.mutex);
 
 		*asset_out = parts_cg_async_finish_job(job, true);
@@ -1271,6 +1375,11 @@ void PE_FlushCGCache(void)
 	parts_cg_cache_clear();
 	parts_cproc_cache_clear();
 	parts_flat_cache_clear();
+	parts_text_flush_idle_glyphs();
+	asset_cg_clear_base_cache();
+#ifdef __SWITCH__
+	gfx_switch_drain_deleted_textures();
+#endif
 }
 
 static void parts_state_free(struct parts_state *state)
@@ -1761,6 +1870,8 @@ void parts_set_pos(struct parts *parts, Point pos)
 
 void parts_set_posf(struct parts *parts, SDL_FPoint pos)
 {
+	if (parts->local.pos.x == pos.x && parts->local.pos.y == pos.y)
+		return;
 	parts->local.pos.x = pos.x;
 	parts->local.pos.y = pos.y;
 	parts_recalculate_hitbox(parts);
@@ -1942,6 +2053,8 @@ static void parts_update_global_scale_x(struct parts *parts, float parent_scale_
 
 void parts_set_scale_x(struct parts *parts, float mag)
 {
+	if (parts->local.scale.x == mag)
+		return;
 	parts->local.scale.x = mag;
 	parts_recalculate_hitbox(parts);
 	parts_update_global_scale_x(parts, parts->parent ? parts->parent->global.scale.x : 1.0f);
@@ -1960,6 +2073,8 @@ static void parts_update_global_scale_y(struct parts *parts, float parent_scale_
 
 void parts_set_scale_y(struct parts *parts, float mag)
 {
+	if (parts->local.scale.y == mag)
+		return;
 	parts->local.scale.y = mag;
 	parts_recalculate_hitbox(parts);
 	parts_update_global_scale_y(parts, parts->parent ? parts->parent->global.scale.y : 1.0f);
@@ -1978,6 +2093,8 @@ static void parts_update_global_rotate_x(struct parts *parts, float parent_rot_x
 
 void parts_set_rotation_x(struct parts *parts, float rot)
 {
+	if (parts->local.rotation.x == rot)
+		return;
 	parts->local.rotation.x = rot;
 	parts_update_global_rotate_x(parts, parts->parent ? parts->parent->global.rotation.x : 0.0f);
 	parts_dirty(parts);
@@ -1995,6 +2112,8 @@ static void parts_update_global_rotate_y(struct parts *parts, float parent_rot_y
 
 void parts_set_rotation_y(struct parts *parts, float rot)
 {
+	if (parts->local.rotation.y == rot)
+		return;
 	parts->local.rotation.y = rot;
 	parts_update_global_rotate_y(parts, parts->parent ? parts->parent->global.rotation.y : 0.0f);
 	parts_dirty(parts);
@@ -2012,6 +2131,8 @@ static void parts_update_global_rotate_z(struct parts *parts, float parent_rot_z
 
 void parts_set_rotation_z(struct parts *parts, float rot)
 {
+	if (parts->local.rotation.z == rot)
+		return;
 	parts->local.rotation.z = rot;
 	parts_update_global_rotate_z(parts, parts->parent ? parts->parent->global.rotation.z : 0.0f);
 	parts_dirty(parts);
@@ -2537,7 +2658,6 @@ bool parts_state_update(struct parts_state *state, int passed_time)
 
 static void parts_update_loop(struct parts *parts, int passed_time, bool occluded)
 {
-	bool visible = !occluded && parts_is_visible(parts);
 	struct parts_state *display = parts_display_state(parts);
 	bool state_dirty = parts_state_update(display, passed_time);
 	if (display != &parts->states[PARTS_STATE_DEFAULT]) {
@@ -2553,7 +2673,7 @@ static void parts_update_loop(struct parts *parts, int passed_time, bool occlude
 	bool ui_dirty = false;
 	if (parts->scrollbar) ui_dirty |= parts_scrollbar_update(parts, passed_time);
 	if (parts->message_box) ui_dirty |= parts_message_window_update(parts, passed_time);
-	if ((state_dirty && visible) || (ui_dirty && !occluded))
+	if (!occluded && (ui_dirty || (state_dirty && parts_is_visible(parts))))
 		parts_dirty(parts);
 }
 
@@ -2931,16 +3051,21 @@ void PE_UpdateComponent(possibly_unused int passed_time)
 
 static void parts_prewarm_offscreen_cproc(void)
 {
+#ifdef __SWITCH__
+	return;
+#endif
 	uint64_t freq = SDL_GetPerformanceFrequency();
 	uint64_t budget = freq ? (freq * 4) / 1000 : 0;
 	uint64_t t_start = SDL_GetPerformanceCounter();
 	int built = 0;
 	struct parts *parts;
 	PARTS_LIST_FOREACH(parts) {
-		if (parts->textures_suspended || !parts_is_visible(parts))
+		if (parts->textures_suspended)
 			continue;
 		struct parts_state *state = parts_display_state(parts);
 		if (state->type != PARTS_CONSTRUCTION_PROCESS || !state->cproc.needs_build)
+			continue;
+		if (!parts_is_visible(parts))
 			continue;
 		if (parts_cg_on_screen(parts, &state->common))
 			continue;
@@ -3176,7 +3301,7 @@ bool PE_SetPartsCG_by_string_index(int parts_no, struct string *cg_name,
 
 	struct parts *parts = parts_get(parts_no);
 	parts->sprite_deform = sprite_deform;
-	if (!cg_name) {
+	if (!cg_name || !cg_name->text[0]) {
 		parts_state_reset(&parts->states[state], PARTS_CG);
 		parts_dirty(parts);
 		return true;
@@ -3257,6 +3382,8 @@ static bool _parts_animation_set_cg(struct parts *parts, struct parts_animation 
 		int start_no, int nr_frames, int frame_time,
 		struct cg *(*load_cg)(int no, void *data), void *data)
 {
+	if (nr_frames <= 0)
+		return false;
 	int w = 0, h = 0;
 	Texture *frames = xcalloc(nr_frames, sizeof(Texture));
 	for (int i = 0; i < nr_frames; i++) {
@@ -4718,9 +4845,12 @@ int PE_AddController(int index)
 		int pos = min(after + 1, ctrl_stack.nr_controllers);
 		memmove(&ctrl_stack.ids[pos + 1], &ctrl_stack.ids[pos],
 				(ctrl_stack.nr_controllers - pos) * sizeof(*ctrl_stack.ids));
+		memmove(&ctrl_stack.input_roots[pos + 1], &ctrl_stack.input_roots[pos],
+				(ctrl_stack.nr_controllers - pos) * sizeof(*ctrl_stack.input_roots));
 		ctrl_stack.nr_controllers++;
 		ctrl_stack.active = pos;
 		int id = ctrl_stack.ids[pos] = PE_GetFreeNumber();
+		ctrl_stack.input_roots[pos] = 0;
 		parts_get_layout_box(parts_get(id))->layout_type = PARTS_LAYOUT_FREE;
 		ctrl_stack_reindex();
 		return id;
@@ -4783,9 +4913,13 @@ void PE_RemoveController(struct page **erase_number_list, int index)
 			parts_release_controller_children(root, erase_number_list);
 			parts_release(root->no);
 		}
+		if (ctrl_stack.input_roots[pos] > 0)
+			parts_release(ctrl_stack.input_roots[pos]);
 		ctrl_stack.nr_controllers--;
 		memmove(&ctrl_stack.ids[pos], &ctrl_stack.ids[pos + 1],
 				(ctrl_stack.nr_controllers - pos) * sizeof(*ctrl_stack.ids));
+		memmove(&ctrl_stack.input_roots[pos], &ctrl_stack.input_roots[pos + 1],
+				(ctrl_stack.nr_controllers - pos) * sizeof(*ctrl_stack.input_roots));
 		if (ctrl_stack.active == pos) ctrl_stack.active = max(0, pos - 1);
 		else if (ctrl_stack.active != PARTS_CONTROLLER_SYSTEM_OVERLAY && ctrl_stack.active > pos)
 			ctrl_stack.active--;
@@ -4829,11 +4963,18 @@ void PE_MoveController(int id, int index)
 	int to = max(0, min(index, ctrl_stack.nr_controllers));
 	if (from < to) to--;
 	if (from == to) return;
-	if (from < to)
+	int ir = ctrl_stack.input_roots[from];
+	if (from < to) {
 		memmove(&ctrl_stack.ids[from], &ctrl_stack.ids[from + 1], (to - from) * sizeof(*ctrl_stack.ids));
-	else
+		memmove(&ctrl_stack.input_roots[from], &ctrl_stack.input_roots[from + 1],
+				(to - from) * sizeof(*ctrl_stack.input_roots));
+	} else {
 		memmove(&ctrl_stack.ids[to + 1], &ctrl_stack.ids[to], (from - to) * sizeof(*ctrl_stack.ids));
+		memmove(&ctrl_stack.input_roots[to + 1], &ctrl_stack.input_roots[to],
+				(from - to) * sizeof(*ctrl_stack.input_roots));
+	}
 	ctrl_stack.ids[to] = id;
+	ctrl_stack.input_roots[to] = ir;
 	ctrl_stack.active = active == ctrl_stack.overlay_id ? PARTS_CONTROLLER_SYSTEM_OVERLAY
 		: PE_GetControllerIndex(active);
 	ctrl_stack_reindex();

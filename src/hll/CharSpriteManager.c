@@ -109,6 +109,7 @@ int CharSpriteManager_CreateHandle(void)
 	chars.sprites[handle] = xcalloc(1, sizeof(struct charsprite));
 	sprite_init(&chars.sprites[handle]->sp);
 	chars.sprites[handle]->ts.scale_x = 1.0f;
+	chars.sprites[handle]->ts.space_scale_x = 1.0f;
 	return handle;
 }
 
@@ -235,11 +236,13 @@ bool CharSpriteManager_Save(struct page **iarray)
 	iarray_write(&w, chars.size);
 
 	for (unsigned i = 0; i < chars.size; i++) {
-		if (!chars.sprites[i])
+		if (!chars.sprites[i]) {
+			iarray_write(&w, 0);
 			continue;
+		}
 
 		struct charsprite *s = chars.sprites[i];
-		iarray_write(&w, 1); // ???
+		iarray_write(&w, 1);
 		iarray_write_string(&w, s->ch);
 		iarray_write(&w, s->ts.face);
 		iarray_write(&w, s->ts.size);
@@ -260,13 +263,6 @@ bool CharSpriteManager_Save(struct page **iarray)
 		iarray_write(&w, sprite_get_blend_rate(&s->sp));
 		iarray_write(&w, sprite_get_show(&s->sp));
 		iarray_write(&w, 2000 + i);
-
-		// NOTE: Allocated but uninitialized handles are saved with a
-		//       handle of -1. These persist even after loading and
-		//       re-saving.
-		//       I've haven't implemented this as there's no way to know
-		//       the original handle number after loading anyways. Seems
-		//       like a memory leak in the original implementation.
 	}
 
 	if (*iarray) {
@@ -278,6 +274,87 @@ bool CharSpriteManager_Save(struct page **iarray)
 	return true;
 }
 
+static struct charsprite *charsprite_read_entry(struct iarray_reader *r, int *sprite_no_out)
+{
+	struct charsprite *cs = xcalloc(1, sizeof(struct charsprite));
+	sprite_init(&cs->sp);
+	cs->ch = iarray_read_string(r);
+	cs->ts.face = iarray_read(r);
+	cs->ts.size = iarray_read(r);
+	cs->ts.color.r = iarray_read(r);
+	cs->ts.color.g = iarray_read(r);
+	cs->ts.color.b = iarray_read(r);
+	cs->ts.color.a = iarray_read(r);
+	cs->ts.weight = FW_NORMAL;
+	iarray_read_float(r);
+	text_style_set_edge_width(&cs->ts, iarray_read_float(r));
+	cs->ts.edge_color.r = iarray_read(r);
+	cs->ts.edge_color.g = iarray_read(r);
+	cs->ts.edge_color.b = iarray_read(r);
+	cs->ts.edge_color.a = iarray_read(r);
+	cs->ts.bold_width = 0.0f;
+	cs->ts.scale_x = 1.0f;
+	cs->ts.space_scale_x = 1.0f;
+	cs->ts.font_spacing = 0.0f;
+	cs->ts.font_size = NULL;
+
+	int x = iarray_read(r);
+	int y = iarray_read(r);
+	sprite_set_show(&cs->sp, false);
+	sprite_set_pos(&cs->sp, x, y);
+	sprite_set_z(&cs->sp, iarray_read(r));
+	sprite_set_blend_rate(&cs->sp, iarray_read(r));
+	cs->show = iarray_read(r);
+	*sprite_no_out = iarray_read(r);
+	if (r->error) {
+		if (cs->ch)
+			free_string(cs->ch);
+		sprite_free(&cs->sp);
+		free(cs);
+		return NULL;
+	}
+	return cs;
+}
+
+static bool charsprite_load_native_pc(struct page *data, struct charsprite_manager *csm_out)
+{
+	struct iarray_reader r;
+	if (!iarray_init_reader(&r, data, "CSM"))
+		return false;
+	if (iarray_read(&r) || r.error)
+		return false;
+	int nr_handles = iarray_read(&r);
+	if (r.error || nr_handles < 0 || nr_handles > 100000)
+		return false;
+
+	struct charsprite_manager csm = {0};
+	csm.size = (unsigned)nr_handles;
+	csm.sprites = nr_handles ? xcalloc((size_t)nr_handles, sizeof(struct charsprite*)) : NULL;
+
+	for (int i = 0; i < nr_handles; i++) {
+		int present = iarray_read(&r);
+		if (r.error || (present != 0 && present != 1)) {
+			charsprite_manager_free(&csm);
+			return false;
+		}
+		if (!present)
+			continue;
+		int sprite_no = -1;
+		struct charsprite *cs = charsprite_read_entry(&r, &sprite_no);
+		if (!cs) {
+			charsprite_manager_free(&csm);
+			return false;
+		}
+		csm.sprites[i] = cs;
+	}
+	if (!iarray_end(&r) || r.error) {
+		charsprite_manager_free(&csm);
+		return false;
+	}
+	*csm_out = csm;
+	return true;
+}
+
 bool CharSpriteManager_Load(struct page **data)
 {
 	struct charsprite_manager csm = {0};
@@ -285,66 +362,45 @@ bool CharSpriteManager_Load(struct page **data)
 	if (!data || !(*data))
 		return false;
 
-	struct iarray_reader r;
-	if (!iarray_init_reader(&r, *data, "CSM"))
-		return false;
-	if (iarray_read(&r) || r.error)
-		return false;
+	if (!charsprite_load_native_pc(*data, &csm)) {
+		/* Fallback for legacy xsystem4 CSM saves that skipped NULL slots */
+		struct iarray_reader r;
+		if (!iarray_init_reader(&r, *data, "CSM"))
+			return false;
+		if (iarray_read(&r) || r.error)
+			return false;
 
-	int nr_handles = iarray_read(&r);
-	if (r.error || nr_handles < 0 || nr_handles > 100000)
-		goto error;
-
-	csm.size = nr_handles;
-	csm.sprites = xcalloc(nr_handles, sizeof(struct charsprite*));
-
-	// load handles
-	while (!iarray_end(&r)) {
-		// character data
-		struct charsprite *cs = xcalloc(1, sizeof(struct charsprite));
-		iarray_read(&r); // ???
-		cs->ch = iarray_read_string(&r);
-		cs->ts.face = iarray_read(&r);
-		cs->ts.size = iarray_read(&r);
-		cs->ts.color.r = iarray_read(&r);
-		cs->ts.color.g = iarray_read(&r);
-		cs->ts.color.b = iarray_read(&r);
-		cs->ts.color.a = iarray_read(&r);
-		cs->ts.weight = FW_NORMAL; iarray_read_float(&r); // FIXME
-		text_style_set_edge_width(&cs->ts, iarray_read_float(&r));
-		cs->ts.edge_color.r = iarray_read(&r);
-		cs->ts.edge_color.g = iarray_read(&r);
-		cs->ts.edge_color.b = iarray_read(&r);
-		cs->ts.edge_color.a = iarray_read(&r);
-		cs->ts.bold_width = 0.0f;
-		cs->ts.scale_x = 1.0f;
-		cs->ts.space_scale_x = 1.0f;
-		cs->ts.font_spacing = 0.0f;
-		cs->ts.font_size = NULL;
-
-		// sprite data
-		int x = iarray_read(&r);
-		int y = iarray_read(&r);
-		sprite_set_show(&cs->sp, false);
-		sprite_set_pos(&cs->sp, x, y);
-		sprite_set_z(&cs->sp, iarray_read(&r));
-		sprite_set_blend_rate(&cs->sp, iarray_read(&r));
-		cs->show = iarray_read(&r);
-
-		// insert charsprite into array
-		int handle = iarray_read(&r) - 2000;
-		if (r.error || handle < 0 || (unsigned)handle >= csm.size || csm.sprites[handle]) {
-			if (cs->ch)
-				free_string(cs->ch);
-			sprite_free(&cs->sp);
-			free(cs);
+		int nr_handles = iarray_read(&r);
+		if (r.error || nr_handles < 0 || nr_handles > 100000)
 			goto error;
+
+		csm.size = (unsigned)nr_handles;
+		csm.sprites = nr_handles ? xcalloc((size_t)nr_handles, sizeof(struct charsprite*)) : NULL;
+
+		while (!iarray_end(&r)) {
+			int present = iarray_read(&r);
+			if (r.error)
+				goto error;
+			if (!present)
+				continue;
+			int sprite_no = -1;
+			struct charsprite *cs = charsprite_read_entry(&r, &sprite_no);
+			if (!cs)
+				goto error;
+			int handle = sprite_no - 2000;
+			if (handle < 0 || (unsigned)handle >= csm.size || csm.sprites[handle]) {
+				if (cs->ch)
+					free_string(cs->ch);
+				sprite_free(&cs->sp);
+				free(cs);
+				goto error;
+			}
+			csm.sprites[handle] = cs;
 		}
-		csm.sprites[handle] = cs;
 	}
 
 	// initialize free list
-	csm.free = xcalloc(csm.size, sizeof(int));
+	csm.free = csm.size ? xcalloc(csm.size, sizeof(int)) : NULL;
 	for (unsigned i = 0; i < csm.size; i++) {
 		if (!csm.sprites[i])
 			csm.free[csm.nr_free++] = i;
@@ -386,6 +442,7 @@ static void CASCharSpriteProperty_to_text_style(struct text_style *ts, struct pa
 
 	ts->face = page->values[0].i;
 	ts->size = page->values[1].i;
+	ts->font_size = NULL;
 	CASColor_to_SDL_Color(&ts->color, page->values[2].i);
 	//ts->weight = page->values[3].f;
 	ts->weight = FW_NORMAL;

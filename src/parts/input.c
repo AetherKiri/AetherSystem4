@@ -53,7 +53,39 @@ static bool whole_mclick_down = false;
 static int clicked_parts = 0;
 // the current (partially) clicked parts number
 static int click_down_parts = 0;
+static int click_down_repeat_ms = 0;
+static bool click_down_repeating = false;
+static bool parts_hold_active = false;
 static uint64_t click_touch_press_id = 0;
+
+// AliceSoft CASClick@IsKeyPress repeat cadence: 350ms initial delay, 50ms interval
+#define PARTS_KEY_REPEAT_DELAY_MS 350
+#define PARTS_KEY_REPEAT_INTERVAL_MS 50
+static bool whole_key_down[VK_NR_KEYCODES];
+static bool whole_key_repeating[VK_NR_KEYCODES];
+static int whole_key_repeat_ms[VK_NR_KEYCODES];
+
+static bool parts_key_repeat_advance(int *repeat_ms, bool *repeating, int passed_time)
+{
+	*repeat_ms += passed_time > 0 ? passed_time : 0;
+	int threshold = *repeating ? PARTS_KEY_REPEAT_INTERVAL_MS : PARTS_KEY_REPEAT_DELAY_MS;
+	if (*repeat_ms >= threshold) {
+		*repeat_ms = 0;
+		*repeating = true;
+		return true;
+	}
+	return false;
+}
+
+static void reset_whole_key_state(void)
+{
+	memset(whole_key_down, 0, sizeof(whole_key_down));
+	memset(whole_key_repeating, 0, sizeof(whole_key_repeating));
+	memset(whole_key_repeat_ms, 0, sizeof(whole_key_repeat_ms));
+	click_down_repeat_ms = 0;
+	click_down_repeating = false;
+	parts_hold_active = false;
+}
 
 // drag state
 static struct parts *drag_parts = NULL;
@@ -433,8 +465,11 @@ void parts_input_reset_part(struct parts *parts)
 		drop_target = NULL;
 	if (parts == swipe_parts || parts == swipe_candidate)
 		swipe_state_reset();
-	if (click_down_parts == parts->no)
+	if (click_down_parts == parts->no) {
 		click_down_parts = 0;
+		click_down_repeat_ms = 0;
+		click_down_repeating = false;
+	}
 }
 
 static void reset_transient_pointer_state(void)
@@ -450,6 +485,7 @@ static void reset_transient_pointer_state(void)
 	click_touch_press_id = 0;
 	press_hold_ms = 0;
 	click_fired_this_frame = false;
+	reset_whole_key_state();
 	drag_state_reset();
 	swipe_state_reset();
 }
@@ -509,6 +545,10 @@ void parts_input_load_legacy_state(void)
 		input_depth = depth;
 		parts_began_click = input_depth > 0;
 	}
+	// Native PC and legacy (< v34) foreground scenes do not store a separate
+	// global input-enable bit; restore enabled input if the caller disabled it
+	// for the load transition.
+	PE_SetEnableInput(true);
 	reset_transient_pointer_state();
 }
 
@@ -568,17 +608,19 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 {
 	if (!parts->enable_input)
 		return;
-	if (parts_v2 && parts->controller_no != ctrl_stack.active) {
+	if (parts_v2 && (parts->controller_no != ctrl_stack.active || !parts_is_visible(parts))) {
+		bool was_hovered = parts->is_hovered;
 		parts->is_hovered = false;
 		parts->hover_time = 0;
-		parts_set_state(parts, PARTS_STATE_DEFAULT);
-		parts_input_reset_part(parts);
-		return;
-	}
-	// Visibility affects automatic routing, not Parts_IsCursorIn's geometry query.
-	if (parts_v2 && !parts_is_visible(parts)) {
-		parts->is_hovered = false;
-		parts->hover_time = 0;
+		if (was_hovered) {
+			if (parts->linked_from >= 0) {
+				struct parts *lf = parts_try_get(parts->linked_from);
+				if (lf) parts_dirty(lf);
+			}
+			parts_engine_dirty();
+			if (parts_began_click)
+				parts_msg_push(parts, PARTS_MSG_MOUSE_LEAVE, "ii", cur_pos.x, cur_pos.y);
+		}
 		parts_set_state(parts, PARTS_STATE_DEFAULT);
 		parts_input_reset_part(parts);
 		return;
@@ -633,6 +675,8 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 		parts_scrollbar_input(parts, cur_pos, is_hovered, cur_clicking,
 			is_hovered && !*click_consumed && cur_clicking && !prev_clicking,
 			passed_time, wheel_back - wheel_forward);
+		if (cur_clicking && parts->scrollbar->pressed >= 0)
+			parts_hold_active = true;
 	}
 	if (!is_hovered) {
 		parts_set_state(parts, PARTS_STATE_DEFAULT);
@@ -653,6 +697,8 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 	// click down: first eligible part captures the click
 	if (cur_clicking && !prev_clicking) {
 		click_down_parts = parts->no;
+		click_down_repeat_ms = 0;
+		click_down_repeating = false;
 		*click_consumed = true;
 		// Rance 10's script-handled choices use the active backdrop to confirm a click.
 		if (parts_v2 && (clickable || game_rance10))
@@ -662,13 +708,22 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 		drag_initial_pos = parts->local.pos;
 		drag_start_cursor = cur_pos;
 
-		// KEY_TRIGGER message fires on press transition
+		// KEY_TRIGGER and initial KEY_PRESS fire on press transition
 		parts_msg_push(parts, PARTS_MSG_KEY_TRIGGER, "i", VK_LBUTTON);
+		parts_msg_push(parts, PARTS_MSG_KEY_PRESS, "i", VK_LBUTTON);
 	}
 
-	// KEY_DOWN message fires every frame while held (not first frame)
+	// KEY_DOWN fires every frame while held (not first frame); KEY_PRESS repeats after 350ms/50ms
 	if (prev_clicking && cur_clicking && click_down_parts == parts->no) {
 		parts_msg_push(parts, PARTS_MSG_KEY_DOWN, "i", VK_LBUTTON);
+		click_down_repeat_ms += passed_time > 0 ? passed_time : 0;
+		if (click_down_repeat_ms >= (click_down_repeating ? 50 : 350)) {
+			click_down_repeat_ms = 0;
+			click_down_repeating = true;
+			if (clickable && (!parts_v2 || parts->delegate_index >= 0))
+				parts_hold_active = true;
+			parts_msg_push(parts, PARTS_MSG_KEY_PRESS, "i", VK_LBUTTON);
+		}
 	}
 
 	if (cur_clicking && click_down_parts == parts->no) {
@@ -680,9 +735,11 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 		parts_set_state(parts, PARTS_STATE_HOVERED);
 	}
 
-	// click event: only if the click down event had same parts number
+	// click event: only if the click down event had same parts number.
+	// Defer release for an active drag (AIN >= 11) so DRAG_END is delivered before MOUSE_CLICK.
 	if (clickable && prev_clicking && !cur_clicking
-			&& click_down_parts == parts->no) {
+			&& click_down_parts == parts->no
+			&& !(ain->version >= 11 && is_dragging && drag_parts == parts)) {
 		parts_play_sound(parts, PARTS_STATE_CLICKED);
 		if (parts->clickable || (game_dohnadohna && parts->widget))
 			clicked_parts = parts->no;
@@ -758,7 +815,11 @@ static void update_touch_click_capture(bool cur_clicking)
 			parts_msg_push(NULL, PARTS_MSG_KEY_UP, "i", VK_LBUTTON);
 		prev_clicking = false;
 		whole_lclick_down = false;
+		whole_key_repeat_ms[VK_LBUTTON] = 0;
+		whole_key_repeating[VK_LBUTTON] = false;
 		click_down_parts = 0;
+		click_down_repeat_ms = 0;
+		click_down_repeating = false;
 		drag_state_reset();
 		swipe_candidate = NULL;
 	}
@@ -772,6 +833,7 @@ void PE_UpdateInputState(int passed_time)
 {
 	Point cur_pos;
 	click_fired_this_frame = false;
+	parts_hold_active = false;
 	input_parts_poll_begin(parts_began_click && parts_input_enabled);
 	mouse_get_pos(&cur_pos.x, &cur_pos.y);
 	if (!parts_input_enabled) {
@@ -800,13 +862,6 @@ void PE_UpdateInputState(int passed_time)
 		swipe_candidate = find_swipe_target(cur_pos);
 		parts_clear_focus(ctrl_stack.active);
 	}
-	struct parts *parts;
-	// Iterate front-to-back (highest z first) for proper cursor consumption
-	PARTS_LIST_FOREACH_REVERSE(parts) {
-		parts_update_mouse(parts, cur_pos, cur_clicking, passed_time,
-				wheel_forward, wheel_back, &hover_consumed, &click_consumed);
-	}
-
 	if (parts_v2 && parts_began_click) {
 		if (cur_pos.x != parts_prev_pos.x || cur_pos.y != parts_prev_pos.y)
 			parts_msg_push(NULL, PARTS_MSG_MOUSE_MOVE, "ii", cur_pos.x, cur_pos.y);
@@ -819,13 +874,52 @@ void PE_UpdateInputState(int passed_time)
 		for (int i = 0; i < 3; i++) {
 			if (cur_btns[i] && !prev_btns[i]) {
 				*whole_downs[i] = true;
+				whole_key_repeat_ms[btns[i]] = 0;
+				whole_key_repeating[btns[i]] = false;
 				parts_msg_push(NULL, PARTS_MSG_KEY_TRIGGER, "i", btns[i]);
+				parts_msg_push(NULL, PARTS_MSG_KEY_PRESS, "i", btns[i]);
 			} else if (prev_btns[i] && cur_btns[i] && *whole_downs[i]) {
 				parts_msg_push(NULL, PARTS_MSG_KEY_DOWN, "i", btns[i]);
+				if (parts_key_repeat_advance(&whole_key_repeat_ms[btns[i]],
+						&whole_key_repeating[btns[i]], passed_time))
+					parts_msg_push(NULL, PARTS_MSG_KEY_PRESS, "i", btns[i]);
 			} else if (prev_btns[i] && !cur_btns[i] && *whole_downs[i]) {
 				*whole_downs[i] = false;
+				whole_key_repeat_ms[btns[i]] = 0;
+				whole_key_repeating[btns[i]] = false;
 				parts_msg_push(NULL, PARTS_MSG_MOUSE_CLICK, "iii", cur_pos.x, cur_pos.y, btns[i]);
 				parts_msg_push(NULL, PARTS_MSG_KEY_UP, "i", btns[i]);
+			}
+		}
+	}
+	struct parts *parts;
+	// Iterate front-to-back (highest z first) for proper cursor consumption
+	PARTS_LIST_FOREACH_REVERSE(parts) {
+		parts_update_mouse(parts, cur_pos, cur_clicking, passed_time,
+				wheel_forward, wheel_back, &hover_consumed, &click_consumed);
+	}
+
+	if (parts_v2 && parts_began_click) {
+		bool editing_text = text_box_can_edit(text_box_focus);
+		for (int vk = VK_BACK; vk < VK_NR_KEYCODES; vk++) {
+			bool cur = !editing_text && key_is_down(vk);
+			bool prev = whole_key_down[vk];
+			if (cur && !prev) {
+				whole_key_down[vk] = true;
+				whole_key_repeat_ms[vk] = 0;
+				whole_key_repeating[vk] = false;
+				parts_msg_push(NULL, PARTS_MSG_KEY_TRIGGER, "i", vk);
+				parts_msg_push(NULL, PARTS_MSG_KEY_PRESS, "i", vk);
+			} else if (prev && cur) {
+				parts_msg_push(NULL, PARTS_MSG_KEY_DOWN, "i", vk);
+				if (parts_key_repeat_advance(&whole_key_repeat_ms[vk],
+						&whole_key_repeating[vk], passed_time))
+					parts_msg_push(NULL, PARTS_MSG_KEY_PRESS, "i", vk);
+			} else if (prev && !cur) {
+				whole_key_down[vk] = false;
+				whole_key_repeat_ms[vk] = 0;
+				whole_key_repeating[vk] = false;
+				parts_msg_push(NULL, PARTS_MSG_KEY_UP, "i", vk);
 			}
 		}
 	}
@@ -835,7 +929,8 @@ void PE_UpdateInputState(int passed_time)
 
 	// Gesture disambiguation, Swipe, and Drag movement processing
 	if (cur_clicking && parts_began_click) {
-		bool cursor_moved = (cur_pos.x != parts_prev_pos.x || cur_pos.y != parts_prev_pos.y);
+		bool cursor_moved = prev_clicking
+				&& (cur_pos.x != parts_prev_pos.x || cur_pos.y != parts_prev_pos.y);
 		if (prev_clicking)
 			press_hold_ms += step_ms;
 
@@ -971,6 +1066,8 @@ void PE_UpdateInputState(int passed_time)
 
 	// Release handling
 	if (prev_clicking && !cur_clicking) {
+		click_down_repeat_ms = 0;
+		click_down_repeating = false;
 		swipe_candidate = NULL;
 		if (is_swiping && !swipe_inertia && swipe_parts) {
 			float speed = hypotf(swipe_vel.x, swipe_vel.y);
@@ -986,25 +1083,45 @@ void PE_UpdateInputState(int passed_time)
 			}
 		} else {
 			if (is_dragging && drag_parts) {
-				if (ain->version >= 11 && drag_parts->clickable
-						&& click_down_parts == drag_parts->no && !click_fired_this_frame
-						&& (drag_parts->local.pos.x != drag_initial_pos.x || drag_parts->local.pos.y != drag_initial_pos.y)
-						&& parts_hittest(drag_parts, PARTS_STATE_DEFAULT, cur_pos)) {
-					parts_msg_push(drag_parts, PARTS_MSG_MOUSE_CLICK,
-							"iii", cur_pos.x, cur_pos.y, VK_LBUTTON);
-					parts_msg_push(drag_parts, PARTS_MSG_KEY_UP, "i", VK_LBUTTON);
-				}
 				if (drop_target) {
 					parts_msg_push(drop_target, PARTS_MSG_DROPPED,
 							"iii", drag_parts->no, cur_pos.x, cur_pos.y);
 					parts_msg_push(drop_target, PARTS_MSG_DROP_LEAVE, "i", drag_parts->no);
 				}
-				if (ain->version >= 12) {
+				if (ain->version >= 14) {
+					parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "ii",
+							VK_LBUTTON, drop_target ? 0 : 1);
+				} else if (ain->version >= 12) {
 					parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "ib", VK_LBUTTON, false);
 				} else if (ain->version >= 11) {
 					parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "i", VK_LBUTTON);
 				} else if (drag_parts->draggable) {
 					parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "");
+				}
+				if (ain->version >= 11 && click_down_parts == drag_parts->no && !click_fired_this_frame) {
+					bool drag_enabled = !drag_parts->widget || drag_parts->widget->enabled;
+					bool drag_clickable = drag_enabled && (drag_parts->clickable || drag_parts->widget
+							|| drag_parts->scrollbar || drag_parts->component_type == 4);
+					if (drag_clickable && drag_parts->enable_input
+							&& (!parts_v2 || (drag_parts->controller_no == ctrl_stack.active && parts_is_visible(drag_parts)))
+							&& parts_hittest(drag_parts, PARTS_STATE_DEFAULT, cur_pos)) {
+						if (!drag_parts->draggable) {
+							if (ain->version < 14) {
+								parts_play_sound(drag_parts, PARTS_STATE_CLICKED);
+								if (drag_parts->clickable)
+									clicked_parts = drag_parts->no;
+							}
+							click_fired_this_frame = true;
+							if (drag_parts->component_type == 1 && drag_parts->widget) {
+								if (ain->version >= 14 && game_dohnadohna)
+									clicked_parts = drag_parts->no;
+								parts_widget_check(drag_parts, !drag_parts->widget->checked);
+							}
+						}
+						parts_msg_push(drag_parts, PARTS_MSG_MOUSE_CLICK,
+								"iii", cur_pos.x, cur_pos.y, VK_LBUTTON);
+					}
+					parts_msg_push(drag_parts, PARTS_MSG_KEY_UP, "i", VK_LBUTTON);
 				}
 			}
 			drag_state_reset();
@@ -1046,7 +1163,7 @@ void PE_UpdateInputState(int passed_time)
 		}
 	}
 
-	if (is_dragging || is_swiping)
+	if (is_dragging || is_swiping || parts_hold_active)
 		input_cancel_long_touch();
 
 	if (parts_began_click) {
@@ -1057,7 +1174,11 @@ void PE_UpdateInputState(int passed_time)
 		prev_clicking = false;
 		prev_rclicking = false;
 		prev_mclicking = false;
+		whole_lclick_down = false;
+		whole_rclick_down = false;
+		whole_mclick_down = false;
 		click_down_parts = 0;
+		reset_whole_key_state();
 	}
 	parts_prev_pos = cur_pos;
 	input_notify_parts_poll(parts_began_click, cur_clicking || cur_rclicking);
@@ -1119,10 +1240,21 @@ void PE_SetEnableInputProcess(int parts_no, bool enable)
 	struct parts *parts = parts_get(parts_no);
 	parts->enable_input = enable;
 	if (!enable) {
+		bool was_hovered = parts->is_hovered;
 		parts_set_focus(parts, false);
 		parts_input_reset_part(parts);
 		parts->is_hovered = false;
 		parts->hover_time = 0;
+		parts_set_state(parts, PARTS_STATE_DEFAULT);
+		if (parts_v2 && was_hovered) {
+			if (parts->linked_from >= 0) {
+				struct parts *lf = parts_try_get(parts->linked_from);
+				if (lf) parts_dirty(lf);
+			}
+			parts_engine_dirty();
+			if (parts_began_click)
+				parts_msg_push(parts, PARTS_MSG_MOUSE_LEAVE, "ii", parts_prev_pos.x, parts_prev_pos.y);
+		}
 	}
 }
 
@@ -1235,6 +1367,7 @@ void PE_EndInput(void)
 		whole_mclick_down = false;
 		click_down_parts = 0;
 		click_touch_press_id = 0;
+		reset_whole_key_state();
 		swipe_state_reset();
 	}
 	clicked_parts = 0;

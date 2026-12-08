@@ -143,8 +143,13 @@ static void DrawRipple_update(struct sact_sprite *sp)
 	}
 	gfx_update_texture_with_pixels(dst, pixels);
 	free(pixels);
-	struct texture *clip = sprite_get_texture(sact_get_sprite(plugin->clip_surface));
-	gfx_blend_da_daxsa(dst, 0, 0, clip, 0, 0, clip->w, clip->h);
+	if (plugin->clip_surface >= 0) {
+		struct sact_sprite *clip_sp = sact_try_get_sprite(plugin->clip_surface);
+		if (clip_sp) {
+			struct texture *clip = sprite_get_texture(clip_sp);
+			gfx_blend_da_daxsa(dst, 0, 0, clip, 0, 0, clip->w, clip->h);
+		}
+	}
 	sprite_dirty(sp);
 }
 
@@ -177,6 +182,7 @@ static int DrawRipple_Init(int surface)
 	plugin->width = 6;
 	plugin->height = 3;
 	plugin->time = 100;
+	plugin->clip_surface = -1;
 	plugin->nr_ripples = 384;
 	sprite_bind_plugin(sp, &plugin->p);
 	return 1;

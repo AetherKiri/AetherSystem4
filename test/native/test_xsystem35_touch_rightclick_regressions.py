@@ -131,6 +131,10 @@ enum {
     SDL_FINGERDOWN = 0x700,
     SDL_FINGERUP,
     SDL_FINGERMOTION,
+    SDL_AUDIODEVICEADDED = 0x1100,
+    SDL_AUDIODEVICEREMOVED,
+    SDL_RENDER_TARGETS_RESET = 0x2000,
+    SDL_RENDER_DEVICE_RESET,
     SDL_USEREVENT = 0x8000,
 };
 
@@ -138,6 +142,9 @@ enum {
     SDL_WINDOWEVENT_EXPOSED = 1,
     SDL_WINDOWEVENT_FOCUS_LOST = 2,
     SDL_WINDOWEVENT_FOCUS_GAINED = 3,
+    SDL_WINDOWEVENT_RESIZED = 4,
+    SDL_WINDOWEVENT_SIZE_CHANGED = 5,
+    SDL_WINDOWEVENT_RESTORED = 6,
 };
 
 enum {
@@ -184,6 +191,7 @@ typedef struct { Uint32 type; Uint32 timestamp; Sint32 which; } SDL_JoyDeviceEve
 typedef struct { Uint32 type; Uint32 timestamp; Sint32 which; Uint8 axis; int16_t value; } SDL_JoyAxisEvent;
 typedef struct { Uint32 type; Uint32 timestamp; Sint32 which; Uint8 hat; Uint8 value; } SDL_JoyHatEvent;
 typedef struct { Uint32 type; Uint32 timestamp; Sint32 which; Uint8 button; Uint8 state; } SDL_JoyButtonEvent;
+typedef struct { Uint32 type; Uint32 timestamp; Uint32 which; Uint8 iscapture; } SDL_AudioDeviceEvent;
 typedef struct { Uint32 type; Uint32 timestamp; Sint32 code; void *data1; void *data2; } SDL_UserEvent;
 
 typedef union SDL_Event {
@@ -198,6 +206,7 @@ typedef union SDL_Event {
     SDL_JoyAxisEvent jaxis;
     SDL_JoyHatEvent jhat;
     SDL_JoyButtonEvent jbutton;
+    SDL_AudioDeviceEvent adevice;
     SDL_UserEvent user;
 } SDL_Event;
 
@@ -337,8 +346,13 @@ int SDL_GetNumTouchFingers(SDL_TouchID touchID) {
 }
 
 // Stubs for xsystem35 subsystems referenced by event.c
+static int g_redraw_count = 0;
+static int g_render_reset_count = 0;
+static int g_audio_removed_count = 0;
+static int g_audio_retry_count = 0;
 void gfx_getViewSize(int *w, int *h) { *w = 640; *h = 480; }
-void gfx_requestRedraw(void) {}
+void gfx_requestRedraw(void) { g_redraw_count++; }
+void gfx_handleRenderReset(void) { g_render_reset_count++; }
 void gfx_convertEventCoordinates(SDL_Event *e) { (void)e; }
 bool gfx_isFullscreen(void) { return false; }
 void gfx_setFullscreen(bool on) { (void)on; }
@@ -348,6 +362,8 @@ bool sys_is_quit_requested(void) { return false; }
 void dbg_post_command(void *data) { (void)data; }
 void volume_on_window_focus(bool focus) { (void)focus; }
 void mixer_pause_all(bool pause) { (void)pause; }
+void mixer_handle_device_removed(void) { g_audio_removed_count++; }
+void mixer_retry_audio_device(void) { g_audio_retry_count++; }
 bool msgskip_isActivated(void) { return false; }
 void msgskip_activate(bool on) { (void)on; }
 bool modal_handle_event(const SDL_Event *e) { (void)e; return false; }

@@ -1445,12 +1445,14 @@ static void PartsEngine_GetConstructionSurfaceArea(int parts_no,
 
 static bool PartsEngine_SaveParts(int parts_no, struct page **save_data_buffer)
 {
-	return PE_SaveParts(parts_no, save_data_buffer);
+	return PE_SavePartsNative(parts_no, save_data_buffer)
+		|| PE_SaveParts(parts_no, save_data_buffer);
 }
 
 static bool PartsEngine_LoadParts(int parts_no, struct page **save_data_buffer)
 {
-	return PE_LoadParts(parts_no, save_data_buffer);
+	return PE_LoadParts(parts_no, save_data_buffer)
+		|| PE_LoadPartsNative(parts_no, save_data_buffer);
 }
 
 static void PartsEngine_Debug_GetSpriteRect(int parts_no,
@@ -3360,7 +3362,7 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(GetPartsMessageWindowShowLink, PE_GetPartsMessageWindowShowLink),
 	    HLL_EXPORT(AddMotionPos, PE_AddMotionPos_curve),
 	    HLL_EXPORT(AddMotionAlpha, PE_AddMotionAlpha_curve),
-	    HLL_TODO_EXPORT(AddMotionCG, PartsEngine_AddMotionCG),
+	    HLL_EXPORT(AddMotionCG, PE_AddMotionCG_curve),
 	    HLL_EXPORT(AddMotionHGaugeRate, PE_AddMotionHGaugeRate_curve),
 	    HLL_EXPORT(AddMotionVGaugeRate, PE_AddMotionVGaugeRate_curve),
 	    HLL_EXPORT(AddMotionNumeralNumber, PE_AddMotionNumeralNumber_curve),

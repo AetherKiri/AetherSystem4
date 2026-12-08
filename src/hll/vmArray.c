@@ -48,7 +48,10 @@ static void transform(struct page *array, int index, int (*func)(int, void *), v
 			array->values[i].i = func(array->values[i].i, data);
 		}
 	} else {
-		for (int i = -index - 1; i >= 0; --i) {
+		int start = -index - 1;
+		if (start >= array->nr_vars)
+			start = array->nr_vars - 1;
+		for (int i = start; i >= 0; --i) {
 			array->values[i].i = func(array->values[i].i, data);
 		}
 	}
@@ -149,47 +152,58 @@ struct vmarray_iter {
 	int index;
 };
 
+static bool vmarray_iter_next(struct vmarray_iter *iter, int *out)
+{
+	if (!iter->array || iter->index < 0 || iter->index >= iter->array->nr_vars)
+		return false;
+	*out = iter->array->values[iter->index++].i;
+	return true;
+}
+
 static int trans_add_array(int x, void *data)
 {
-	struct vmarray_iter *iter = data;
-	return clamp((int64_t)x + iter->array->values[iter->index++].i);
+	int rhs;
+	return vmarray_iter_next(data, &rhs) ? clamp((int64_t)x + rhs) : x;
 }
 
 static int trans_sub_array(int x, void *data)
 {
-	struct vmarray_iter *iter = data;
-	return clamp((int64_t)x - iter->array->values[iter->index++].i);
+	int rhs;
+	return vmarray_iter_next(data, &rhs) ? clamp((int64_t)x - rhs) : x;
 }
 
 static int trans_mul_array(int x, void *data)
 {
-	struct vmarray_iter *iter = data;
-	return clamp((int64_t)x * iter->array->values[iter->index++].i);
+	int rhs;
+	return vmarray_iter_next(data, &rhs) ? clamp((int64_t)x * rhs) : x;
 }
 
 static int trans_div_array(int x, void *data)
 {
-	struct vmarray_iter *iter = data;
-	int rhs = iter->array->values[iter->index++].i;
-	return rhs ? x / rhs : x;
+	int rhs;
+	if (!vmarray_iter_next(data, &rhs) || rhs == 0)
+		return x;
+	if (x == INT32_MIN && rhs == -1)
+		return INT32_MAX;
+	return x / rhs;
 }
 
 static int trans_and_array(int x, void *data)
 {
-	struct vmarray_iter *iter = data;
-	return x & iter->array->values[iter->index++].i;
+	int rhs;
+	return vmarray_iter_next(data, &rhs) ? (x & rhs) : x;
 }
 
 static int trans_or_array(int x, void *data)
 {
-	struct vmarray_iter *iter = data;
-	return x | iter->array->values[iter->index++].i;
+	int rhs;
+	return vmarray_iter_next(data, &rhs) ? (x | rhs) : x;
 }
 
 static int trans_xor_array(int x, void *data)
 {
-	struct vmarray_iter *iter = data;
-	return x ^ iter->array->values[iter->index++].i;
+	int rhs;
+	return vmarray_iter_next(data, &rhs) ? (x ^ rhs) : x;
 }
 
 static void vmArray_AddArray(struct page **d_array, int index, struct page *s_array)
@@ -279,6 +293,7 @@ static int count_if(struct page *array, int index, bool (*pred)(int, void *), vo
 	check_array(array);
 
 	int count = 0;
+	if (index < 0) index = 0;
 	for (int i = index; i < array->nr_vars; i++) {
 		if (pred(array->values[i].i, data))
 			count++;
@@ -318,6 +333,7 @@ static void replace(struct page *array, int index, int n, bool (*pred)(int, void
 		return;
 	check_array(array);
 
+	if (index < 0) index = 0;
 	for (int i = index; i < array->nr_vars; i++) {
 		if (pred(array->values[i].i, data))
 			array->values[i].i = n;
@@ -364,7 +380,10 @@ static int find(struct page *array, int index, bool (*pred)(int, void *), void *
 			}
 		}
 	} else {
-		for (int i = -index - 1; i >= 0; --i) {
+		int start = -index - 1;
+		if (start >= array->nr_vars)
+			start = array->nr_vars - 1;
+		for (int i = start; i >= 0; --i) {
 			if (pred(array->values[i].i, data)) {
 				*out_index = i;
 				return 1;
@@ -402,6 +421,8 @@ static int vmArray_GrepRangeNum(struct page *array, int index, int min, int max,
 
 static int vmArray_GrepLowOrder(struct page *s_array, int index, struct page **d_array_, int *out_index)
 {
+	if (!s_array || !d_array_ || !*d_array_ || !out_index)
+		return 0;
 	struct page *d_array = *d_array_;
 	check_array(s_array);
 	check_array(d_array);
@@ -409,8 +430,9 @@ static int vmArray_GrepLowOrder(struct page *s_array, int index, struct page **d
 	if (index < 0)
 		VM_ERROR("not implemented");
 
+	int limit = min(s_array->nr_vars, d_array->nr_vars);
 	int min_index = -1, min_value = INT_MAX;
-	for (int i = index; i < s_array->nr_vars; i++) {
+	for (int i = index; i < limit; i++) {
 		if (d_array->values[i].i)
 			continue;
 		int val = s_array->values[i].i;
@@ -428,6 +450,8 @@ static int vmArray_GrepLowOrder(struct page *s_array, int index, struct page **d
 
 static int vmArray_GrepHighOrder(struct page *s_array, int index, struct page **d_array_, int *out_index)
 {
+	if (!s_array || !d_array_ || !*d_array_ || !out_index)
+		return 0;
 	struct page *d_array = *d_array_;
 	check_array(s_array);
 	check_array(d_array);
@@ -435,8 +459,9 @@ static int vmArray_GrepHighOrder(struct page *s_array, int index, struct page **
 	if (index < 0)
 		VM_ERROR("not implemented");
 
+	int limit = min(s_array->nr_vars, d_array->nr_vars);
 	int max_index = -1, max_value = INT_MIN;
-	for (int i = index; i < s_array->nr_vars; i++) {
+	for (int i = index; i < limit; i++) {
 		if (d_array->values[i].i)
 			continue;
 		int val = s_array->values[i].i;
@@ -459,12 +484,16 @@ static void map_predicate(struct page *s_array, int index, bool (*pred)(int, voi
 	check_array(s_array);
 	check_array(d_array);
 
+	int limit = min(s_array->nr_vars, d_array->nr_vars);
 	if (index >= 0) {
-		for (int i = index; i < s_array->nr_vars; i++) {
+		for (int i = index; i < limit; i++) {
 			d_array->values[i].i = pred(s_array->values[i].i, data) ? 1 : 0;
 		}
 	} else {
-		for (int i = -index - 1; i >= 0; --i) {
+		int start = index == INT_MIN ? limit - 1 : -index - 1;
+		if (start >= limit)
+			start = limit - 1;
+		for (int i = start; i >= 0; --i) {
 			d_array->values[i].i = pred(s_array->values[i].i, data) ? 1 : 0;
 		}
 	}
@@ -509,13 +538,17 @@ static void set_if(struct page *s_array, int index, bool (*pred)(int, void *), v
 	check_array(s_array);
 	check_array(d_array);
 
+	int limit = min(s_array->nr_vars, d_array->nr_vars);
 	if (index >= 0) {
-		for (int i = index; i < s_array->nr_vars; i++) {
+		for (int i = index; i < limit; i++) {
 			if (pred(s_array->values[i].i, data))
 				d_array->values[i].i = 1;
 		}
 	} else {
-		for (int i = -index - 1; i >= 0; --i) {
+		int start = index == INT_MIN ? limit - 1 : -index - 1;
+		if (start >= limit)
+			start = limit - 1;
+		for (int i = start; i >= 0; --i) {
 			if (pred(s_array->values[i].i, data))
 				d_array->values[i].i = 1;
 		}
@@ -694,9 +727,13 @@ static int vmArray_AroundHexa(struct page *array, int width, int height, int x, 
 
 static int vmArray_PaintRect(struct page **array_, int width, int height, int x, int y, int length)
 {
+	if (!array_ || !*array_)
+		return 0;
 	struct page *array = *array_;
 	check_array(array);
-	if (array->nr_vars < width * height || x >= width || y >= height || length < 0)
+	if (width <= 0 || height <= 0 || x < 0 || x >= width || y < 0 || y >= height || length < 0)
+		return 0;
+	if ((int64_t)width * height > array->nr_vars)
 		return 0;
 
 	int size = width * height;
@@ -733,10 +770,14 @@ static int vmArray_PaintRect(struct page **array_, int width, int height, int x,
 
 static int vmArray_PaintHexa(struct page **array_, int width, int height, int cx, int cy, int length)
 {
+	if (!array_ || !*array_)
+		return 0;
 	struct page *array = *array_;
 	check_array(array);
 
-	if (width <= 0 || height <= 0 || cx >= width || cy >= height || length < 0)
+	if (width <= 0 || height <= 0 || cx < 0 || cx >= width || cy < 0 || cy >= height || length < 0)
+		return 0;
+	if ((int64_t)width * height > array->nr_vars)
 		return 0;
 
 	for (int y = 0; y < height; y++) {

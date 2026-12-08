@@ -312,8 +312,142 @@ void sts_mixer_mix_audio(sts_mixer_t* mixer, void* output, unsigned int samples)
   int*                out_32 = (int*)output;
   float*              out_float = (float*)output;
 
+  if (samples == 0)
+    return;
+
+  if (mixer->voice_count == 0) {
+    size_t sample_bytes = 0;
+    switch (mixer->audio_format) {
+      case STS_MIXER_SAMPLE_FORMAT_8:     sample_bytes = 1; break;
+      case STS_MIXER_SAMPLE_FORMAT_16:    sample_bytes = 2; break;
+      case STS_MIXER_SAMPLE_FORMAT_32:    sample_bytes = 4; break;
+      case STS_MIXER_SAMPLE_FORMAT_FLOAT: sample_bytes = sizeof(float); break;
+    }
+    if (sample_bytes)
+      memset(output, 0, (size_t)samples * 2 * sample_bytes);
+    return;
+  }
+
   // mix all voices
   advance = 1.0f / (float)mixer->frequency;
+
+  if (mixer->audio_format == STS_MIXER_SAMPLE_FORMAT_FLOAT) {
+    memset(out_float, 0, (size_t)samples * 2 * sizeof(float));
+    for (i = 0; i < mixer->voice_count; ++i) {
+      voice = &mixer->voices[i];
+      if (voice->state == STS_MIXER_VOICE_STREAMING) {
+        sts_mixer_stream_t* stream = voice->stream;
+        unsigned int rem = samples;
+        float* dst = out_float;
+        if (stream->sample.audio_format == STS_MIXER_SAMPLE_FORMAT_FLOAT) {
+          if (stream->sample.frequency == mixer->frequency &&
+              voice->position == (float)(int)voice->position) {
+            int pos_frames = (int)voice->position;
+            float gain = voice->gain;
+            while (rem > 0) {
+              int len_frames = (int)(stream->sample.length / 2);
+              if (pos_frames >= len_frames) {
+                int status = stream->callback(&stream->sample, stream->userdata);
+                pos_frames = 0;
+                if (status == STS_STREAM_COMPLETE || stream->sample.length < 2) {
+                  sts_mixer_stop_voice(mixer, i);
+                  goto next_voice_float;
+                }
+                gain = voice->gain;
+                len_frames = (int)(stream->sample.length / 2);
+              }
+              unsigned int avail = (unsigned int)(len_frames - pos_frames);
+              unsigned int chunk = rem < avail ? rem : avail;
+              const float* src = (const float*)stream->sample.data + (size_t)pos_frames * 2;
+              for (unsigned int k = 0; k < chunk; ++k) {
+                dst[k * 2]     += sts_mixer__clamp_sample(src[k * 2] * gain);
+                dst[k * 2 + 1] += sts_mixer__clamp_sample(src[k * 2 + 1] * gain);
+              }
+              pos_frames += (int)chunk;
+              dst += chunk * 2;
+              rem -= chunk;
+            }
+            voice->position = (float)pos_frames;
+          } else {
+            float step = (float)stream->sample.frequency * advance;
+            float pos = voice->position;
+            float gain = voice->gain;
+            const float* src = (const float*)stream->sample.data;
+            unsigned int slen = stream->sample.length;
+            while (rem > 0) {
+              position = ((unsigned int)(int)pos) * 2;
+              if (position + 1 >= slen) {
+                int status = stream->callback(&stream->sample, stream->userdata);
+                pos = 0.0f;
+                position = 0;
+                if (status == STS_STREAM_COMPLETE || stream->sample.length < 2) {
+                  sts_mixer_stop_voice(mixer, i);
+                  goto next_voice_float;
+                }
+                gain = voice->gain;
+                src = (const float*)stream->sample.data;
+                slen = stream->sample.length;
+                step = (float)stream->sample.frequency * advance;
+              }
+              dst[0] += sts_mixer__clamp_sample(src[position] * gain);
+              dst[1] += sts_mixer__clamp_sample(src[position + 1] * gain);
+              pos += step;
+              dst += 2;
+              --rem;
+            }
+            voice->position = pos;
+          }
+        } else {
+          float step = (float)stream->sample.frequency * advance;
+          while (rem > 0) {
+            int status = 1;
+            position = ((int)voice->position) * 2;
+            if (position + 1 >= stream->sample.length) {
+              status = stream->callback(&stream->sample, stream->userdata);
+              voice->position = 0.0f;
+              position = 0;
+            }
+            if (status == STS_STREAM_COMPLETE || stream->sample.length < 2) {
+              sts_mixer_stop_voice(mixer, i);
+              goto next_voice_float;
+            }
+            dst[0] += sts_mixer__clamp_sample(sts_mixer__get_sample(&stream->sample, position) * voice->gain);
+            dst[1] += sts_mixer__clamp_sample(sts_mixer__get_sample(&stream->sample, position + 1) * voice->gain);
+            voice->position += step;
+            dst += 2;
+            --rem;
+          }
+        }
+      } else if (voice->state == STS_MIXER_VOICE_PLAYING) {
+        float step = (float)voice->sample->frequency * advance * voice->pitch;
+        float lpan = 0.5f - voice->pan;
+        float rpan = 0.5f + voice->pan;
+        float gain = voice->gain;
+        float* dst = out_float;
+        for (unsigned int rem = samples; rem > 0; --rem, dst += 2) {
+          position = (int)voice->position;
+          if (position < voice->sample->length) {
+            sample = sts_mixer__clamp_sample(sts_mixer__get_sample(voice->sample, position) * gain);
+            dst[0] += sts_mixer__clamp_sample(sample * lpan);
+            dst[1] += sts_mixer__clamp_sample(sample * rpan);
+            voice->position += step;
+          } else {
+            sts_mixer__reset_voice(mixer, i);
+            break;
+          }
+        }
+      }
+next_voice_float:
+      ;
+    }
+    float mgain = mixer->gain;
+    unsigned int total_floats = samples * 2;
+    for (unsigned int k = 0; k < total_floats; ++k) {
+      out_float[k] = sts_mixer__clamp_sample(out_float[k] * mgain);
+    }
+    return;
+  }
+
   for (; samples > 0; --samples) {
     left = right = 0.0f;
     for (i = 0; i < mixer->voice_count; ++i) {

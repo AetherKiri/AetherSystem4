@@ -169,9 +169,11 @@ static uint32_t read_unsigned_bits(struct bit_reader* br, unsigned bits)
 
 static int32_t read_signed_bits(struct bit_reader* br, unsigned bits)
 {
+	if (bits == 0)
+		return 0;
 	uint32_t u = read_unsigned_bits(br, bits);
-	if (bits < 32 && u & 1 << (bits - 1))
-		u |= ~((1 << bits) - 1);  // sign extension
+	if (bits < 32 && (u & (1u << (bits - 1))))
+		u |= ~((1u << bits) - 1u);  // sign extension
 	return (int32_t)u;
 }
 

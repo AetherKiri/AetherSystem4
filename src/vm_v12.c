@@ -112,23 +112,34 @@ static void resize_array_mode(int slot, int count, bool construct)
 	int keep_elems = min(count, old_count);
 	int keep = keep_elems * width;
 	memcpy(page->values, old->values, keep * sizeof(*page->values));
+	for (int i = keep_elems; i < count; i++) {
+		if (type.data == AIN_STRUCT) {
+			if (!construct && ain->version < 14)
+				page->values[i * width].i = alloc_struct(type.struc);
+			else
+				page->values[i * width].i = -1;
+		} else {
+			variable_init_typed(&page->values[i * width], &type, false, false);
+		}
+	}
+	// Publish the resized page before running element destructors or
+	// constructors so re-entrant array mutations cannot access or free `old`.
+	heap_set_page(slot, page);
 	for (int i = keep_elems; i < old_count; i++)
 		elem_value_fini(&old->values[i * width], &type, true);
 	free_page(old);
-	heap_set_page(slot, page);
-	for (int i = keep_elems; i < count; i++) {
-		if (type.data == AIN_STRUCT) {
-			if (construct) {
-				int object = alloc_struct(type.struc);
-				page->values[i * width].i = object;
-				init_struct(type.struc, object);
-			} else if (ain->version < 14) {
-				page->values[i * width].i = alloc_struct(type.struc);
-			} else {
-				page->values[i * width].i = -1;
-			}
-		} else {
-			variable_init_typed(&page->values[i * width], &type, false, false);
+	if (type.data == AIN_STRUCT && construct) {
+		for (int i = keep_elems; i < count; i++) {
+			struct page *cur = heap_get_page(slot);
+			if (!cur || cur->type != ARRAY_PAGE || i >= v12_array_length(cur))
+				break;
+			int object = alloc_struct(type.struc);
+			cur = heap_get_page(slot);
+			int prev = cur->values[i * width].i;
+			cur->values[i * width].i = object;
+			if (prev >= 0)
+				heap_unref(prev);
+			init_struct(type.struc, object);
 		}
 	}
 }
@@ -158,10 +169,16 @@ static void set_element(int slot, int index, const union vm_value *value)
 	if (index < 0 || index >= v12_array_length(p))
 		VM_ERROR("Array index out of bounds: %d", index);
 	union vm_value copy[3] = {0};
+	union vm_value old_val[3] = {0};
 	elem_value_copy(copy, value, &type);
-	elem_value_fini(&p->values[index * width], &type, true);
 	p = heap_get_page(slot);
+	if (!p || index < 0 || index >= v12_array_length(p)) {
+		elem_value_fini(copy, &type, true);
+		VM_ERROR("Array index out of bounds: %d", index);
+	}
+	memcpy(old_val, p->values + index * width, width * sizeof(*old_val));
 	memcpy(p->values + index * width, copy, width * sizeof(*copy));
+	elem_value_fini(old_val, &type, true);
 }
 
 static void erase_elements_range(int slot, int index, int count)
@@ -173,17 +190,19 @@ static void erase_elements_range(int slot, int index, int count)
 		return;
 	if (count > size - index)
 		count = size - index;
-	for (int k = 0; k < count; k++) {
-		p = heap_get_page(slot);
-		elem_value_fini(&p->values[(index + k) * width], &type, true);
-	}
-	p = heap_get_page(slot);
-	size = v12_array_length(p);
-	if (index + count > size)
-		count = max(0, size - index);
+	int removed_slots = count * width;
+	union vm_value stack_removed[24];
+	union vm_value *removed = removed_slots <= 24
+		? stack_removed
+		: xmalloc((size_t)removed_slots * sizeof(*removed));
+	memcpy(removed, p->values + index * width, (size_t)removed_slots * sizeof(*removed));
 	memmove(p->values + index * width, p->values + (index + count) * width,
-		(size - index - count) * width * sizeof(*p->values));
-	p->nr_vars -= count * width;
+		(size_t)(size - index - count) * width * sizeof(*p->values));
+	p->nr_vars -= removed_slots;
+	for (int k = 0; k < count; k++)
+		elem_value_fini(&removed[k * width], &type, true);
+	if (removed != stack_removed)
+		free(removed);
 }
 
 static void erase_element(int slot, int index)
@@ -321,14 +340,23 @@ static void insert_element(int slot, int index, union vm_value *value)
 		index = index < 0 ? 0 : size;
 	}
 	union vm_value copy[3] = {0};
+	union vm_value old_val[3] = {0};
 	elem_value_copy(copy, value, &type);
 	resize_array_mode(slot, size + 1, false);
 	p = heap_get_page(slot);
-	elem_value_fini(&p->values[size * width], &type, true);
-	p = heap_get_page(slot);
+	int cur_size = v12_array_length(p);
+	if (cur_size <= 0) {
+		elem_value_fini(copy, &type, true);
+		return;
+	}
+	int tail = cur_size - 1;
+	if (index > tail)
+		index = tail;
+	memcpy(old_val, p->values + tail * width, width * sizeof(*old_val));
 	memmove(p->values + (index + 1) * width, p->values + index * width,
-		(size - index) * width * sizeof(*p->values));
+		(size_t)(tail - index) * width * sizeof(*p->values));
 	memcpy(p->values + index * width, copy, width * sizeof(*copy));
+	elem_value_fini(old_val, &type, true);
 }
 
 static bool equal_element(int slot, int index, union vm_value *value)
@@ -500,6 +528,26 @@ static bool array_arg_is_owned_value_temp(struct ain_hll_function *f, int arg_id
 	return parameter == AIN_STRUCT || parameter == AIN_ARRAY || parameter == AIN_DELEGATE;
 }
 
+static const struct ain *s_dtor_cache_ain = NULL;
+static int8_t *s_struct_may_run_dtor = NULL;
+static int s_struct_may_run_dtor_cap = 0;
+
+static void ensure_dtor_cache(void)
+{
+	if (!ain)
+		return;
+	if (s_dtor_cache_ain == ain && s_struct_may_run_dtor_cap >= ain->nr_structures)
+		return;
+	s_dtor_cache_ain = ain;
+	if (ain->nr_structures > s_struct_may_run_dtor_cap) {
+		s_struct_may_run_dtor = xrealloc(s_struct_may_run_dtor,
+				(size_t)ain->nr_structures * sizeof(int8_t));
+		s_struct_may_run_dtor_cap = ain->nr_structures;
+	}
+	if (ain->nr_structures > 0)
+		memset(s_struct_may_run_dtor, -1, (size_t)ain->nr_structures * sizeof(int8_t));
+}
+
 static bool type_may_run_destructor(enum ain_data_type data, int struc,
 		const struct ain_type *sub, int depth)
 {
@@ -510,14 +558,25 @@ static bool type_may_run_destructor(enum ain_data_type data, int struc,
 	case AIN_ARRAY_STRUCT: {
 		if (!ain || struc < 0 || struc >= ain->nr_structures)
 			return true;
+		ensure_dtor_cache();
+		int8_t cached = s_struct_may_run_dtor[struc];
+		if (cached >= 0)
+			return cached != 0;
 		struct ain_struct *s = &ain->structures[struc];
-		if (s->destructor > 0)
+		if (s->destructor > 0) {
+			s_struct_may_run_dtor[struc] = 1;
 			return true;
+		}
 		for (int i = 0; i < s->nr_members; i++) {
 			const struct ain_type *mt = &s->members[i].type;
-			if (type_may_run_destructor(mt->data, mt->struc, mt->array_type, depth + 1))
+			if (type_may_run_destructor(mt->data, mt->struc, mt->array_type, depth + 1)) {
+				if (depth == 0)
+					s_struct_may_run_dtor[struc] = 1;
 				return true;
+			}
 		}
+		if (depth == 0)
+			s_struct_may_run_dtor[struc] = 0;
 		return false;
 	}
 	case AIN_ARRAY:
@@ -572,11 +631,20 @@ static void move_insert_element(int slot, int index, int val_slot)
 	}
 	resize_array_mode(slot, size + 1, false);
 	p = heap_get_page(slot);
-	elem_value_fini(&p->values[size * width], &type, true);
-	p = heap_get_page(slot);
+	int cur_size = v12_array_length(p);
+	if (cur_size <= 0) {
+		heap_unref(val_slot);
+		return;
+	}
+	int tail = cur_size - 1;
+	if (index > tail)
+		index = tail;
+	union vm_value old_val[3] = {0};
+	memcpy(old_val, p->values + tail * width, width * sizeof(*old_val));
 	memmove(p->values + (index + 1) * width, p->values + index * width,
-		(size - index) * width * sizeof(*p->values));
+		(size_t)(tail - index) * width * sizeof(*p->values));
 	p->values[index * width].i = val_slot;
+	elem_value_fini(old_val, &type, true);
 }
 
 static void cleanup_array_value_args(struct ain_hll_function *f, int parameter, union vm_value args[8][3])
@@ -682,7 +750,8 @@ static bool array_call(struct ain_hll_function *f, int parameter)
 		int new_size = max(args[1][0].i, 0);
 		resize_array(slot, new_size);
 		if (f->nr_arguments == 3)
-			for (int i = size; i < new_size; i++) set_element(slot, i, args[2]);
+			for (int i = size; i < new_size && i < v12_array_length(heap_get_page(slot)); i++)
+				set_element(slot, i, args[2]);
 	} else if (!strcmp(name, "Free") || !strcmp(name, "Clear")) {
 		resize_array(slot, 0);
 	} else if (!strcmp(name, "Numof") || !strcmp(name, "Count")
@@ -704,10 +773,10 @@ static bool array_call(struct ain_hll_function *f, int parameter)
 		if (!is_emplace) {
 			if (can_move) {
 				p = heap_get_page(slot);
-				elem_value_fini(&p->values[size], &elem_t, true);
-				p = heap_get_page(slot);
+				union vm_value old_val = p->values[size];
 				p->values[size].i = args[1][0].i;
 				args[1][0].i = -1;
+				elem_value_fini(&old_val, &elem_t, true);
 			} else {
 				set_element(slot, size, args[1]);
 			}
@@ -819,11 +888,16 @@ static bool array_call(struct ain_hll_function *f, int parameter)
 		}
 		for (int i = 0; i < count; i++) {
 			p = heap_get_page(slot);
-			elem_value_fini(&p->values[(dst_at + i) * width], &type, true);
-			p = heap_get_page(slot);
-			if (dst_at + i >= v12_array_length(p))
+			if (!p || dst_at + i >= v12_array_length(p)) {
+				for (int j = i; j < count; j++)
+					elem_value_fini(copy + j * width, &type, true);
+				free(copy);
 				VM_ERROR("Array.Copy destination changed during assignment");
+			}
+			union vm_value old_val[3] = {0};
+			memcpy(old_val, p->values + (dst_at + i) * width, width * sizeof(*old_val));
 			memcpy(p->values + (dst_at + i) * width, copy + i * width, width * sizeof(*copy));
+			elem_value_fini(old_val, &type, true);
 		}
 		free(copy);
 		stack_push(count);
@@ -864,10 +938,9 @@ static bool array_call(struct ain_hll_function *f, int parameter)
 		result->nr_vars = count * width;
 		stack_push(heap_alloc_page(result));
 	} else if (!strcmp(name, "Remain")) {
-		for (int i = 0; i < size; ) {
+		for (int i = 0; i < v12_array_length(heap_get_page(slot)); ) {
 			if (!predicate(slot, i, args[1])) {
 				erase_element(slot, i);
-				size--;
 			} else {
 				i++;
 			}
@@ -961,9 +1034,9 @@ static bool array_call(struct ain_hll_function *f, int parameter)
 				erased = true;
 			}
 		} else if (is_hll_func_type(f->arguments[1].type.data)) {
-			for (int i = 0; i < size; ) {
+			for (int i = 0; i < v12_array_length(heap_get_page(slot)); ) {
 				if (predicate(slot, i, args[1])) {
-					erase_element(slot, i); size--; erased = true;
+					erase_element(slot, i); erased = true;
 					if (!strcmp(name, "Erase")) break;
 				} else i++;
 			}
@@ -977,10 +1050,12 @@ static bool array_call(struct ain_hll_function *f, int parameter)
 					VM_ERROR("Array.Erase element types differ");
 				for (int j = 0; j < src_size; j++) {
 					src = heap_get_page(src_slot);
-					for (int i = 0; i < size; i++) {
+					if (!src || j >= v12_array_length(src))
+						break;
+					int cur_size = v12_array_length(heap_get_page(slot));
+					for (int i = 0; i < cur_size; i++) {
 						if (equal_element(slot, i, src->values + j * width)) {
 							erase_element(slot, i);
-							size--;
 							erased = true;
 							break;
 						}
@@ -994,8 +1069,12 @@ static bool array_call(struct ain_hll_function *f, int parameter)
 		int count = f->nr_arguments == 4 ? max(args[2][0].i, 0) : size;
 		if (first > size) first = size;
 		if (count > size - first) count = size - first;
-		for (int i = first; i < first + count; i++) set_element(slot, i, args[f->nr_arguments - 1]);
-		stack_push(count);
+		int filled = 0;
+		for (int i = first; i < first + count && i < v12_array_length(heap_get_page(slot)); i++) {
+			set_element(slot, i, args[f->nr_arguments - 1]);
+			filled++;
+		}
+		stack_push(filled);
 	} else if (!strcmp(name, "Reverse")) {
 		struct ain_type type = element_type(p);
 		int width = type_stride(&type);
@@ -1851,6 +1930,10 @@ static struct string *replace_regex_string(struct string *s, struct string *patt
 				if (rep_utf[r] == '$' && r + 1 < rep_len) {
 					char nc = rep_utf[r + 1];
 					if (nc == '$') {
+						if (out_len + 4 > out_cap) {
+							out_cap *= 2;
+							out_utf = xrealloc(out_utf, out_cap);
+						}
 						out_utf[out_len++] = '$';
 						r++;
 						continue;
@@ -2540,6 +2623,52 @@ bool v12_builtin_library(const char *name)
 	return false;
 }
 
+enum v12_builtin_lib {
+	V12_LIB_NONE = 0,
+	V12_LIB_SYSTEM,
+	V12_LIB_ARRAY,
+	V12_LIB_DELEGATE,
+	V12_LIB_STRING,
+	V12_LIB_INT,
+	V12_LIB_FLOAT,
+};
+
+static const struct ain *s_v12_lib_ain = NULL;
+static uint8_t *s_v12_lib_kind = NULL;
+static int s_v12_lib_cap = 0;
+
+static void ensure_v12_lib_cache(void)
+{
+	if (s_v12_lib_ain == ain && s_v12_lib_cap >= ain->nr_libraries)
+		return;
+	s_v12_lib_ain = ain;
+	if (ain->nr_libraries > s_v12_lib_cap) {
+		s_v12_lib_kind = xrealloc(s_v12_lib_kind, (size_t)ain->nr_libraries);
+		s_v12_lib_cap = ain->nr_libraries;
+	}
+	for (int i = 0; i < ain->nr_libraries; i++) {
+		const char *name = ain->libraries[i].name;
+		uint8_t kind = V12_LIB_NONE;
+		if (ain->version >= 11) {
+			if (!strcmp(name, "system")) kind = V12_LIB_SYSTEM;
+			else if (!strcmp(name, "Array")) kind = V12_LIB_ARRAY;
+			else if (!strcmp(name, "Delegate")) kind = V12_LIB_DELEGATE;
+		}
+		if (kind == V12_LIB_NONE) {
+			if (!strcmp(name, "String")) kind = V12_LIB_STRING;
+			else if (!strcmp(name, "Int")) kind = V12_LIB_INT;
+			else if (!strcmp(name, "Float")) kind = V12_LIB_FLOAT;
+		}
+		s_v12_lib_kind[i] = kind;
+	}
+}
+
+void v12_reset_caches(void)
+{
+	s_dtor_cache_ain = NULL;
+	s_v12_lib_ain = NULL;
+}
+
 bool v12_hll_call(int library, int function, int type_parameter)
 {
 	if (!ain || ain->version < 8)
@@ -2547,15 +2676,18 @@ bool v12_hll_call(int library, int function, int type_parameter)
 	if (library < 0 || library >= ain->nr_libraries || function < 0
 			|| function >= ain->libraries[library].nr_functions)
 		VM_ERROR("Invalid AIN v12 HLL call: %d.%d", library, function);
-	struct ain_library *lib = &ain->libraries[library];
-	struct ain_hll_function *f = &lib->functions[function];
-	if (ain->version >= 11) {
-		if (!strcmp(lib->name, "system")) return system_call_hll(f);
-		if (!strcmp(lib->name, "Array")) return array_call(f, type_parameter);
-		if (!strcmp(lib->name, "Delegate")) return delegate_call_hll(f);
+	ensure_v12_lib_cache();
+	uint8_t kind = s_v12_lib_kind[library];
+	if (kind == V12_LIB_NONE)
+		return false;
+	struct ain_hll_function *f = &ain->libraries[library].functions[function];
+	switch (kind) {
+	case V12_LIB_SYSTEM:   return system_call_hll(f);
+	case V12_LIB_ARRAY:    return array_call(f, type_parameter);
+	case V12_LIB_DELEGATE: return delegate_call_hll(f);
+	case V12_LIB_STRING:   return string_call(f);
+	case V12_LIB_INT:      return int_call_hll(f);
+	case V12_LIB_FLOAT:    return float_call_hll(f);
+	default:               return false;
 	}
-	if (!strcmp(lib->name, "String")) return string_call(f);
-	if (!strcmp(lib->name, "Int")) return int_call_hll(f);
-	if (!strcmp(lib->name, "Float")) return float_call_hll(f);
-	return false;
 }

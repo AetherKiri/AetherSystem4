@@ -96,7 +96,9 @@ struct gsave_global {
 	enum ain_data_type type;
 	int32_t value;
 	char *name;
-	int32_t unknown;  // version <=5, always 1?
+	int32_t unknown;   // version <=5, always 1?
+	int32_t sub_type;  // version 9+
+	int32_t value2;    // version 9+
 };
 
 struct gsave_array {
@@ -132,6 +134,7 @@ struct gsave_struct_def {
 struct gsave_field_def {
 	enum ain_data_type type;
 	char *name;
+	int32_t sub_type;  // version 9+
 };
 
 struct gsave *gsave_create(int version, const char *key, int nr_ain_globals, const char *group);
@@ -172,12 +175,13 @@ struct rsave {
 	struct rsave_return_record *return_records;
 	int32_t uk2;  // always zero
 	int32_t uk3;  // always zero
-	int32_t uk4;  // always zero
+	int32_t uk4;  // count of (int32_t, int32_t) pairs in uk4_pairs
 	int32_t next_seq;  // version 9+
 	int32_t nr_heap_objs;
 	void **heap;  // pointers to `struct rsave_heap_xxx` or rsave_null
 	int32_t nr_func_names;  // version 6+
 	char **func_names;
+	int32_t *uk4_pairs;  // uk4 * 2 int32 values
 };
 
 enum rsave_frame_type {

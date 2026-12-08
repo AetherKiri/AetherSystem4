@@ -29,6 +29,7 @@
 #include "hub/controller_runtime.h"
 #endif
 #ifdef __ANDROID__
+#include <SDL_syswm.h>
 #include <dlfcn.h>
 #include <time.h>
 #include <unistd.h>
@@ -231,19 +232,53 @@ static struct shader default_shader;
 static GLuint main_surface_fb;
 static GLuint offscreen_draw_fbo;
 static GLuint offscreen_read_fbo;
+#ifdef __SWITCH__
+#define SWITCH_FRAME_FENCE_SLOTS 2
+static GLsync switch_frame_fences[SWITCH_FRAME_FENCE_SLOTS];
+static unsigned switch_frame_fence_slot = 0;
+static size_t switch_deleted_vram_bytes = 0;
+static void switch_release_frame_fences(bool delete_gl)
+{
+	for (unsigned i = 0; i < SWITCH_FRAME_FENCE_SLOTS; i++) {
+		if (delete_gl && switch_frame_fences[i])
+			glDeleteSync(switch_frame_fences[i]);
+		switch_frame_fences[i] = NULL;
+	}
+	switch_frame_fence_slot = 0;
+	switch_deleted_vram_bytes = 0;
+}
+void gfx_switch_drain_deleted_textures(void)
+{
+	if (switch_deleted_vram_bytes > 0 && sdl.gl.context && SDL_GL_GetCurrentContext() == sdl.gl.context) {
+		glFinish();
+		switch_deleted_vram_bytes = 0;
+	}
+}
+#endif
 static GLuint offscreen_draw_tex;
 static GLuint offscreen_read_tex;
 static GLuint pinned_draw_tex;
 static bool pinned_draw_bound;
+#define PINNED_DRAW_STACK_MAX 8
+static GLuint pinned_draw_stack[PINNED_DRAW_STACK_MAX];
+static int pinned_draw_depth;
 static struct texture main_surface;
 static struct texture *view = &main_surface;
 static GLint max_texture_size;
+static bool rgb_fbo_supported = true;
+
+static inline GLenum gfx_rgb_texture_format(void)
+{
+	return rgb_fbo_supported ? GL_RGB : GL_RGBA;
+}
 
 struct tracked_tex_entry {
 	GLuint handle;
 	int w, h;
 	GLenum internal_format;
 	bool skip_backup;
+	bool rgb_only;
+	bool has_remap_alias;
 	uint8_t state; /* 0 = empty, 1 = occupied, 2 = tombstone */
 };
 
@@ -255,6 +290,7 @@ struct backup_tex_entry {
 	GLint mag_filter;
 	GLint wrap_s;
 	GLint wrap_t;
+	bool rgb_only;
 	uint8_t *pixels;
 };
 
@@ -288,6 +324,7 @@ static struct reset_cb_entry *reset_callbacks = NULL;
 static size_t nr_reset_callbacks = 0;
 static bool gfx_initialized = false;
 static bool gfx_recovering = false;
+static bool gfx_force_gl_reset = false;
 
 static uint32_t hash_u32(uint32_t x)
 {
@@ -317,7 +354,7 @@ static void live_tex_rehash(size_t new_cap)
 	live_tex_used = live_tex_count;
 }
 
-static void track_live_texture(GLuint handle, int w, int h, GLenum internal_format, bool skip_backup)
+static void track_live_texture(GLuint handle, int w, int h, GLenum internal_format, bool skip_backup, bool rgb_only)
 {
 	if (!handle)
 		return;
@@ -334,6 +371,7 @@ static void track_live_texture(GLuint handle, int w, int h, GLenum internal_form
 			live_tex_table[idx].h = h;
 			live_tex_table[idx].internal_format = internal_format;
 			live_tex_table[idx].skip_backup = skip_backup;
+			live_tex_table[idx].rgb_only = rgb_only;
 			return;
 		}
 		if (live_tex_table[idx].state == 2 && first_tomb == (size_t)-1)
@@ -349,9 +387,39 @@ static void track_live_texture(GLuint handle, int w, int h, GLenum internal_form
 		.h = h,
 		.internal_format = internal_format,
 		.skip_backup = skip_backup,
+		.rgb_only = rgb_only,
 		.state = 1,
 	};
 	live_tex_count++;
+}
+
+static struct tracked_tex_entry *find_live_texture(GLuint handle)
+{
+	if (!handle || !live_tex_cap)
+		return NULL;
+	size_t mask = live_tex_cap - 1;
+	size_t idx = hash_u32(handle) & mask;
+	while (live_tex_table[idx].state != 0) {
+		if (live_tex_table[idx].state == 1 && live_tex_table[idx].handle == handle)
+			return &live_tex_table[idx];
+		idx = (idx + 1) & mask;
+	}
+	return NULL;
+}
+
+static bool is_rgb_only_texture(GLuint handle)
+{
+	struct tracked_tex_entry *e = find_live_texture(handle);
+	return e ? e->rgb_only : false;
+}
+
+static void apply_draw_target_color_mask(GLuint tex_handle)
+{
+	if (rgb_fbo_supported)
+		return;
+	bool mask_alpha = tex_handle != 0 &&
+		(tex_handle == main_surface.handle || is_rgb_only_texture(tex_handle));
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, mask_alpha ? GL_FALSE : GL_TRUE);
 }
 
 static void untrack_live_texture(GLuint handle)
@@ -415,6 +483,9 @@ static void remap_insert(uint32_t orig_gen, GLuint orig_handle, uint32_t cur_gen
 		if (remap_table[idx].orig_gen == orig_gen && remap_table[idx].orig_handle == orig_handle) {
 			remap_table[idx].cur_gen = cur_gen;
 			remap_table[idx].cur_handle = cur_handle;
+			struct tracked_tex_entry *live = find_live_texture(cur_handle);
+			if (live)
+				live->has_remap_alias = true;
 			return;
 		}
 		idx = (idx + 1) & mask;
@@ -427,6 +498,9 @@ static void remap_insert(uint32_t orig_gen, GLuint orig_handle, uint32_t cur_gen
 		.state = 1,
 	};
 	remap_count++;
+	struct tracked_tex_entry *live = find_live_texture(cur_handle);
+	if (live)
+		live->has_remap_alias = true;
 }
 
 static struct remap_tex_entry *remap_find(uint32_t orig_gen, GLuint orig_handle)
@@ -458,6 +532,9 @@ void gfx_register_reset_callback(gfx_reset_callback cb, void *user)
 static void invalidate_remap_target(GLuint handle)
 {
 	if (!handle || remap_count == 0)
+		return;
+	struct tracked_tex_entry *live = find_live_texture(handle);
+	if (live && !live->has_remap_alias)
 		return;
 	for (size_t i = 0; i < remap_cap; i++) {
 		if (remap_table[i].state == 1 &&
@@ -527,11 +604,21 @@ void gfx_release_context_backup(void)
 	has_backup_main_surface = false;
 }
 
-static bool snapshot_texture_pixels(GLuint handle, int w, int h, GLenum internal_format, struct backup_tex_entry *out)
+static size_t snapshot_texture_bytes(int w, int h, GLenum internal_format)
+{
+	size_t bpp = (internal_format == GL_RGB) ? 3u : 4u;
+	return (size_t)w * (size_t)h * bpp;
+}
+
+static bool snapshot_texture_pixels(GLuint handle, int w, int h, GLenum internal_format, bool rgb_only,
+		size_t *budget_remaining, struct backup_tex_entry *out)
 {
 	if (!handle || w <= 0 || h <= 0 || !glIsTexture(handle))
 		return false;
 	if ((size_t)w > (size_t)SIZE_MAX / (size_t)h / 4)
+		return false;
+	size_t final_bytes = snapshot_texture_bytes(w, h, internal_format);
+	if (budget_remaining && final_bytes > *budget_remaining)
 		return false;
 
 	GLint min_filter = GL_LINEAR;
@@ -551,7 +638,9 @@ static bool snapshot_texture_pixels(GLuint handle, int w, int h, GLenum internal
 	}
 
 	size_t n = (size_t)w * (size_t)h;
-	uint8_t *rgba = xmalloc(n * 4);
+	uint8_t *rgba = malloc(n * 4);
+	if (!rgba)
+		return false;
 	while (glGetError() != GL_NO_ERROR) {}
 	glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 	if (glGetError() != GL_NO_ERROR) {
@@ -567,7 +656,13 @@ static bool snapshot_texture_pixels(GLuint handle, int w, int h, GLenum internal
 			pixels[i * 3 + 1] = rgba[i * 4 + 1];
 			pixels[i * 3 + 2] = rgba[i * 4 + 2];
 		}
+		uint8_t *shrunk = realloc(pixels, n * 3);
+		if (shrunk)
+			pixels = shrunk;
 	}
+
+	if (budget_remaining)
+		*budget_remaining -= final_bytes;
 
 	*out = (struct backup_tex_entry){
 		.old_handle = handle,
@@ -578,71 +673,12 @@ static bool snapshot_texture_pixels(GLuint handle, int w, int h, GLenum internal
 		.mag_filter = mag_filter,
 		.wrap_s = wrap_s,
 		.wrap_t = wrap_t,
+		.rgb_only = rgb_only,
 		.pixels = pixels,
 	};
 	return true;
 }
 
-void gfx_end_draw_target(void);
-
-static SDL_GLContext ensure_current_gl_context(void)
-{
-	SDL_GLContext current = SDL_GL_GetCurrentContext();
-	if (!current && sdl.window && sdl.gl.context) {
-		if (SDL_GL_MakeCurrent(sdl.window, sdl.gl.context) == 0)
-			current = SDL_GL_GetCurrentContext();
-	}
-	return current;
-}
-
-void gfx_prepare_context_backup(void)
-{
-	if (!gfx_initialized || !sdl.window)
-		return;
-	SDL_GLContext current = ensure_current_gl_context();
-	if (!current || current != sdl.gl.context || !offscreen_read_fbo || !glIsFramebuffer(offscreen_read_fbo))
-		return;
-
-	gfx_release_context_backup();
-	gfx_end_draw_target();
-	glFlush();
-
-	GLint prev_read_fbo = 0, prev_active_tex = GL_TEXTURE0, prev_tex2d = 0, prev_pack_align = 4;
-	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
-	glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_tex);
-	glActiveTexture(GL_TEXTURE0);
-	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex2d);
-	glGetIntegerv(GL_PACK_ALIGNMENT, &prev_pack_align);
-	glPixelStorei(GL_PACK_ALIGNMENT, 1);
-	glBindFramebuffer(GL_READ_FRAMEBUFFER, offscreen_read_fbo);
-
-	if (main_surface.handle) {
-		has_backup_main_surface = snapshot_texture_pixels(
-			main_surface.handle, main_surface.w, main_surface.h, GL_RGB, &backup_main_surface);
-	}
-
-	for (size_t i = 0; i < live_tex_cap; i++) {
-		struct tracked_tex_entry *e = &live_tex_table[i];
-		if (e->state != 1 || e->skip_backup || !e->handle || e->handle == main_surface.handle)
-			continue;
-		struct backup_tex_entry snap;
-		if (!snapshot_texture_pixels(e->handle, e->w, e->h, e->internal_format, &snap))
-			continue;
-		if (backup_tex_count == backup_tex_cap) {
-			size_t ncap = backup_tex_cap ? backup_tex_cap * 2 : 64;
-			backup_tex_list = xrealloc(backup_tex_list, ncap * sizeof(*backup_tex_list));
-			backup_tex_cap = ncap;
-		}
-		backup_tex_list[backup_tex_count++] = snap;
-	}
-
-	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-	offscreen_read_tex = 0;
-	glPixelStorei(GL_PACK_ALIGNMENT, prev_pack_align);
-	glBindTexture(GL_TEXTURE_2D, prev_tex2d);
-	glActiveTexture(prev_active_tex);
-	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read_fbo);
-}
 static SDL_Color clear_color = { 0, 0, 0, 255 };
 static float frame_rate;
 static bool in_gfx_swap = false;
@@ -654,8 +690,10 @@ static bool wait_vsync = true;
 #define EGL_DRAW_SURFACE_ENUM 0x3059
 #define ANDROID_ADPF_TARGET_NS 12500000LL
 #define ANDROID_FRAME_PERIOD_NS 16666667LL
+#define ANDROID_CONTEXT_BACKUP_BUDGET_NS 200000000LL
 typedef void *(*pfn_eglGetCurrentDisplay_t)(void);
 typedef void *(*pfn_eglGetCurrentSurface_t)(int readdraw);
+typedef void *(*pfn_eglGetCurrentContext_t)(void);
 typedef void *(*pfn_eglGetProcAddress_t)(const char *procname);
 typedef unsigned int (*pfn_eglPresentationTimeANDROID_t)(void *dpy, void *surf, int64_t time_ns);
 
@@ -672,6 +710,7 @@ static void *s_lib_egl = NULL;
 static void *s_lib_android = NULL;
 static pfn_eglGetCurrentDisplay_t s_pfn_egl_cur_dpy = NULL;
 static pfn_eglGetCurrentSurface_t s_pfn_egl_cur_surf = NULL;
+static pfn_eglGetCurrentContext_t s_pfn_egl_cur_ctx = NULL;
 static pfn_eglPresentationTimeANDROID_t s_pfn_egl_pres_time = NULL;
 
 static APerformanceHintSession *s_adpf_session = NULL;
@@ -697,6 +736,166 @@ static inline int64_t android_monotonic_ns(void)
 		return 0;
 	return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
+
+static void *android_get_window_egl_surface(SDL_Window *window, void **out_native_window)
+{
+	if (out_native_window)
+		*out_native_window = NULL;
+	if (!window)
+		return NULL;
+	SDL_SysWMinfo wm;
+	SDL_VERSION(&wm.version);
+	if (!SDL_GetWindowWMInfo(window, &wm) || wm.subsystem != SDL_SYSWM_ANDROID)
+		return NULL;
+	if (out_native_window)
+		*out_native_window = wm.info.android.window;
+	return wm.info.android.surface;
+}
+
+static bool android_has_bound_draw_surface(void)
+{
+	void *win_surf = android_get_window_egl_surface(sdl.window, NULL);
+	if (!win_surf)
+		return false;
+	if (s_pfn_egl_cur_ctx && !s_pfn_egl_cur_ctx())
+		return false;
+	if (s_pfn_egl_cur_surf && s_pfn_egl_cur_surf(EGL_DRAW_SURFACE_ENUM) != win_surf)
+		return false;
+	return true;
+}
+#endif
+
+void gfx_end_draw_target(void);
+
+static SDL_GLContext ensure_current_gl_context(bool allow_recreate)
+{
+	SDL_GLContext current = SDL_GL_GetCurrentContext();
+#ifdef __ANDROID__
+	if (!sdl.window)
+		return current;
+	void *win_surf = android_get_window_egl_surface(sdl.window, NULL);
+	if (!win_surf) {
+		/* Window has EGL_NO_SURFACE: never bind a surfaceless context here. */
+		return current;
+	}
+	void *egl_ctx = s_pfn_egl_cur_ctx ? s_pfn_egl_cur_ctx() : (void *)current;
+	void *egl_draw = s_pfn_egl_cur_surf ? s_pfn_egl_cur_surf(EGL_DRAW_SURFACE_ENUM) : win_surf;
+	if (!current || !egl_ctx || egl_draw != win_surf) {
+		SDL_GLContext target = current ? current : sdl.gl.context;
+		if (target) {
+			/*
+			 * SDL_GL_MakeCurrent() short-circuits when TLS (window, ctx) matches,
+			 * even if EGL is bound to EGL_NO_SURFACE (GL_OES_surfaceless_context) or
+			 * a destroyed surface. Clear first to force a real eglMakeCurrent().
+			 */
+			SDL_GL_MakeCurrent(sdl.window, NULL);
+			if (SDL_GL_MakeCurrent(sdl.window, target) == 0) {
+				current = SDL_GL_GetCurrentContext();
+				egl_ctx = s_pfn_egl_cur_ctx ? s_pfn_egl_cur_ctx() : (void *)current;
+				egl_draw = s_pfn_egl_cur_surf ? s_pfn_egl_cur_surf(EGL_DRAW_SURFACE_ENUM) : win_surf;
+			} else {
+				current = NULL;
+				egl_ctx = NULL;
+			}
+		}
+		if ((!current || !egl_ctx || egl_draw != win_surf) && allow_recreate &&
+		    !s_android_in_background && sdl.gl.context) {
+			__android_log_print(ANDROID_LOG_WARN, "libsys4",
+				"Recreating Android GLES context (cur=%p egl_ctx=%p egl_draw=%p win_surf=%p err=%s)",
+				current, egl_ctx, egl_draw, win_surf, SDL_GetError());
+			SDL_GL_MakeCurrent(sdl.window, NULL);
+			SDL_GLContext old_ctx = sdl.gl.context;
+			SDL_GLContext rep = SDL_GL_CreateContext(sdl.window);
+			if (rep) {
+				if (old_ctx && old_ctx != rep)
+					SDL_GL_DeleteContext(old_ctx);
+				sdl.gl.context = rep;
+				gfx_force_gl_reset = true;
+				current = SDL_GL_GetCurrentContext();
+			} else {
+				__android_log_print(ANDROID_LOG_ERROR, "libsys4",
+					"SDL_GL_CreateContext recovery failed: %s", SDL_GetError());
+				current = NULL;
+			}
+		}
+	}
+	return current;
+#else
+	(void)allow_recreate;
+	if (!current && sdl.window && sdl.gl.context) {
+		if (SDL_GL_MakeCurrent(sdl.window, sdl.gl.context) == 0)
+			current = SDL_GL_GetCurrentContext();
+	}
+	return current;
+#endif
+}
+
+void gfx_prepare_context_backup(void)
+{
+	if (!gfx_initialized || !sdl.window)
+		return;
+	SDL_GLContext current = ensure_current_gl_context(false);
+	if (!current || current != sdl.gl.context || !offscreen_read_fbo || !glIsFramebuffer(offscreen_read_fbo))
+		return;
+
+	gfx_release_context_backup();
+	gfx_end_draw_target();
+	glFlush();
+
+	GLint prev_read_fbo = 0, prev_active_tex = GL_TEXTURE0, prev_tex2d = 0, prev_pack_align = 4;
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_tex);
+	glActiveTexture(GL_TEXTURE0);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex2d);
+	glGetIntegerv(GL_PACK_ALIGNMENT, &prev_pack_align);
+	glPixelStorei(GL_PACK_ALIGNMENT, 1);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, offscreen_read_fbo);
+
+	if (main_surface.handle) {
+		has_backup_main_surface = snapshot_texture_pixels(
+			main_surface.handle, main_surface.w, main_surface.h,
+			gfx_rgb_texture_format(), true, NULL, &backup_main_surface);
+	}
+
+	/* Cap auxiliary texture snapshots so backgrounding never causes OOM aborts or stalls surface teardown. */
+	size_t backup_budget = 64u * 1024u * 1024u;
+#ifdef __ANDROID__
+	int64_t backup_start_ns = android_monotonic_ns();
+#endif
+	for (size_t i = 0; i < live_tex_cap && backup_budget > 0; i++) {
+#ifdef __ANDROID__
+		if (backup_start_ns > 0 &&
+		    (android_monotonic_ns() - backup_start_ns) >= ANDROID_CONTEXT_BACKUP_BUDGET_NS)
+			break;
+#endif
+		struct tracked_tex_entry *e = &live_tex_table[i];
+		if (e->state != 1 || e->skip_backup || !e->handle || e->handle == main_surface.handle)
+			continue;
+		struct backup_tex_entry snap;
+		if (!snapshot_texture_pixels(e->handle, e->w, e->h, e->internal_format, e->rgb_only,
+				&backup_budget, &snap))
+			continue;
+		if (backup_tex_count == backup_tex_cap) {
+			size_t ncap = backup_tex_cap ? backup_tex_cap * 2 : 64;
+			struct backup_tex_entry *nlist = realloc(backup_tex_list, ncap * sizeof(*backup_tex_list));
+			if (!nlist) {
+				free(snap.pixels);
+				break;
+			}
+			backup_tex_list = nlist;
+			backup_tex_cap = ncap;
+		}
+		backup_tex_list[backup_tex_count++] = snap;
+	}
+
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+	offscreen_read_tex = 0;
+	glPixelStorei(GL_PACK_ALIGNMENT, prev_pack_align);
+	glBindTexture(GL_TEXTURE_2D, prev_tex2d);
+	glActiveTexture(prev_active_tex);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read_fbo);
+}
+#ifdef __ANDROID__
 
 static inline int64_t android_thread_cputime_ns(void)
 {
@@ -758,6 +957,7 @@ static void android_perf_pacing_init(void)
 	if (s_lib_egl) {
 		s_pfn_egl_cur_dpy = (pfn_eglGetCurrentDisplay_t)dlsym(s_lib_egl, "eglGetCurrentDisplay");
 		s_pfn_egl_cur_surf = (pfn_eglGetCurrentSurface_t)dlsym(s_lib_egl, "eglGetCurrentSurface");
+		s_pfn_egl_cur_ctx = (pfn_eglGetCurrentContext_t)dlsym(s_lib_egl, "eglGetCurrentContext");
 		pfn_eglGetProcAddress_t get_proc =
 			(pfn_eglGetProcAddress_t)dlsym(s_lib_egl, "eglGetProcAddress");
 		if (get_proc) {
@@ -939,6 +1139,129 @@ static void gl_enable_diagnostics(void)
 }
 #endif
 
+static bool probe_rgb_fbo_support(void)
+{
+	const char *force_rgba = SDL_getenv("ALICEHUB_FORCE_RGBA_FBO");
+	if (force_rgba && !strcmp(force_rgba, "1")) {
+		WARNING("ALICEHUB_FORCE_RGBA_FBO=1: forcing GL_RGBA fallback for RGB render targets");
+		return false;
+	}
+
+	GLint prev_draw_fbo = 0, prev_read_fbo = 0, prev_active_tex = GL_TEXTURE0;
+	GLint prev_tex2d = 0, prev_pack_align = 4, prev_viewport[4] = { 0, 0, 0, 0 };
+	GLfloat prev_clear[4] = { 0.f, 0.f, 0.f, 0.f };
+	GLboolean prev_color_mask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+	GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo);
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_tex);
+	glActiveTexture(GL_TEXTURE0);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex2d);
+	glGetIntegerv(GL_PACK_ALIGNMENT, &prev_pack_align);
+	glGetIntegerv(GL_VIEWPORT, prev_viewport);
+	glGetFloatv(GL_COLOR_CLEAR_VALUE, prev_clear);
+	glGetBooleanv(GL_COLOR_WRITEMASK, prev_color_mask);
+
+	while (glGetError() != GL_NO_ERROR) {}
+	if (prev_scissor)
+		glDisable(GL_SCISSOR_TEST);
+
+	GLuint tex = 0, copy_tex = 0;
+	GLenum draw_status = GL_NONE, read_status = GL_NONE, copy_read_status = GL_NONE, err = GL_NO_ERROR;
+	uint8_t px[4] = { 0, 0, 0, 0 };
+	uint8_t copy_px[4] = { 0, 0, 0, 0 };
+	bool ok = false;
+
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 4, 4, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+	err = glGetError();
+	if (err != GL_NO_ERROR)
+		goto done;
+
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, offscreen_draw_fbo);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+	draw_status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+	if (draw_status != GL_FRAMEBUFFER_COMPLETE)
+		goto done;
+
+	glViewport(0, 0, 4, 4);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glClearColor(64.f / 255.f, 128.f / 255.f, 192.f / 255.f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, offscreen_read_fbo);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+	read_status = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
+	if (read_status != GL_FRAMEBUFFER_COMPLETE)
+		goto done;
+
+	glPixelStorei(GL_PACK_ALIGNMENT, 1);
+	glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	err = glGetError();
+	if (err != GL_NO_ERROR)
+		goto done;
+	if (abs((int)px[0] - 64) > 8 || abs((int)px[1] - 128) > 8 || abs((int)px[2] - 192) > 8)
+		goto done;
+
+	glGenTextures(1, &copy_tex);
+	glBindTexture(GL_TEXTURE_2D, copy_tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, 4, 4, 0);
+	err = glGetError();
+	if (err != GL_NO_ERROR)
+		goto done;
+
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, copy_tex, 0);
+	copy_read_status = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
+	if (copy_read_status != GL_FRAMEBUFFER_COMPLETE)
+		goto done;
+
+	glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, copy_px);
+	err = glGetError();
+	if (err != GL_NO_ERROR)
+		goto done;
+	if (abs((int)copy_px[0] - 64) > 8 || abs((int)copy_px[1] - 128) > 8 || abs((int)copy_px[2] - 192) > 8)
+		goto done;
+
+	ok = true;
+
+done:
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, offscreen_draw_fbo);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, offscreen_read_fbo);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+	if (copy_tex)
+		glDeleteTextures(1, &copy_tex);
+	if (tex)
+		glDeleteTextures(1, &tex);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw_fbo);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read_fbo);
+	glPixelStorei(GL_PACK_ALIGNMENT, prev_pack_align);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex2d);
+	glActiveTexture((GLenum)prev_active_tex);
+	glViewport(prev_viewport[0], prev_viewport[1], prev_viewport[2], prev_viewport[3]);
+	glClearColor(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
+	glColorMask(prev_color_mask[0], prev_color_mask[1], prev_color_mask[2], prev_color_mask[3]);
+	if (prev_scissor)
+		glEnable(GL_SCISSOR_TEST);
+	while (glGetError() != GL_NO_ERROR) {}
+	if (!ok) {
+		WARNING("GL_RGB FBO probe failed (draw=0x%x read=0x%x copy_read=0x%x err=0x%x px=%u,%u,%u,%u copy=%u,%u,%u,%u); falling back to GL_RGBA",
+			draw_status, read_status, copy_read_status, err,
+			px[0], px[1], px[2], px[3], copy_px[0], copy_px[1], copy_px[2], copy_px[3]);
+	}
+	return ok;
+}
+
 static int gl_initialize(void)
 {
 #ifdef USE_GLES
@@ -973,6 +1296,8 @@ static int gl_initialize(void)
 	glBindBuffer(GL_ARRAY_BUFFER, sdl.gl.vbo);
 	glBufferData(GL_ARRAY_BUFFER, sizeof(vertex_data), vertex_data, GL_STATIC_DRAW);
 	glGenBuffers(1, &sdl.gl.quad_vbo);
+	glBindBuffer(GL_ARRAY_BUFFER, sdl.gl.quad_vbo);
+	glBufferData(GL_ARRAY_BUFFER, sizeof(struct gfx_vertex) * 4, NULL, GL_DYNAMIC_DRAW);
 
 	glGenBuffers(1, &sdl.gl.rect_ibo);
 	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sdl.gl.rect_ibo);
@@ -991,6 +1316,7 @@ static int gl_initialize(void)
 
 	glGenFramebuffers(1, &offscreen_draw_fbo);
 	glGenFramebuffers(1, &offscreen_read_fbo);
+	rgb_fbo_supported = probe_rgb_fbo_support();
 
 	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture_size);
 
@@ -1028,10 +1354,14 @@ static void trace_resume_gl_state(const char *phase)
 	if (ready)
 		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
 	const GLubyte *renderer = ready ? glGetString(GL_RENDERER) : NULL;
+	void *win_surf = android_get_window_egl_surface(sdl.window, NULL);
+	void *egl_ctx = s_pfn_egl_cur_ctx ? s_pfn_egl_cur_ctx() : NULL;
+	void *egl_draw = s_pfn_egl_cur_surf ? s_pfn_egl_cur_surf(EGL_DRAW_SURFACE_ENUM) : NULL;
 	__android_log_print(ANDROID_LOG_DEBUG, "AliceHubResume",
-		"render.%s seq=%u ticks=%u context=%d retained=%d texture=%d program=%d fbo=%d bound=%d viewport=%dx%d renderer=%s sdl_error_may_be_stale=%s",
+		"render.%s seq=%u ticks=%u context=%d retained=%d egl_ctx=%d win_surf=%d surf_match=%d bg=%d texture=%d program=%d fbo=%d bound=%d viewport=%dx%d renderer=%s sdl_error_may_be_stale=%s",
 		phase, resume_trace_seq, SDL_GetTicks(), current != NULL,
-		current && current == sdl.gl.context,
+		current && current == sdl.gl.context, egl_ctx != NULL, win_surf != NULL,
+		win_surf != NULL && egl_draw == win_surf, s_android_in_background,
 		ready && glIsTexture(view->handle), ready && glIsProgram(default_shader.program),
 		ready && glIsFramebuffer(main_surface_fb), framebuffer,
 		sdl.viewport.w, sdl.viewport.h,
@@ -1061,7 +1391,7 @@ void gfx_trace_resume(const char *phase)
  */
 static void init_window_size(void)
 {
-#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS)
+#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS) && !defined(__SWITCH__)
 	int display_id = SDL_GetWindowDisplayIndex(sdl.window);
 	if (display_id < 0)
 		return;
@@ -1072,19 +1402,31 @@ static void init_window_size(void)
 
 	int w, h;
 	SDL_GetWindowSize(sdl.window, &w, &h);
-	if (bounds.w > w && bounds.h > h)
+	if (w <= 0 || h <= 0 || (bounds.w >= w && bounds.h >= h))
 		return;
 
-	int border_top, border_bot;
-	if (SDL_GetWindowBordersSize(sdl.window, &border_top, NULL, &border_bot, NULL) < 0)
+	int border_top = 0, border_left = 0, border_bot = 0, border_right = 0;
+	if (SDL_GetWindowBordersSize(sdl.window, &border_top, &border_left, &border_bot, &border_right) < 0)
 		return;
 
-	int scaled_h = bounds.h - (border_top + border_bot);
-	int scaled_w = ((float)scaled_h / h) * w;
-	int scaled_x = bounds.w / 2 - scaled_w / 2;
+	int avail_w = bounds.w - (border_left + border_right);
+	int avail_h = bounds.h - (border_top + border_bot);
+	if (avail_w <= 0 || avail_h <= 0)
+		return;
+
+	float scale_w = (float)avail_w / (float)w;
+	float scale_h = (float)avail_h / (float)h;
+	float scale = scale_w < scale_h ? scale_w : scale_h;
+	if (scale >= 1.0f)
+		return;
+
+	int scaled_w = (int)(scale * w);
+	int scaled_h = (int)(scale * h);
+	int scaled_x = (bounds.w - scaled_w) / 2;
+	int scaled_y = border_top + (avail_h - scaled_h) / 2;
 
 	SDL_SetWindowSize(sdl.window, scaled_w, scaled_h);
-	SDL_SetWindowPosition(sdl.window, bounds.x + scaled_x, bounds.y + border_top);
+	SDL_SetWindowPosition(sdl.window, bounds.x + scaled_x, bounds.y + scaled_y);
 #endif
 }
 
@@ -1172,6 +1514,8 @@ int gfx_init(void)
 	uint32_t window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
 #ifdef ALICEHUB_IOS
 	window_flags |= SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI;
+#elif defined(__SWITCH__)
+	window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 #endif
 	gfx_create_window_and_context(window_flags);
 #ifdef ALICEHUB_IOS
@@ -1225,6 +1569,9 @@ void movie_end_session(void);
 void system_service_end_session(void);
 #endif
 
+static int viewport_last_display_w = 0, viewport_last_display_h = 0;
+static int viewport_last_logical_w = 0, viewport_last_logical_h = 0;
+
 void gfx_fini(void)
 {
 #ifdef XSYSTEM4_EMBEDDED
@@ -1264,6 +1611,9 @@ void gfx_fini(void)
 #ifdef __ANDROID__
 	android_perf_pacing_fini();
 #endif
+#ifdef __SWITCH__
+	switch_release_frame_fences(true);
+#endif
 	if (offscreen_draw_fbo)
 		glDeleteFramebuffers(1, &offscreen_draw_fbo);
 	if (offscreen_read_fbo)
@@ -1277,6 +1627,7 @@ void gfx_fini(void)
 	offscreen_read_tex = 0;
 	pinned_draw_tex = 0;
 	pinned_draw_bound = false;
+	rgb_fbo_supported = true;
 	gfx_delete_texture(&main_surface);
 	glDeleteProgram(default_shader.program);
 	gfx_release_context_backup();
@@ -1305,7 +1656,14 @@ close_sdl:
 	memset(&default_shader, 0, sizeof(default_shader));
 	memset(&main_surface, 0, sizeof(main_surface));
 	view = &main_surface;
+	clear_color = (SDL_Color){ 0, 0, 0, 255 };
+	viewport_last_display_w = 0;
+	viewport_last_display_h = 0;
+	viewport_last_logical_w = 0;
+	viewport_last_logical_h = 0;
+	gfx_set_view_offset(0, 0);
 	gfx_initialized = false;
+	gfx_force_gl_reset = false;
 	gfx_ctx_gen++;
 	frame_presented_for_update_view = false;
 	last_swap_succeeded = false;
@@ -1336,26 +1694,42 @@ static void main_surface_init(int w, int h)
 {
 	gfx_delete_texture(&main_surface);
 
+	GLenum fmt = gfx_rgb_texture_format();
 	glGenTextures(1, &main_surface.handle);
 	glBindTexture(GL_TEXTURE_2D, main_surface.handle);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+	glTexImage2D(GL_TEXTURE_2D, 0, fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, NULL);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+#ifdef USE_GLES
+	if (!rgb_fbo_supported)
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+#endif
 	glBindTexture(GL_TEXTURE_2D, 0);
 
 	main_surface.w = w;
 	main_surface.h = h;
 	main_surface.opaque = true;
 	main_surface.ctx_gen = gfx_ctx_gen;
-	track_live_texture(main_surface.handle, w, h, GL_RGB, false);
+	track_live_texture(main_surface.handle, w, h, fmt, false, true);
 
 	if (main_surface_fb)
 		glDeleteFramebuffers(1, &main_surface_fb);
 	glGenFramebuffers(1, &main_surface_fb);
 	glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, main_surface.handle, 0);
+	if (!rgb_fbo_supported) {
+		GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+		if (prev_scissor)
+			glDisable(GL_SCISSOR_TEST);
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+		glClearColor(clear_color.r / 255.f, clear_color.g / 255.f, clear_color.b / 255.f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		if (prev_scissor)
+			glEnable(GL_SCISSOR_TEST);
+		apply_draw_target_color_mask(main_surface.handle);
+	}
 	pinned_draw_bound = false;
 }
 
@@ -1369,6 +1743,8 @@ void gfx_set_window_logical_size(int w, int h)
 	sdl.h = h;
 	world_view_transform[0][0] = 2.0 / w;
 	world_view_transform[1][1] = 2.0 / h;
+	viewport_last_display_w = 0;
+	viewport_last_display_h = 0;
 	gfx_update_screen_scale();
 	main_surface_init(w, h);
 }
@@ -1377,6 +1753,9 @@ bool gfx_set_fullscreen(bool enable)
 {
 #ifdef XSYSTEM4_EMBEDDED
 	return false;
+#elif defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__)
+	(void)enable;
+	return true;
 #else
 	uint32_t flags = enable ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0;
 	if (SDL_SetWindowFullscreen(sdl.window, flags) < 0) {
@@ -1391,6 +1770,8 @@ bool gfx_is_fullscreen(void)
 {
 #ifdef XSYSTEM4_EMBEDDED
 	return false;
+#elif defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__)
+	return true;
 #else
 	return SDL_GetWindowFlags(sdl.window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
 #endif
@@ -1515,11 +1896,68 @@ bool gfx_android_consume_lifecycle_event(Uint32 event_type)
 	return false;
 }
 
+void gfx_android_pump_lifecycle(void)
+{
+#ifdef __ANDROID__
+	if (!sys_is_sdl_main_thread())
+		return;
+	SDL_PumpEvents();
+	for (int pass = 0; pass < 2; pass++) {
+		SDL_Event evs[64];
+		int n = SDL_PeepEvents(evs, 64, SDL_PEEKEVENT,
+		                       SDL_APP_WILLENTERBACKGROUND,
+		                       SDL_APP_DIDENTERFOREGROUND);
+		int will_idx = 0;
+		int did_idx = 0;
+		bool saw_did_bg = false;
+		for (int i = 0; i < n; i++) {
+			if (evs[i].type == SDL_APP_WILLENTERBACKGROUND) {
+				if (will_idx >= s_delay_will_bg_handled) {
+					extern void mixer_set_app_backgrounded(bool backgrounded);
+					extern void savedata_flush_on_background(void);
+					mixer_set_app_backgrounded(true);
+					gfx_android_on_background();
+					savedata_flush_on_background();
+					s_delay_will_bg_handled = will_idx + 1;
+				}
+				will_idx++;
+			} else if (evs[i].type == SDL_APP_DIDENTERBACKGROUND) {
+				saw_did_bg = true;
+			} else if (evs[i].type == SDL_APP_DIDENTERFOREGROUND) {
+				if (did_idx >= s_delay_did_fg_handled) {
+					extern void mixer_set_app_backgrounded(bool backgrounded);
+					mixer_set_app_backgrounded(false);
+					gfx_android_on_foreground();
+					gfx_restore_window();
+					s_delay_did_fg_handled = did_idx + 1;
+				}
+				did_idx++;
+			}
+		}
+		if (!saw_did_bg)
+			break;
+		/*
+		 * Remove SDL_APP_DIDENTERBACKGROUND so SDL2's Android_PumpEvents_Blocking()
+		 * transitions isPausing -> isPaused -> android_egl_context_backup(), pauses
+		 * audio, and blocks on Android_ResumeSem before onNativeSurfaceDestroyed()
+		 * times out after 500ms.
+		 */
+		SDL_Event drained[64];
+		if (SDL_PeepEvents(drained, 64, SDL_GETEVENT,
+		                   SDL_APP_DIDENTERBACKGROUND,
+		                   SDL_APP_DIDENTERBACKGROUND) <= 0)
+			break;
+		SDL_PumpEvents();
+		SDL_PumpEvents();
+	}
+#endif
+}
+
 void gfx_android_delay(Uint32 ms)
 {
 #ifdef __ANDROID__
 	int64_t t0 = android_monotonic_ns();
-	if (ms > 16 && sys_is_sdl_main_thread()) {
+	if (ms > 0 && sys_is_sdl_main_thread()) {
 		Uint32 start = SDL_GetTicks();
 		for (;;) {
 			Uint32 elapsed = SDL_GetTicks() - start;
@@ -1527,29 +1965,7 @@ void gfx_android_delay(Uint32 ms)
 				break;
 			Uint32 remaining = ms - elapsed;
 			SDL_Delay(remaining > 16 ? 16 : remaining);
-			SDL_PumpEvents();
-			SDL_Event evs[64];
-			int n = SDL_PeepEvents(evs, 64, SDL_PEEKEVENT,
-			                       SDL_APP_WILLENTERBACKGROUND,
-			                       SDL_APP_DIDENTERFOREGROUND);
-			int will_idx = 0;
-			int did_idx = 0;
-			for (int i = 0; i < n; i++) {
-				if (evs[i].type == SDL_APP_WILLENTERBACKGROUND) {
-					if (will_idx >= s_delay_will_bg_handled) {
-						gfx_android_on_background();
-						s_delay_will_bg_handled = will_idx + 1;
-					}
-					will_idx++;
-				} else if (evs[i].type == SDL_APP_DIDENTERFOREGROUND) {
-					if (did_idx >= s_delay_did_fg_handled) {
-						gfx_android_on_foreground();
-						gfx_restore_window();
-						s_delay_did_fg_handled = did_idx + 1;
-					}
-					did_idx++;
-				}
-			}
+			gfx_android_pump_lifecycle();
 		}
 	} else {
 		SDL_Delay(ms);
@@ -1664,8 +2080,6 @@ static bool is_app_in_background(void)
 
 static void gfx_refresh_viewport_if_needed(void)
 {
-	static int last_display_w = 0, last_display_h = 0;
-	static int last_logical_w = 0, last_logical_h = 0;
 	if (!sdl.window)
 		return;
 	int display_w = 0, display_h = 0;
@@ -1677,14 +2091,14 @@ static void gfx_refresh_viewport_if_needed(void)
 	if (display_w <= 0 || display_h <= 0 || sdl.w <= 0 || sdl.h <= 0)
 		return;
 	if (sdl.viewport.w <= 0 || sdl.viewport.h <= 0 ||
-			display_w != last_display_w || display_h != last_display_h ||
-			sdl.w != last_logical_w || sdl.h != last_logical_h) {
+			display_w != viewport_last_display_w || display_h != viewport_last_display_h ||
+			sdl.w != viewport_last_logical_w || sdl.h != viewport_last_logical_h) {
 		gfx_update_screen_scale();
 		if (sdl.viewport.w > 0 && sdl.viewport.h > 0) {
-			last_display_w = display_w;
-			last_display_h = display_h;
-			last_logical_w = sdl.w;
-			last_logical_h = sdl.h;
+			viewport_last_display_w = display_w;
+			viewport_last_display_h = display_h;
+			viewport_last_logical_w = sdl.w;
+			viewport_last_logical_h = sdl.h;
 		}
 	}
 }
@@ -1701,12 +2115,21 @@ void gfx_swap(void)
 #endif
 	if (!gfx_initialized)
 		return;
-	gfx_recover_gl_if_needed();
-	if (!glIsProgram(default_shader.program) ||
-	    !glIsFramebuffer(main_surface_fb) || !glIsTexture(main_surface.handle))
+#ifdef __ANDROID__
+	if (s_android_in_background)
 		return;
-	if ((backup_tex_list || has_backup_main_surface) && !is_app_in_background())
-		gfx_release_context_backup();
+#endif
+	gfx_recover_gl_if_needed();
+#ifndef XSYSTEM4_EMBEDDED
+#ifdef __ANDROID__
+	if (!android_has_bound_draw_surface())
+		return;
+#endif
+	if (!SDL_GL_GetCurrentContext())
+		return;
+#endif
+	if (!default_shader.program || !main_surface_fb || !main_surface.handle)
+		return;
 	if (!view)
 		view = &main_surface;
 	else if (view != &main_surface && !gfx_remap_texture(view))
@@ -1716,6 +2139,7 @@ void gfx_swap(void)
 		return;
 	pinned_draw_tex = 0;
 	pinned_draw_bound = false;
+	pinned_draw_depth = 0;
 #ifdef XSYSTEM4_EMBEDDED
 	glBindFramebuffer(GL_FRAMEBUFFER, xsystem4_host_framebuffer());
 #elif defined(ALICEHUB_IOS)
@@ -1724,6 +2148,16 @@ void gfx_swap(void)
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
 #endif
 	glViewport(sdl.viewport.x, sdl.viewport.y, sdl.viewport.w, sdl.viewport.h);
+	GLboolean scissor_enabled = glIsEnabled(GL_SCISSOR_TEST);
+	GLboolean depth_enabled = glIsEnabled(GL_DEPTH_TEST);
+	GLboolean cull_enabled = glIsEnabled(GL_CULL_FACE);
+	if (scissor_enabled)
+		glDisable(GL_SCISSOR_TEST);
+	if (depth_enabled)
+		glDisable(GL_DEPTH_TEST);
+	if (cull_enabled)
+		glDisable(GL_CULL_FACE);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 	in_gfx_swap = true;
 	gfx_clear();
 
@@ -1756,11 +2190,20 @@ void gfx_swap(void)
 		job.data = switch_menu_surface;
 	}
 #endif
+	GLboolean blend_enabled = glIsEnabled(GL_BLEND);
+	if (blend_enabled)
+		glDisable(GL_BLEND);
 	gfx_render(&job);
+	if (blend_enabled)
+		glEnable(GL_BLEND);
+	if (cull_enabled)
+		glEnable(GL_CULL_FACE);
+	if (depth_enabled)
+		glEnable(GL_DEPTH_TEST);
+	if (scissor_enabled)
+		glEnable(GL_SCISSOR_TEST);
 	in_gfx_swap = false;
 	frame_presented_for_update_view = false;
-	/* Kick off mobile tile-based GPU rasterization immediately in parallel */
-	glFlush();
 
 #ifdef __ANDROID__
 	int64_t work_end_ns = android_monotonic_ns();
@@ -1797,9 +2240,22 @@ void gfx_swap(void)
 		 * latch window. On 60Hz/90Hz panels, a future timestamp misses VSync and
 		 * halves output to 30fps/45fps.
 		 */
-		SDL_DisplayMode dm;
+		static int s_cached_disp_idx = -2;
+		static int s_cached_vp_w = -1;
+		static int s_cached_vp_h = -1;
+		static int64_t s_cached_hz_ts = 0;
+		static bool s_cached_high_hz = false;
 		int disp_idx = sdl.window ? SDL_GetWindowDisplayIndex(sdl.window) : -1;
-		if (disp_idx >= 0 && SDL_GetCurrentDisplayMode(disp_idx, &dm) == 0 && dm.refresh_rate >= 105) {
+		if (disp_idx != s_cached_disp_idx || sdl.viewport.w != s_cached_vp_w ||
+		    sdl.viewport.h != s_cached_vp_h || (work_end_ns - s_cached_hz_ts) >= 2000000000LL) {
+			SDL_DisplayMode dm;
+			s_cached_high_hz = (disp_idx >= 0 && SDL_GetCurrentDisplayMode(disp_idx, &dm) == 0 && dm.refresh_rate >= 105);
+			s_cached_disp_idx = disp_idx;
+			s_cached_vp_w = sdl.viewport.w;
+			s_cached_vp_h = sdl.viewport.h;
+			s_cached_hz_ts = work_end_ns;
+		}
+		if (s_cached_high_hz) {
 			int64_t present_ns = s_last_frame_end_ns + 12000000LL;
 			if (present_ns > work_end_ns && (present_ns - work_end_ns) < 25000000LL) {
 				void *dpy = s_pfn_egl_cur_dpy();
@@ -1827,12 +2283,81 @@ void gfx_swap(void)
 #endif
 	}
 #endif
+#ifdef __ANDROID__
+	static int swap_retry_depth = 0;
+	SDL_ClearError();
+	SDL_GL_SwapWindow(sdl.window);
+	const char *swap_err = SDL_GetError();
+	if (swap_err && swap_err[0] != '\0') {
+		__android_log_print(ANDROID_LOG_WARN, "libsys4",
+			"SDL_GL_SwapWindow failed: %s", swap_err);
+		bool context_lost = strstr(swap_err, "EGL_CONTEXT_LOST") != NULL ||
+			(s_pfn_egl_cur_ctx && s_pfn_egl_cur_ctx() == NULL);
+		bool surface_err = strstr(swap_err, "EGL_BAD_SURFACE") != NULL ||
+			strstr(swap_err, "EGL_BAD_CURRENT_SURFACE") != NULL ||
+			strstr(swap_err, "EGL_BAD_NATIVE_WINDOW") != NULL ||
+			strstr(swap_err, "not been made current") != NULL;
+		if (swap_retry_depth == 0 && (context_lost || surface_err) && !s_android_in_background) {
+			void *win_surf = android_get_window_egl_surface(sdl.window, NULL);
+			if (win_surf) {
+				swap_retry_depth++;
+				if (context_lost) {
+					SDL_GL_MakeCurrent(sdl.window, NULL);
+					SDL_GLContext old_ctx = sdl.gl.context;
+					SDL_GLContext rep = SDL_GL_CreateContext(sdl.window);
+					if (rep) {
+						if (old_ctx && old_ctx != rep)
+							SDL_GL_DeleteContext(old_ctx);
+						sdl.gl.context = rep;
+						gfx_force_gl_reset = true;
+						gfx_recover_gl_if_needed();
+						gfx_swap();
+					}
+				} else {
+					SDL_GLContext cur = SDL_GL_GetCurrentContext();
+					SDL_GLContext target = cur ? cur : sdl.gl.context;
+					if (target) {
+						SDL_GL_MakeCurrent(sdl.window, NULL);
+						SDL_GL_MakeCurrent(sdl.window, target);
+						gfx_swap();
+					}
+				}
+				swap_retry_depth--;
+				if (last_swap_succeeded)
+					return;
+			}
+		}
+		android_reset_pacer_timestamps();
+		if (SDL_GL_GetCurrentContext() && main_surface_fb) {
+			glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
+			glViewport(0, 0, sdl.w, sdl.h);
+			apply_draw_target_color_mask(main_surface.handle);
+		}
+		return;
+	}
+	last_swap_succeeded = true;
+	if ((backup_tex_list || has_backup_main_surface) && !is_app_in_background())
+		gfx_release_context_backup();
+#else
 	SDL_GL_SwapWindow(sdl.window);
 	last_swap_succeeded = true;
+	if ((backup_tex_list || has_backup_main_surface) && !is_app_in_background())
+		gfx_release_context_backup();
+#endif
 #ifdef __SWITCH__
 	switch_swap_gen++;
 	if (!switch_cursor_swap_in_progress)
 		switch_last_scene_swap_tick = SDL_GetTicks();
+	/* Bound GPU queue depth to 2 frames so stock 307.2 MHz Switch GPU drains Nouveau BOs. */
+	unsigned fslot = switch_frame_fence_slot;
+	if (switch_frame_fences[fslot]) {
+		glClientWaitSync(switch_frame_fences[fslot], GL_SYNC_FLUSH_COMMANDS_BIT, 500000000ULL);
+		glDeleteSync(switch_frame_fences[fslot]);
+		switch_frame_fences[fslot] = NULL;
+		switch_deleted_vram_bytes = 0;
+	}
+	switch_frame_fences[fslot] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	switch_frame_fence_slot = (fslot + 1u) % SWITCH_FRAME_FENCE_SLOTS;
 #endif
 #ifdef __ANDROID__
 	if (trace_swap)
@@ -1870,6 +2395,7 @@ void gfx_swap(void)
 #endif
 	glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
 	glViewport(0, 0, sdl.w, sdl.h);
+	apply_draw_target_color_mask(main_surface.handle);
 
 	gfx_update_frame_rate_counter();
 #if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
@@ -1883,7 +2409,7 @@ void gfx_swap(void)
 bool gfx_switch_menu_present(void *context, SDL_Surface *panel)
 {
 	(void)context;
-	if (!gfx_initialized || !ensure_current_gl_context())
+	if (!gfx_initialized || !ensure_current_gl_context(true))
 		return false;
 	Texture texture = {0};
 	gfx_init_texture_with_pixels(&texture, panel->w, panel->h, panel->pixels);
@@ -1900,7 +2426,7 @@ bool gfx_switch_menu_present(void *context, SDL_Surface *panel)
 bool gfx_switch_menu_capture(void *context, const char *path)
 {
 	(void)context;
-	if (!gfx_initialized || !ensure_current_gl_context())
+	if (!gfx_initialized || !ensure_current_gl_context(true))
 		return false;
 	Texture *texture = view ? view : &main_surface;
 	return gfx_save_texture(texture, path, ALCG_PNG) != 0;
@@ -1917,7 +2443,7 @@ static bool gfx_needs_gl_reset(void)
 	SDL_GLContext current = SDL_GL_GetCurrentContext();
 	if (!current)
 		return false;
-	if (current != sdl.gl.context)
+	if (gfx_force_gl_reset || current != sdl.gl.context)
 		return true;
 	if (!default_shader.program || !glIsProgram(default_shader.program))
 		return true;
@@ -1930,7 +2456,7 @@ static bool gfx_needs_gl_reset(void)
 	return false;
 }
 
-static void upload_backup_entry(const struct backup_tex_entry *b, GLuint handle)
+static GLenum upload_backup_entry(const struct backup_tex_entry *b, GLuint handle)
 {
 	glBindTexture(GL_TEXTURE_2D, handle);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, b->min_filter);
@@ -1938,13 +2464,31 @@ static void upload_backup_entry(const struct backup_tex_entry *b, GLuint handle)
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, b->wrap_s);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, b->wrap_t);
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-	GLenum fmt = b->internal_format == GL_RGB ? GL_RGB : GL_RGBA;
-	glTexImage2D(GL_TEXTURE_2D, 0, fmt, b->w, b->h, 0, fmt, GL_UNSIGNED_BYTE, b->pixels);
+	GLenum fmt = (b->internal_format == GL_RGB && rgb_fbo_supported) ? GL_RGB : GL_RGBA;
+	if (b->internal_format == GL_RGB && fmt == GL_RGBA) {
+		size_t n = (size_t)b->w * (size_t)b->h;
+		uint8_t *rgba = xmalloc(n * 4);
+		for (size_t i = 0; i < n; i++) {
+			rgba[i * 4 + 0] = b->pixels[i * 3 + 0];
+			rgba[i * 4 + 1] = b->pixels[i * 3 + 1];
+			rgba[i * 4 + 2] = b->pixels[i * 3 + 2];
+			rgba[i * 4 + 3] = 255;
+		}
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, b->w, b->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+		free(rgba);
+	} else {
+		glTexImage2D(GL_TEXTURE_2D, 0, fmt, b->w, b->h, 0, fmt, GL_UNSIGNED_BYTE, b->pixels);
+	}
+#ifdef USE_GLES
+	if (!rgb_fbo_supported && b->rgb_only)
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+#endif
 	if (b->min_filter == GL_LINEAR_MIPMAP_LINEAR || b->min_filter == GL_LINEAR_MIPMAP_NEAREST ||
 	    b->min_filter == GL_NEAREST_MIPMAP_LINEAR || b->min_filter == GL_NEAREST_MIPMAP_NEAREST) {
 		glGenerateMipmap(GL_TEXTURE_2D);
 	}
 	glBindTexture(GL_TEXTURE_2D, 0);
+	return fmt;
 }
 
 bool gfx_release_context_backup_if_ready(void)
@@ -1953,7 +2497,11 @@ bool gfx_release_context_backup_if_ready(void)
 		return true;
 	if (!gfx_initialized || !sdl.window || is_app_in_background())
 		return false;
-	SDL_GLContext current = ensure_current_gl_context();
+#ifdef __ANDROID__
+	if (!last_swap_succeeded || !android_has_bound_draw_surface())
+		return false;
+#endif
+	SDL_GLContext current = ensure_current_gl_context(false);
 	if (!current)
 		return false;
 	if (gfx_needs_gl_reset()) {
@@ -1969,11 +2517,12 @@ bool gfx_recover_gl_if_needed(void)
 {
 	if (!gfx_initialized || !sdl.window || gfx_recovering)
 		return false;
-	SDL_GLContext current = ensure_current_gl_context();
+	SDL_GLContext current = ensure_current_gl_context(true);
 	if (!current || !gfx_needs_gl_reset())
 		return false;
 
 	gfx_recovering = true;
+	gfx_force_gl_reset = false;
 	sdl.gl.context = current;
 	for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; i++) {}
 
@@ -1987,12 +2536,16 @@ bool gfx_recover_gl_if_needed(void)
 	sdl.gl.quad_vbo = 0;
 	sdl.gl.rect_ibo = 0;
 	sdl.gl.line_ibo = 0;
+#ifdef __SWITCH__
+	switch_release_frame_fences(false);
+#endif
 	offscreen_draw_fbo = 0;
 	offscreen_read_fbo = 0;
 	offscreen_draw_tex = 0;
 	offscreen_read_tex = 0;
 	pinned_draw_tex = 0;
 	pinned_draw_bound = false;
+	pinned_draw_depth = 0;
 	main_surface_fb = 0;
 
 	GLuint old_main_handle = main_surface.handle;
@@ -2009,8 +2562,10 @@ bool gfx_recover_gl_if_needed(void)
 			upload_backup_entry(&backup_main_surface, main_surface.handle);
 		} else {
 			glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
+			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 			glClearColor(0.f, 0.f, 0.f, 1.f);
 			glClear(GL_COLOR_BUFFER_BIT);
+			apply_draw_target_color_mask(main_surface.handle);
 		}
 	}
 
@@ -2020,8 +2575,8 @@ bool gfx_recover_gl_if_needed(void)
 		const struct backup_tex_entry *b = &backup_tex_list[i];
 		GLuint new_handle = 0;
 		glGenTextures(1, &new_handle);
-		upload_backup_entry(b, new_handle);
-		track_live_texture(new_handle, b->w, b->h, b->internal_format, false);
+		GLenum tracked_fmt = upload_backup_entry(b, new_handle);
+		track_live_texture(new_handle, b->w, b->h, tracked_fmt, false, b->rgb_only);
 		remap_insert(prev_gen, b->old_handle, gfx_ctx_gen, new_handle);
 	}
 	// Advance pre-existing multi-reset remap chains using the new mappings.
@@ -2046,6 +2601,7 @@ bool gfx_recover_gl_if_needed(void)
 	glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
 	if (sdl.w > 0 && sdl.h > 0)
 		glViewport(0, 0, sdl.w, sdl.h);
+	apply_draw_target_color_mask(main_surface.handle);
 #ifdef __ANDROID__
 	SDL_GL_SetSwapInterval(wait_vsync ? 1 : 0);
 #endif
@@ -2194,7 +2750,7 @@ void _gfx_render_quadrilateral(struct shader *s, struct texture *t, struct gfx_v
 	}
 
 	glBindBuffer(GL_ARRAY_BUFFER, sdl.gl.quad_vbo);
-	glBufferData(GL_ARRAY_BUFFER, sizeof(buf), buf, GL_DYNAMIC_DRAW);
+	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(buf), buf);
 
 	mat4 world_transform = GLM_MAT4_IDENTITY_INIT;
 	struct gfx_render_job job = {
@@ -2232,7 +2788,7 @@ void gfx_init_texture_with_pixels(struct texture *t, int w, int h, void *pixels)
 {
 	init_texture(t, w, h);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-	track_live_texture(t->handle, w, h, GL_RGBA, false);
+	track_live_texture(t->handle, w, h, GL_RGBA, false, false);
 }
 
 void gfx_update_texture_with_pixels(struct texture *t, void *pixels)
@@ -2246,7 +2802,18 @@ void gfx_update_texture_with_pixels(struct texture *t, void *pixels)
 	}
 	t->opaque = false;
 	glBindTexture(GL_TEXTURE_2D, t->handle);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, t->w, t->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+#ifdef USE_GLES
+	if (!rgb_fbo_supported)
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
+#endif
+	struct tracked_tex_entry *live = find_live_texture(t->handle);
+	if (live && live->w == t->w && live->h == t->h &&
+	    live->internal_format == GL_RGBA && !live->rgb_only) {
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	} else {
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, t->w, t->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+		track_live_texture(t->handle, t->w, t->h, GL_RGBA, false, false);
+	}
 }
 
 void gfx_init_texture_with_cg(struct texture *t, struct cg *cg)
@@ -2318,13 +2885,20 @@ void gfx_init_texture_rgb(struct texture *t, int w, int h, SDL_Color color)
 		WARNING("Texture height %d exceeds maximum texture size %d", h, max_texture_size);
 		h = max_texture_size;
 	}
+	GLenum fmt = gfx_rgb_texture_format();
 	init_texture(t, w, h);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
-	track_live_texture(t->handle, w, h, GL_RGB, false);
+	glTexImage2D(GL_TEXTURE_2D, 0, fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, NULL);
+#ifdef USE_GLES
+	if (!rgb_fbo_supported)
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+#endif
+	track_live_texture(t->handle, w, h, fmt, false, true);
 	if (w <= 0 || h <= 0)
 		return;
 	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, t, 0, 0, w, h);
-	glClearColor(color.r / 255.f, color.g / 255.f, color.b / 255.f, 255.f);
+	if (!rgb_fbo_supported)
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glClearColor(color.r / 255.f, color.g / 255.f, color.b / 255.f, 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT);
 	gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
 	t->opaque = true;
@@ -2346,7 +2920,7 @@ void gfx_init_texture_rmap(struct texture *t, int w, int h, uint8_t *rmap)
 {
 	init_texture(t, w, h);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w, h, 0, GL_RED, GL_UNSIGNED_BYTE, rmap);
-	track_live_texture(t->handle, w, h, GL_R8, true);
+	track_live_texture(t->handle, w, h, GL_R8, true, false);
 }
 
 void gfx_init_texture_blank(struct texture *t, int w, int h)
@@ -2356,11 +2930,16 @@ void gfx_init_texture_blank(struct texture *t, int w, int h)
 
 void gfx_copy_main_surface(struct texture *dst)
 {
+	GLenum fmt = gfx_rgb_texture_format();
 	init_texture(dst, main_surface.w, main_surface.h);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, main_surface_fb);
-	glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, main_surface.w, main_surface.h, 0);
+	glCopyTexImage2D(GL_TEXTURE_2D, 0, fmt, 0, 0, main_surface.w, main_surface.h, 0);
+#ifdef USE_GLES
+	if (!rgb_fbo_supported)
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+#endif
 	dst->opaque = true;
-	track_live_texture(dst->handle, main_surface.w, main_surface.h, GL_RGB, false);
+	track_live_texture(dst->handle, main_surface.w, main_surface.h, fmt, false, true);
 }
 
 void gfx_delete_texture(struct texture *t)
@@ -2370,15 +2949,46 @@ void gfx_delete_texture(struct texture *t)
 	if (t->handle) {
 		if (t->ctx_gen != 0 && t->ctx_gen != gfx_ctx_gen && !gfx_remap_texture(t))
 			return;
-		if (pinned_draw_tex == t->handle)
+		for (int i = 0; i < pinned_draw_depth; i++) {
+			if (pinned_draw_stack[i] == t->handle)
+				pinned_draw_stack[i] = 0;
+		}
+		if (pinned_draw_tex == t->handle) {
+			pinned_draw_depth = 0;
 			gfx_end_draw_target();
-		if (offscreen_draw_tex == t->handle)
+		}
+		if (offscreen_draw_tex == t->handle) {
+			if (offscreen_draw_fbo) {
+				GLint prev_fb = 0;
+				glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_fb);
+				glBindFramebuffer(GL_DRAW_FRAMEBUFFER, offscreen_draw_fbo);
+				glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+				glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_fb);
+			}
 			offscreen_draw_tex = 0;
-		if (offscreen_read_tex == t->handle)
+		}
+		if (offscreen_read_tex == t->handle) {
+			if (offscreen_read_fbo) {
+				GLint prev_fb = 0;
+				glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_fb);
+				glBindFramebuffer(GL_READ_FRAMEBUFFER, offscreen_read_fbo);
+				glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+				glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_fb);
+			}
 			offscreen_read_tex = 0;
+		}
 		invalidate_remap_target(t->handle);
 		untrack_live_texture(t->handle);
 		glDeleteTextures(1, &t->handle);
+#ifdef __SWITCH__
+		if (t->w > 0 && t->h > 0) {
+			switch_deleted_vram_bytes += (size_t)t->w * (size_t)t->h * 4u;
+			if (switch_deleted_vram_bytes >= 16u * 1024u * 1024u) {
+				glFlush();
+				switch_deleted_vram_bytes = 0;
+			}
+		}
+#endif
 	}
 	t->handle = 0;
 	t->opaque = false;
@@ -2388,9 +2998,13 @@ void gfx_delete_texture(struct texture *t)
 void gfx_begin_draw_target(Texture *t)
 {
 	gfx_remap_texture(t);
+	if (pinned_draw_depth < PINNED_DRAW_STACK_MAX)
+		pinned_draw_stack[pinned_draw_depth++] = pinned_draw_tex;
 	if (!t || !t->handle)
 		return;
 	t->opaque = false;
+	if (pinned_draw_tex == t->handle && pinned_draw_bound && offscreen_draw_tex == t->handle)
+		return;
 	pinned_draw_tex = t->handle;
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, offscreen_draw_fbo);
 	if (offscreen_draw_tex != t->handle) {
@@ -2398,16 +3012,34 @@ void gfx_begin_draw_target(Texture *t)
 		offscreen_draw_tex = t->handle;
 	}
 	pinned_draw_bound = true;
+	apply_draw_target_color_mask(t->handle);
 }
 
 void gfx_end_draw_target(void)
 {
+	if (pinned_draw_depth > 0) {
+		GLuint prev = pinned_draw_stack[--pinned_draw_depth];
+		if (prev) {
+			if (pinned_draw_tex != prev || !pinned_draw_bound || offscreen_draw_tex != prev) {
+				pinned_draw_tex = prev;
+				glBindFramebuffer(GL_DRAW_FRAMEBUFFER, offscreen_draw_fbo);
+				if (offscreen_draw_tex != prev) {
+					glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, prev, 0);
+					offscreen_draw_tex = prev;
+				}
+				pinned_draw_bound = true;
+				apply_draw_target_color_mask(prev);
+			}
+			return;
+		}
+	}
 	if (!pinned_draw_tex && !pinned_draw_bound)
 		return;
 	pinned_draw_tex = 0;
 	pinned_draw_bound = false;
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, main_surface_fb);
 	glViewport(0, 0, sdl.w, sdl.h);
+	apply_draw_target_color_mask(main_surface.handle);
 }
 
 void gfx_flush_draw_target(Texture *t)
@@ -2417,6 +3049,7 @@ void gfx_flush_draw_target(Texture *t)
 		return;
 	pinned_draw_bound = false;
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, main_surface_fb);
+	apply_draw_target_color_mask(main_surface.handle);
 }
 
 GLuint gfx_set_framebuffer(GLenum target, Texture *t, int x, int y, int w, int h)
@@ -2436,6 +3069,7 @@ GLuint gfx_set_framebuffer(GLenum target, Texture *t, int x, int y, int w, int h
 	t->opaque = false;
 	if (target == GL_DRAW_FRAMEBUFFER && pinned_draw_bound && pinned_draw_tex == t->handle) {
 		glViewport(x, y, w, h);
+		apply_draw_target_color_mask(t->handle);
 		return offscreen_draw_fbo;
 	}
 
@@ -2448,6 +3082,7 @@ GLuint gfx_set_framebuffer(GLenum target, Texture *t, int x, int y, int w, int h
 		offscreen_read_tex = 0;
 	pinned_draw_bound = (target == GL_DRAW_FRAMEBUFFER && pinned_draw_tex != 0 && pinned_draw_tex == t->handle);
 	glViewport(x, y, w, h);
+	apply_draw_target_color_mask(t->handle);
 	return offscreen_draw_fbo;
 }
 
@@ -2467,11 +3102,13 @@ void gfx_reset_framebuffer(GLenum target, GLuint fbo)
 			}
 			pinned_draw_bound = true;
 		}
+		apply_draw_target_color_mask(pinned_draw_tex);
 		return;
 	}
 	pinned_draw_bound = false;
 	glBindFramebuffer(target, main_surface_fb);
 	glViewport(0, 0, sdl.w, sdl.h);
+	apply_draw_target_color_mask(main_surface.handle);
 }
 
 SDL_Color gfx_get_pixel(Texture *t, int x, int y)

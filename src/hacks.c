@@ -1443,6 +1443,267 @@ static void fix_evenicle_reverse_erase_loop(struct ain *ain, const char *func_na
 	NOTICE("Patched reverse-erase loop INC->DEC in %s at 0x%x", func_name, patch_addr);
 }
 
+/* Dai Sengoku Rance (1280x720 mod) updated the bottom bar Y coordinate from 572 to 688
+ * for the m_nMode <= 10 branch in tagSystemMenu@create, but left m_nMode > 10 (m_nMode == 11,
+ * triggered by the dialogue box's right-side config button) anchored to (ScreenWidth - w,
+ * ScreenHeight - h) = (1136, 526), far off in the Kouhime sidebar while the modal menu waits
+ * for input and appears frozen. Patch PUSH 10 -> PUSH 11 so m_nMode == 11 opens the menu
+ * directly above the depressed bottom-left System button at (2, 494). */
+static void apply_daisengoku_system_menu_hack(struct ain *ain)
+{
+	if (!game_sengokurance || config.view_width != 1280 || config.view_height != 720)
+		return;
+	if (ain_get_function(ain, "tagSystemButtonManager@tairiku") < 0)
+		return;
+	int fno = ain_get_function(ain, "tagSystemMenu@create");
+	int get_w = ain_get_function(ain, "tagSprite@getWidth");
+	int get_h = ain_get_function(ain, "tagSprite@getHeight");
+	if (fno < 0 || get_w < 0 || get_h < 0)
+		return;
+	uint32_t start = ain->functions[fno].address;
+	uint32_t end = find_func_end_addr(ain, fno);
+	bool has_push_688 = false;
+	uint32_t patch_operand = 0;
+	int matches = 0;
+	for (uint32_t addr = start; addr + 2 <= end;) {
+		enum opcode op = LittleEndian_getW(ain->code, addr);
+		if (op >= NR_OPCODES)
+			return;
+		int size = instruction_width(op);
+		if (size <= 0 || addr + (uint32_t)size > end)
+			return;
+		if (op == PUSH && LittleEndian_getDW(ain->code, addr + 2) == 688)
+			has_push_688 = true;
+		if (addr + 90 <= end
+				&& op == SH_STRUCTREF && LittleEndian_getDW(ain->code, addr + 2) == 0
+				&& LittleEndian_getW(ain->code, addr + 6) == PUSH
+				&& LittleEndian_getDW(ain->code, addr + 8) == 10
+				&& LittleEndian_getW(ain->code, addr + 12) == GT
+				&& LittleEndian_getW(ain->code, addr + 14) == IFZ
+				&& LittleEndian_getW(ain->code, addr + 20) == PUSHLOCALPAGE
+				&& LittleEndian_getW(ain->code, addr + 22) == PUSH
+				&& LittleEndian_getDW(ain->code, addr + 24) == 6
+				&& LittleEndian_getW(ain->code, addr + 28) == CALLFUNC
+				&& LittleEndian_getW(ain->code, addr + 34) == SH_STRUCTREF
+				&& LittleEndian_getDW(ain->code, addr + 36) == 2
+				&& LittleEndian_getW(ain->code, addr + 40) == CALLMETHOD
+				&& LittleEndian_getDW(ain->code, addr + 42) == (uint32_t)get_w
+				&& LittleEndian_getW(ain->code, addr + 46) == SUB
+				&& LittleEndian_getW(ain->code, addr + 48) == ASSIGN
+				&& LittleEndian_getW(ain->code, addr + 50) == POP
+				&& LittleEndian_getW(ain->code, addr + 52) == PUSHLOCALPAGE
+				&& LittleEndian_getW(ain->code, addr + 54) == PUSH
+				&& LittleEndian_getDW(ain->code, addr + 56) == 7
+				&& LittleEndian_getW(ain->code, addr + 60) == CALLFUNC
+				&& LittleEndian_getW(ain->code, addr + 66) == SH_STRUCTREF
+				&& LittleEndian_getDW(ain->code, addr + 68) == 2
+				&& LittleEndian_getW(ain->code, addr + 72) == CALLMETHOD
+				&& LittleEndian_getDW(ain->code, addr + 74) == (uint32_t)get_h
+				&& LittleEndian_getW(ain->code, addr + 78) == SUB
+				&& LittleEndian_getW(ain->code, addr + 80) == ASSIGN
+				&& LittleEndian_getW(ain->code, addr + 82) == POP
+				&& LittleEndian_getW(ain->code, addr + 84) == JUMP) {
+			patch_operand = addr + 8;
+			matches++;
+		}
+		addr += (uint32_t)size;
+	}
+	if (has_push_688 && matches == 1)
+		LittleEndian_putDW(ain->code, patch_operand, 11);
+}
+
+/* Dai Sengoku Rance CN (b站 沉生厌绯) repurposes g_nMessageFont as a "Skip HCG" toggle
+ * ("1 = 是的，跳过", "0 = 不！我要看") and gates ビジュアル() on !g_sGlobalData.getMessageFont(),
+ * but left tagGlobalData@clear initializing g_nMessageFont = 1. Every fresh install or reinstall
+ * therefore skips all CGs (leaving the preceding 黒画面 fade solid black).
+ *
+ * Patch tagGlobalData@clear to default g_nMessageFont = 0 ("不！我要看"), and wrap
+ * tagGlobalData@load to auto-migrate untouched existing *_Sys.ASD saves: in this mod's
+ * tagSystemMenu@configMessage, choices 13/14 (bold) were removed and both choice 11 ("跳过")
+ * and choice 12 ("不跳过") clear g_nMessageBold = false, so (g_nMessageFont == 1 &&
+ * g_nMessageBold == true) uniquely identifies an untouched buggy default save without
+ * overriding an intentional user choice to skip HCGs. */
+static void apply_daisengoku_skip_hcg_default_hack(struct ain *ain)
+{
+	if (!game_sengokurance || !ain->code || ain->code_size == 0 || ain->code_size > INT32_MAX)
+		return;
+	int visual_fno = ain_get_function(ain, "\x83\x72\x83\x57\x83\x85\x83\x41\x83\x8b");
+	if (visual_fno < 0)
+		visual_fno = ain_get_function(ain, "\xa5\xd3\xa5\xb8\xa5\xe5\xa5\xa2\xa5\xeb");
+	int get_font_fno = ain_get_function(ain, "tagGlobalData@getMessageFont");
+	int clear_fno = ain_get_function(ain, "tagGlobalData@clear");
+	int global_data_idx = ain_get_global(ain, "g_sGlobalData");
+	int font_global = ain_get_global(ain, "g_nMessageFont");
+	int bold_global = ain_get_global(ain, "g_nMessageBold");
+	if (visual_fno < 0 || get_font_fno < 0 || clear_fno < 0
+			|| global_data_idx < 0 || font_global < 0 || bold_global < 0)
+		return;
+	if (ain->globals[font_global].type.data != AIN_INT
+			|| ain->globals[bold_global].type.data != AIN_BOOL)
+		return;
+
+	uint32_t vis_start = ain->functions[visual_fno].address;
+	uint32_t vis_end = find_func_end_addr(ain, visual_fno);
+	if (vis_start >= (uint32_t)ain->code_size || vis_end > (uint32_t)ain->code_size
+			|| vis_end <= vis_start || vis_end - vis_start < 20)
+		return;
+	if (LittleEndian_getW(ain->code, vis_start) != SH_GLOBALREF
+			|| LittleEndian_getDW(ain->code, vis_start + 2) != (uint32_t)global_data_idx
+			|| LittleEndian_getW(ain->code, vis_start + 6) != CALLMETHOD
+			|| LittleEndian_getDW(ain->code, vis_start + 8) != (uint32_t)get_font_fno
+			|| LittleEndian_getW(ain->code, vis_start + 12) != NOT
+			|| LittleEndian_getW(ain->code, vis_start + 14) != IFZ)
+		return;
+	uint32_t skip_target = LittleEndian_getDW(ain->code, vis_start + 16);
+	if (skip_target <= vis_start + 20 || skip_target > vis_end)
+		return;
+
+	uint32_t clear_start = ain->functions[clear_fno].address;
+	uint32_t clear_end = find_func_end_addr(ain, clear_fno);
+	if (clear_start >= (uint32_t)ain->code_size || clear_end > (uint32_t)ain->code_size
+			|| clear_end <= clear_start)
+		return;
+	uint32_t font_patch_operand = 0;
+	int font_matches = 0;
+	bool has_bold_default_true = false;
+	for (uint32_t addr = clear_start; addr + 2 <= clear_end;) {
+		enum opcode op = LittleEndian_getW(ain->code, addr);
+		if (op >= NR_OPCODES)
+			return;
+		int size = instruction_width(op);
+		if (size <= 0 || addr + (uint32_t)size > clear_end)
+			return;
+		if (addr + 18 <= clear_end
+				&& op == PUSHGLOBALPAGE
+				&& LittleEndian_getW(ain->code, addr + 2) == PUSH
+				&& LittleEndian_getDW(ain->code, addr + 4) == (uint32_t)font_global
+				&& LittleEndian_getW(ain->code, addr + 8) == PUSH
+				&& LittleEndian_getDW(ain->code, addr + 10) == 1
+				&& LittleEndian_getW(ain->code, addr + 14) == ASSIGN
+				&& LittleEndian_getW(ain->code, addr + 16) == POP) {
+			font_patch_operand = addr + 10;
+			font_matches++;
+		}
+		if (addr + 20 <= clear_end
+				&& op == PUSHGLOBALPAGE
+				&& LittleEndian_getW(ain->code, addr + 2) == PUSH
+				&& LittleEndian_getDW(ain->code, addr + 4) == (uint32_t)bold_global
+				&& LittleEndian_getW(ain->code, addr + 8) == PUSH
+				&& LittleEndian_getDW(ain->code, addr + 10) == 1
+				&& LittleEndian_getW(ain->code, addr + 14) == ITOB
+				&& LittleEndian_getW(ain->code, addr + 16) == ASSIGN
+				&& LittleEndian_getW(ain->code, addr + 18) == POP) {
+			has_bold_default_true = true;
+		}
+		addr += (uint32_t)size;
+	}
+	if (font_matches != 1)
+		return;
+	LittleEndian_putDW(ain->code, font_patch_operand, 0);
+	NOTICE("Patched Dai Sengoku Rance default g_nMessageFont (skip HCG) 1->0 at 0x%x",
+			font_patch_operand);
+
+	if (!has_bold_default_true || ain->code_size > (size_t)INT32_MAX - 128)
+		return;
+	int load_fno = ain_get_function(ain, "tagGlobalData@load");
+	int config_fno = ain_get_function(ain, "tagSystemMenu@configMessage");
+	int add_choice_fno = ain_get_function(ain, "\x91\x49\x91\xf0\x92\xc7\x89\xc1");
+	if (add_choice_fno < 0)
+		add_choice_fno = ain_get_function(ain, "\xd1\xa1\xd4\xf1\xd7\xb7\xbc\xd3");
+	if (load_fno < 0 || config_fno < 0 || add_choice_fno < 0)
+		return;
+	if (ain->functions[load_fno].struct_type < 0
+			|| ain->functions[load_fno].nr_args != 0
+			|| ain->functions[load_fno].return_type.data != AIN_BOOL)
+		return;
+
+	uint32_t cfg_start = ain->functions[config_fno].address;
+	uint32_t cfg_end = find_func_end_addr(ain, config_fno);
+	if (cfg_start >= (uint32_t)ain->code_size || cfg_end > (uint32_t)ain->code_size
+			|| cfg_end <= cfg_start)
+		return;
+	bool has_choice11_clears_bold = false;
+	bool has_bold_menu_choice = false;
+	for (uint32_t addr = cfg_start; addr + 2 <= cfg_end;) {
+		enum opcode op = LittleEndian_getW(ain->code, addr);
+		if (op >= NR_OPCODES)
+			return;
+		int size = instruction_width(op);
+		if (size <= 0 || addr + (uint32_t)size > cfg_end)
+			return;
+		if (addr + 40 <= cfg_end
+				&& op == SH_LOCALREF
+				&& LittleEndian_getDW(ain->code, addr + 2) == 0
+				&& LittleEndian_getW(ain->code, addr + 6) == PUSH
+				&& LittleEndian_getDW(ain->code, addr + 8) == 11
+				&& LittleEndian_getW(ain->code, addr + 12) == EQUALE
+				&& LittleEndian_getW(ain->code, addr + 14) == IFZ
+				&& LittleEndian_getW(ain->code, addr + 20) == SH_LOCALASSIGN
+				&& LittleEndian_getDW(ain->code, addr + 22) == 2
+				&& LittleEndian_getDW(ain->code, addr + 26) == 1
+				&& LittleEndian_getW(ain->code, addr + 30) == SH_LOCALASSIGN
+				&& LittleEndian_getDW(ain->code, addr + 32) == 3
+				&& LittleEndian_getDW(ain->code, addr + 36) == 0) {
+			has_choice11_clears_bold = true;
+		}
+		if (addr + 36 <= cfg_end
+				&& op == PUSH
+				&& (LittleEndian_getDW(ain->code, addr + 2) == 13
+					|| LittleEndian_getDW(ain->code, addr + 2) == 14)
+				&& LittleEndian_getW(ain->code, addr + 6) == S_PUSH
+				&& LittleEndian_getW(ain->code, addr + 12) == PUSH
+				&& LittleEndian_getW(ain->code, addr + 18) == PUSH
+				&& LittleEndian_getW(ain->code, addr + 24) == PUSH
+				&& LittleEndian_getW(ain->code, addr + 30) == CALLFUNC
+				&& LittleEndian_getDW(ain->code, addr + 32) == (uint32_t)add_choice_fno) {
+			has_bold_menu_choice = true;
+		}
+		addr += (uint32_t)size;
+	}
+	if (!has_choice11_clears_bold || has_bold_menu_choice)
+		return;
+
+	int orig_load = ain_dup_function(ain, load_fno);
+	struct buffer out;
+	buffer_init(&out, NULL, 0);
+	write_instruction1(&out, FUNC, load_fno);
+	write_instruction0(&out, PUSHSTRUCTPAGE);
+	write_instruction1(&out, CALLMETHOD, orig_load);
+	write_instruction0(&out, DUP);
+	uint32_t ifz_ok = out.index;
+	write_instruction1(&out, IFZ, 0);
+	write_instruction1(&out, SH_GLOBALREF, font_global);
+	write_instruction1(&out, PUSH, 1);
+	write_instruction0(&out, EQUALE);
+	uint32_t ifz_font = out.index;
+	write_instruction1(&out, IFZ, 0);
+	write_instruction1(&out, SH_GLOBALREF, bold_global);
+	uint32_t ifz_bold = out.index;
+	write_instruction1(&out, IFZ, 0);
+	write_instruction0(&out, PUSHGLOBALPAGE);
+	write_instruction1(&out, PUSH, font_global);
+	write_instruction1(&out, PUSH, 0);
+	write_instruction0(&out, ASSIGN);
+	write_instruction0(&out, POP);
+	uint32_t done_addr = (uint32_t)ain->code_size + (uint32_t)out.index;
+	buffer_write_int32_at(&out, ifz_ok + 2, done_addr);
+	buffer_write_int32_at(&out, ifz_font + 2, done_addr);
+	buffer_write_int32_at(&out, ifz_bold + 2, done_addr);
+	write_instruction0(&out, RETURN);
+	write_instruction1(&out, ENDFUNC, load_fno);
+
+	if (out.index > (size_t)INT32_MAX - ain->code_size) {
+		free(out.buf);
+		return;
+	}
+	ain->functions[load_fno].address = (uint32_t)ain->code_size + 6;
+	ain->code = xrealloc(ain->code, ain->code_size + out.index);
+	memcpy(ain->code + ain->code_size, out.buf, out.index);
+	ain->code_size += out.index;
+	free(out.buf);
+	NOTICE("Wrapped tagGlobalData@load to migrate untouched Dai Sengoku Rance skip-HCG default");
+}
+
 void apply_game_specific_hacks(struct ain *ain)
 {
 	game_daibanchou = false;
@@ -1584,33 +1845,34 @@ void apply_game_specific_hacks(struct ain *ain)
 	game_tsumamigui3 = ain->version == 7
 		&& ain_get_struct(ain, "C_LOVE_SHIELD") >= 0
 		&& ain_get_struct(ain, "C_LOVE_SHIELD_GAUGE") >= 0;
-	if (!game_tsumamigui3 && ain->version == 7 && config.ain_filename) {
-		const char *ain_base = strrchr(config.ain_filename, '/');
-		ain_base = ain_base ? ain_base + 1 : config.ain_filename;
+	const char *ain_base = NULL;
+	if (config.ain_filename) {
+		const char *slash = strrchr(config.ain_filename, '/');
+		const char *bslash = strrchr(config.ain_filename, '\\');
+		const char *sep = (!slash || (bslash && bslash > slash)) ? bslash : slash;
+		ain_base = sep ? sep + 1 : config.ain_filename;
+	}
+	if (!game_tsumamigui3 && ain->version == 7 && ain_base) {
 		game_tsumamigui3 = !strcasecmp(ain_base, "Tsumamigui3.ain");
 	}
 	game_tsumamigui3_jun = ain->version == 8
 		&& ain_get_struct(ain, "C_BOOT_WARNING") >= 0
 		&& ain_has_gbk_string(ain, "-asat;df,zx");
-	if (!game_tsumamigui3_jun && ain->version == 8 && config.ain_filename) {
-		const char *ain_base = strrchr(config.ain_filename, '/');
-		ain_base = ain_base ? ain_base + 1 : config.ain_filename;
+	if (!game_tsumamigui3_jun && ain->version == 8 && ain_base) {
 		game_tsumamigui3_jun = !strcasecmp(ain_base, "Tsuma3SO_Junai.ain");
 	}
 	game_tsumamigui3_ntr = ain->version == 8
 		&& ain_get_struct(ain, "C_BOOT_WARNING") >= 0
 		&& ain_has_gbk_string(ain, "asd34k8jklh");
-	if (!game_tsumamigui3_ntr && ain->version == 8 && config.ain_filename) {
-		const char *ain_base = strrchr(config.ain_filename, '/');
-		ain_base = ain_base ? ain_base + 1 : config.ain_filename;
+	if (!game_tsumamigui3_ntr && ain->version == 8 && ain_base) {
 		game_tsumamigui3_ntr = !strcasecmp(ain_base, "Tsuma3SO_Netorare.ain");
 	}
 	game_maman = ain->version == 8
+		&& !game_tsumamigui3_jun
+		&& !game_tsumamigui3_ntr
 		&& ain_get_struct(ain, "C_BOOT_WARNING") >= 0
 		&& ain_get_struct(ain, "SaveData::C_PARAMETER") >= 0;
-	if (!game_maman && ain->version == 8 && config.ain_filename) {
-		const char *ain_base = strrchr(config.ain_filename, '/');
-		ain_base = ain_base ? ain_base + 1 : config.ain_filename;
+	if (!game_maman && ain->version == 8 && !game_tsumamigui3_jun && !game_tsumamigui3_ntr && ain_base) {
 		game_maman = !strcasecmp(ain_base, "Maman.ain");
 	}
 	game_waidonyo = ain->version == 6
@@ -1629,6 +1891,7 @@ void apply_game_specific_hacks(struct ain *ain)
 		&& (ain_get_global(ain, "g_n\xbd\xf0") >= 0
 			|| ain_get_global(ain, "g_n\x8b\xe0") >= 0);
 	game_haniwapetit = ain->version == 6
+		&& !game_oyakorankan
 		&& ain_get_global(ain, "g_cScenarioDebug") >= 0
 		&& ain_get_global(ain, "g_nMSG_Mode") >= 0
 		&& ain_get_global(ain, "g_nMSG_W") >= 0;
@@ -1671,13 +1934,24 @@ void apply_game_specific_hacks(struct ain *ain)
 			|| ain_has_gbk_string(ain, "\xba\xda\xcc\xe5")))
 		|| (game_ixseal && gbk_msg_evidence && ain_get_function(ain, "\x82\x6f\x81\x51\x83\x41\x83\x4e\x83\x65\x83\x42\x83\x72\x83\x65\x83\x42\x8e\xc0\x8d\x73") < 0)
 		|| ain_messages_look_gbk(ain);
-	bool gbk = text_enc == AIN_ENC_GBK || (text_enc != AIN_ENC_SJIS && (sys4_text_is_gbk || gbk_heuristics));
+	bool auto_gbk = text_enc == AIN_ENC_GBK || (text_enc != AIN_ENC_SJIS && (sys4_text_is_gbk || gbk_heuristics));
 #ifdef XSYSTEM4_EMBEDDED
 	int selected = xsystem4_host_encoding_override();
-	if (selected >= 0)
-		gbk = selected != 0;
+	if (selected >= 0) {
+		game_has_mixed_gbk_sjis_text = false;
+		sys4_set_text_gbk(selected != 0);
+	} else
 #endif
-	sys4_set_text_gbk(gbk);
+	if (config.text_encoding == TEXT_ENCODING_SJIS || sys4_has_mai_word_table()) {
+		game_has_mixed_gbk_sjis_text = false;
+		sys4_set_text_gbk(false);
+	} else if (config.text_encoding == TEXT_ENCODING_GBK
+			|| config.text_encoding == TEXT_ENCODING_UTF8) {
+		game_has_mixed_gbk_sjis_text = false;
+		sys4_set_text_gbk(true);
+	} else {
+		sys4_set_text_gbk(auto_gbk);
+	}
 	if (game_evenicle_rance_cn && sys4_text_is_gbk && !sys4_source_is_utf8)
 		apply_evenicle_rance_cn_display_literals(ain);
 	if (game_maman && sys4_text_is_gbk && !sys4_source_is_utf8)
@@ -1804,6 +2078,10 @@ void apply_game_specific_hacks(struct ain *ain)
 			|| ain_get_global(ain, "\x81\x9e\x8b\xe0") >= 0
 			|| ain_get_global(ain, "\xa1\xf3\xbd\xf0") >= 0)
 	);
+	if (game_sengokurance) {
+		apply_daisengoku_system_menu_hack(ain);
+		apply_daisengoku_skip_hcg_default_hack(ain);
+	}
 
 	// Confirm3 DVD authentication in Shaman's Sanctuary computes expected protect-file
 	// bytes using real Math.SetSeed/Math.Rand rather than stubbed Confirm3.GetRandom,
@@ -1812,6 +2090,10 @@ void apply_game_specific_hacks(struct ain *ain)
 	if (ain_get_library(ain, "Confirm3") >= 0
 			&& ain_get_function(ain, "CheckDVD_CheckProtectFile") > 0) {
 		int auth_fno = ain_get_function(ain, "\x83\x51\x81\x5b\x83\x80\x83\x66\x83\x42\x83\x58\x83\x4e\x94\x46\x8f\xd8");
+		if (auth_fno <= 0)
+			auth_fno = ain_get_function(ain, "\xa5\xb2\xa1\xbc\xa5\xe0\xa5\xc7\xa5\xa3\xa5\xb9\xa5\xaf\xd5\xcf\xd6\xa4");
+		if (auth_fno <= 0)
+			auth_fno = ain_get_function(ain, "\xa5\xb2\xa9\x60\xa5\xe0\xa5\xc7\xa5\xa3\xa5\xb9\xa5\xaf\xd5\xcf\xd6\xa4");
 		if (auth_fno > 0) {
 			struct ain_function *f = &ain->functions[auth_fno];
 			if (f->return_type.data == AIN_VOID && f->address >= 0) {
