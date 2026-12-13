@@ -24,6 +24,8 @@ struct id_pool {
 	void **slots;
 	int nr_slots;
 	int base;
+	int count;
+	int free_hint; // All slots below this index are occupied.
 };
 
 void id_pool_init(struct id_pool *pool, int base);

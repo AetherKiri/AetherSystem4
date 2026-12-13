@@ -124,6 +124,12 @@ static void ChipmunkSpriteEngine_Sleep(void)
 	int delta = this_time - prev_time;
 	prev_time = this_time;
 
+#ifdef __ANDROID__
+	// UpdateView has already paced the frame. A second 12 ms budget
+	// leaves too little time to render the next frame at 90 or 120 FPS.
+	if (gfx_consume_high_fps_swap())
+		return;
+#endif
 	if (delta < 0 || delta >= 12)
 		return;
 	vm_sleep(12 - delta);

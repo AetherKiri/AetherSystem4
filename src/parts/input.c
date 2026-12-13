@@ -804,10 +804,47 @@ bool PE_IsEnableInput(void)
 	return parts_input_enabled;
 }
 
+// A canceled drag has no release position. Close both script interactions
+// without delivering a drop, even when the cursor was over a valid target.
+static void notify_drag_end(const Point *release_pos)
+{
+	if (drop_target) {
+		if (release_pos)
+			parts_msg_push(drop_target, PARTS_MSG_DROPPED, "iii",
+					drag_parts->no, release_pos->x, release_pos->y);
+		parts_msg_push(drop_target, PARTS_MSG_DROP_LEAVE, "i", drag_parts->no);
+	}
+	if (ain->version >= 14) {
+		parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "ii",
+				VK_LBUTTON, release_pos && drop_target ? 0 : 1);
+	} else if (ain->version >= 12) {
+		parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "ib", VK_LBUTTON, false);
+	} else if (ain->version >= 11) {
+		parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "i", VK_LBUTTON);
+	} else if (drag_parts->draggable) {
+		parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "");
+	}
+}
+
 static void update_touch_click_capture(bool cur_clicking)
 {
+	bool lost_focus = input_take_pointer_focus_loss();
 	uint64_t canceled_press = input_take_long_touch_click_cancel();
-	if (prev_clicking && canceled_press && click_touch_press_id == canceled_press) {
+	if (lost_focus) {
+		if (parts_v2 && parts_began_click) {
+			if (whole_rclick_down)
+				parts_msg_push(NULL, PARTS_MSG_KEY_UP, "i", VK_RBUTTON);
+			if (whole_mclick_down)
+				parts_msg_push(NULL, PARTS_MSG_KEY_UP, "i", VK_MBUTTON);
+		}
+		prev_rclicking = prev_mclicking = false;
+		whole_rclick_down = whole_mclick_down = false;
+		whole_key_repeat_ms[VK_RBUTTON] = whole_key_repeat_ms[VK_MBUTTON] = 0;
+		whole_key_repeating[VK_RBUTTON] = whole_key_repeating[VK_MBUTTON] = false;
+	}
+	if (lost_focus || (prev_clicking && canceled_press && click_touch_press_id == canceled_press)) {
+		if (is_dragging && drag_parts)
+			notify_drag_end(NULL);
 		struct parts *down = click_down_parts ? parts_try_get(click_down_parts) : NULL;
 		if (down)
 			parts_msg_push(down, PARTS_MSG_KEY_UP, "i", VK_LBUTTON);
@@ -821,7 +858,8 @@ static void update_touch_click_capture(bool cur_clicking)
 		click_down_repeat_ms = 0;
 		click_down_repeating = false;
 		drag_state_reset();
-		swipe_candidate = NULL;
+		// Cancellation bypasses the normal release path that ends a swipe.
+		PE_Parts_StopSwipe();
 	}
 	if (!cur_clicking || !parts_began_click)
 		click_touch_press_id = 0;
@@ -1083,21 +1121,7 @@ void PE_UpdateInputState(int passed_time)
 			}
 		} else {
 			if (is_dragging && drag_parts) {
-				if (drop_target) {
-					parts_msg_push(drop_target, PARTS_MSG_DROPPED,
-							"iii", drag_parts->no, cur_pos.x, cur_pos.y);
-					parts_msg_push(drop_target, PARTS_MSG_DROP_LEAVE, "i", drag_parts->no);
-				}
-				if (ain->version >= 14) {
-					parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "ii",
-							VK_LBUTTON, drop_target ? 0 : 1);
-				} else if (ain->version >= 12) {
-					parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "ib", VK_LBUTTON, false);
-				} else if (ain->version >= 11) {
-					parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "i", VK_LBUTTON);
-				} else if (drag_parts->draggable) {
-					parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "");
-				}
+				notify_drag_end(&cur_pos);
 				if (ain->version >= 11 && click_down_parts == drag_parts->no && !click_fired_this_frame) {
 					bool drag_enabled = !drag_parts->widget || drag_parts->widget->enabled;
 					bool drag_clickable = drag_enabled && (drag_parts->clickable || drag_parts->widget

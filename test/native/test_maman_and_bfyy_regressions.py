@@ -77,6 +77,7 @@ static void verify(bool maman, bool gbk)
         ain_add_struct(ain, "C_BOOT_WARNING");
         ain_add_struct(ain, "SaveData::C_PARAMETER");
     }
+    sys4_set_text_gbk(false); // Each synthetic session starts in auto mode.
     config.game_name = gbk ? "\xb6\xe0\xc4\xc8" : NULL;
     const char *format = "\x81\x79%s\x81\x7a";
     const char *placeholder = "\x81\x96\x81\x96\x81\x96";
@@ -128,6 +129,7 @@ int main(void)
 #include "system4/instructions.h"
 #include "system4/little_endian.h"
 #include "system4/string.h"
+#include "system4/utfsjis.h"
 
 void apply_game_specific_hacks(struct ain *ain);
 struct config config;
@@ -145,6 +147,7 @@ static void verify(bool game, bool gbk, bool real_getter)
     struct ain *ain = ain_new(14, 0);
     if (game)
         ain_add_string(ain, "83h2mjr");
+    sys4_set_text_gbk(false); // Each synthetic session starts in auto mode.
     config.game_name = gbk ? "\xb6\xe0\xc4\xc8" : NULL;
     int cp932_ihisa = ain_add_string(ain, "\x88\xc9\x8d\xb2\x95\x90");
     int cp932_haru = ain_add_string(ain, "\x83\x6e\x83\x8b");
@@ -420,6 +423,7 @@ void global_set(int i, union vm_value val, bool dtors) { heap[0].page->values[i]
 union vm_value stack_pop(void) { abort(); }
 union vm_value vm_copy(union vm_value val, enum ain_data_type type) { abort(); }
 void vm_call(int fno, int slot) { abort(); }
+void vm_delegate_on_remove(struct page *page, int index) { (void)page; (void)index; }
 
 static void check_group(bool modern, char *save_key, char *group, bool expected_match)
 {
@@ -755,6 +759,7 @@ bool parts_flat_load(struct parts *parts, struct parts_flat *flat, struct string
     (void)parts; (void)flat; (void)name; return false;
 }
 const char *parts_utf8_to_cjk_literal(const char *utf8) { return utf8; }
+const char *parts_utf8_to_cjk_literal_enc(const char *utf8, bool gbk) { (void)gbk; return utf8; }
 void parts_msg_push(struct parts *parts, int type, const char *fmt, ...) {
     (void)parts; (void)type; (void)fmt;
 }
@@ -1067,6 +1072,7 @@ void global_set(int i, union vm_value val, bool dtors) {{ (void)dtors; heap[0].p
 union vm_value stack_pop(void) {{ abort(); }}
 union vm_value vm_copy(union vm_value val, enum ain_data_type type) {{ (void)val; (void)type; abort(); }}
 void vm_call(int fno, int slot) {{ (void)fno; (void)slot; abort(); }}
+void vm_delegate_on_remove(struct page *page, int index) {{ (void)page; (void)index; }}
 _Noreturn void _vm_error(const char *fmt, ...) {{ (void)fmt; abort(); }}
 
 static void run_case(bool gbk_mode, bool utf8_mode, bool ain_ids_gbk,
@@ -1373,6 +1379,7 @@ void global_set(int i, union vm_value val, bool dtors) {{ (void)i; (void)val; (v
 union vm_value stack_pop(void) {{ abort(); }}
 union vm_value vm_copy(union vm_value val, enum ain_data_type type) {{ (void)val; (void)type; abort(); }}
 void vm_call(int fno, int slot) {{ (void)fno; (void)slot; abort(); }}
+void vm_delegate_on_remove(struct page *page, int index) {{ (void)page; (void)index; }}
 _Noreturn void _vm_error(const char *fmt, ...) {{ (void)fmt; abort(); }}
 
 static void *find_pr(const char *name) {{
@@ -1491,6 +1498,7 @@ void global_set(int i, union vm_value val, bool dtors) {{ (void)dtors; heap[0].p
 union vm_value stack_pop(void) {{ abort(); }}
 union vm_value vm_copy(union vm_value val, enum ain_data_type type) {{ (void)val; (void)type; abort(); }}
 void vm_call(int fno, int slot) {{ (void)fno; (void)slot; abort(); }}
+void vm_delegate_on_remove(struct page *page, int index) {{ (void)page; (void)index; }}
 _Noreturn void _vm_error(const char *fmt, ...) {{ (void)fmt; abort(); }}
 
 static void reset_flags(void)
@@ -1663,6 +1671,9 @@ bool game_evenicle, game_evenicle_rance, game_evenicle_gaiden;
 bool game_ixseal, game_oyakorankan, game_tsumamigui3, game_tsumamigui3_jun, game_tsumamigui3_ntr;
 bool game_haharanman, game_rance01, game_rance03, game_rance8, game_rance9;
 struct text_style text_sprite_ts;
+Texture *gfx_main_surface(void) { return NULL; }
+void gfx_begin_draw_target(Texture *t) { (void)t; }
+void gfx_end_draw_target(void) {}
 
 struct fnl *fnl_open(const char *path) { (void)path; return NULL; }
 struct font *fnl_font_load(struct fnl *lib, unsigned index) { (void)lib; (void)index; return NULL; }

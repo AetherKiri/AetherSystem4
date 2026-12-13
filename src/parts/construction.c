@@ -816,6 +816,8 @@ static Texture *cproc_store_cached_texture(struct string *cg_name, struct cg *cg
 
 static Texture *cproc_get_cached_texture(struct string *cg_name)
 {
+	if (!cg_name || !cg_name->size)
+		return NULL;
 	Texture *hit = cproc_find_cached_texture(cg_name);
 	if (hit)
 		return hit;

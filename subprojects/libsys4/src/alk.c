@@ -21,6 +21,9 @@
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include "little_endian.h"
 #include "system4.h"
 #include "system4/archive.h"
@@ -192,7 +195,7 @@ static bool alk_read_header(FILE *f, struct alk_archive *ar, int *error)
 
 struct alk_archive *alk_open(const char *file, int flags, int *error)
 {
-#if defined(_WIN32) || defined(__SWITCH__)
+#if defined(_WIN32) || defined(__SWITCH__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 	flags &= ~ARCHIVE_MMAP;
 #endif
 	FILE *fp;

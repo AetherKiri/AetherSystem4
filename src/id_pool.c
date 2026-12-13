@@ -32,6 +32,8 @@ void id_pool_init(struct id_pool *pool, int base)
 	pool->slots = xcalloc(ID_POOL_INIT_SLOTS, sizeof(void*));
 	pool->nr_slots = ID_POOL_INIT_SLOTS;
 	pool->base = base;
+	pool->count = 0;
+	pool->free_hint = 0;
 }
 
 void id_pool_delete(struct id_pool *pool)
@@ -39,6 +41,8 @@ void id_pool_delete(struct id_pool *pool)
 	free(pool->slots);
 	pool->slots = NULL;
 	pool->nr_slots = 0;
+	pool->count = 0;
+	pool->free_hint = 0;
 }
 
 static void id_pool_realloc(struct id_pool *pool, int new_size)
@@ -47,35 +51,44 @@ static void id_pool_realloc(struct id_pool *pool, int new_size)
 	pool->nr_slots = new_size;
 }
 
+static void *id_pool_replace(struct id_pool *pool, int index, void *data)
+{
+	void *old = pool->slots[index];
+	pool->slots[index] = data;
+	if (data && !old) {
+		pool->count++;
+		if (index == pool->free_hint)
+			pool->free_hint++;
+	} else if (!data && old) {
+		pool->count--;
+		if (index < pool->free_hint)
+			pool->free_hint = index;
+	}
+	return old;
+}
+
 void *id_pool_release(struct id_pool *pool, int id)
 {
 	id -= pool->base;
 	if (id < 0 || id >= pool->nr_slots)
 		return NULL;
-	void *data = pool->slots[id];
-	pool->slots[id] = NULL;
-	return data;
+	return id_pool_replace(pool, id, NULL);
 }
 
 int id_pool_count(struct id_pool *pool)
 {
-	int count = 0;
-	for (int i = 0; i < pool->nr_slots; i++) {
-		if (pool->slots[i])
-			count++;
-	}
-	return count;
+	return pool->count;
 }
 
 int id_pool_get_unused(struct id_pool *pool)
 {
-	for (int i = 0; i < pool->nr_slots; i++) {
-		if (!pool->slots[i])
-			return pool->base + i;
-	}
-
-	int id = pool->nr_slots;
-	id_pool_realloc(pool, id + ID_POOL_ALLOC_HEADROOM);
+	// Explicit IDs may already occupy slots at or above the hint.
+	int id = pool->free_hint;
+	while (id < pool->nr_slots && pool->slots[id])
+		id++;
+	pool->free_hint = id;
+	if (id == pool->nr_slots)
+		id_pool_realloc(pool, id + ID_POOL_ALLOC_HEADROOM);
 	return pool->base + id;
 }
 
@@ -113,7 +126,5 @@ void *id_pool_set(struct id_pool *pool, int id, void *data)
 	if (id >= pool->nr_slots)
 		id_pool_realloc(pool, id + ID_POOL_ALLOC_HEADROOM);
 
-	void *old = pool->slots[id];
-	pool->slots[id] = data;
-	return old;
+	return id_pool_replace(pool, id, data);
 }

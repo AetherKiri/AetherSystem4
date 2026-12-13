@@ -25,6 +25,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include "little_endian.h"
 #include "system4.h"
 #include "system4/ald.h"
@@ -484,7 +487,7 @@ struct archive *ald_open_conv(char **files, int count, int flags, int *error, ch
 	struct ald_archive *ar = calloc(1, sizeof(struct ald_archive));
 	ar->conv = conv;
 
-#if defined(_WIN32) || defined(__SWITCH__)
+#if defined(_WIN32) || defined(__SWITCH__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 	flags &= ~ARCHIVE_MMAP;
 #endif
 	ar->ar.mmapped = flags & ARCHIVE_MMAP;

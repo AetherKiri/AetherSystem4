@@ -197,12 +197,20 @@ bool input_has_system_message(void);
 bool input_pop_system_message(int *message);
 void input_set_touch_ctrl_skip(bool enabled);
 bool input_get_touch_ctrl_skip(void);
+bool input_is_movie_playing(void);
+uint32_t input_get_movie_playback_seq(void);
+bool input_request_movie_skip(void);
 void input_set_long_press_ctrl(bool enabled);
 uint64_t input_get_touch_press_id(void);
 uint64_t input_take_long_touch_click_cancel(void);
+bool input_take_pointer_focus_loss(void);
 
 void handle_window_events(void);
 void handle_events(void);
+void input_drain_stale_taps_after_wait(void);
+#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
+void input_reset_after_runtime_menu(void);
+#endif
 void handle_events_once_per_ms(void);
 bool key_is_down(enum sact_keycode code);
 void key_clear_flag(bool no_ctrl);

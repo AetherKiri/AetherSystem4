@@ -64,6 +64,9 @@ elseif(NINTENDO_SWITCH)
   target_sources(xsystem4 PRIVATE ../cmake/switch/hub/runtime_menu_system4.c)
 else()
   add_library(xsystem4 SHARED)
+  if(ANDROID)
+    target_sources(xsystem4 PRIVATE src/render_test.c)
+  endif()
 endif()
 
 target_compile_definitions(xsystem4 PRIVATE

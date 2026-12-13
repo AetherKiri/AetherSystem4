@@ -54,6 +54,9 @@ void sys_vwarning(const char *fmt, va_list ap);
 void sys_warning(const char *fmt, ...);
 void sys_vmessage(const char *fmt, va_list ap);
 void sys_message(const char *fmt, ...);
+#ifdef __ANDROID__
+void sys_full_log_write(const char *tag, const char *level, const char *msg);
+#endif
 
 _Noreturn void sys_exit(int code);
 

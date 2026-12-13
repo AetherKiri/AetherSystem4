@@ -223,6 +223,9 @@ float PE_parts_get_absolute_y(int parts_no);
 int PE_parts_get_absolute_z(int parts_no);
 void PE_parts_set_lock_input_state(int parts_no, bool lock);
 void parts_configure_switch_memory_budgets(bool applet_mode);
+#ifdef ALICEHUB_IOS
+void parts_evict_idle_caches(void);
+#endif
 
 // construction.c
 bool PE_AddCreateToPartsConstructionProcess(int parts_no, int w, int h, int state);
@@ -318,6 +321,7 @@ void PE_EndInput(void);
 int PE_GetClickPartsNumber(void);
 bool PE_IsCursorIn(int parts_no, int mouse_x, int mouse_y, int state);
 void PE_FlushCGCache(void);
+void parts_flat_evict_idle_all(void);
 
 // message.c
 void PE_ReleaseMessage(void);

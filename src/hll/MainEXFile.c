@@ -143,9 +143,7 @@ static bool MainEXFile_AddEXText(struct string *file_path)
 {
 	if (!ex || !file_path || !file_path->text[0])
 		return false;
-	char *path = gamedir_path_icase(file_path->text);
-	if (!path)
-		path = gamedir_path(file_path->text);
+	char *path = gamedir_path(file_path->text);
 	struct ex *add_ex = ex_read_file(path);
 	free(path);
 	if (!add_ex)

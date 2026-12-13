@@ -28,10 +28,7 @@ static char *sound_file_resolve_path(const char *sjis_path)
 {
 	if (!config.game_dir)
 		return unix_path(sjis_path);
-	char *path = gamedir_path_icase(sjis_path);
-	if (!path)
-		path = gamedir_path(sjis_path);
-	return path;
+	return gamedir_path(sjis_path);
 }
 
 static bool SoundFilePlayer_Load(struct string *file_name)

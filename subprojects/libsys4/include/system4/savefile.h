@@ -142,6 +142,7 @@ void gsave_free(struct gsave *gs);
 struct gsave *gsave_read(const char *path, enum savefile_error *error);
 enum savefile_error gsave_parse(uint8_t *buf, size_t len, struct gsave *gs);
 enum savefile_error gsave_write(struct gsave *gs, FILE *out, bool encrypt, int compression_level);
+enum savefile_error gsave_write_and_free(struct gsave *gs, FILE *out, bool encrypt, int compression_level);
 
 int32_t gsave_add_globals_record(struct gsave *gs, int nr_globals);
 int32_t gsave_add_record(struct gsave *gs, struct gsave_record *rec);
@@ -297,5 +298,6 @@ void rsave_free(struct rsave *rs);
 struct rsave *rsave_read(const char *path, enum rsave_read_mode mode, enum savefile_error *error);
 enum savefile_error rsave_parse(uint8_t *buf, size_t len, enum rsave_read_mode mode, struct rsave *rs);
 enum savefile_error rsave_write(struct rsave *rs, FILE *out, bool encrypt, int compression_level);
+enum savefile_error rsave_write_and_free(struct rsave *rs, FILE *out, bool encrypt, int compression_level);
 
 #endif /* SYSTEM4_SAVEFILE_H */

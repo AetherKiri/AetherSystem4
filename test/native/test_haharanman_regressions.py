@@ -781,6 +781,7 @@ int main(void) {{
         """Whole-screen mouse events fire before per-part click so 背景を見る stays hidden."""
         fn_update_mouse = extract_function("src/parts/input.c", "parts_update_mouse")
         fn_update_drop = extract_function("src/parts/input.c", "update_drop_target")
+        fn_drag_end = extract_function("src/parts/input.c", "notify_drag_end")
         fn_update_input = extract_function("src/parts/input.c", "PE_UpdateInputState")
 
         harness = (
@@ -989,6 +990,8 @@ static void drag_state_reset(void) { is_dragging = false; drag_parts = NULL; dro
             + fn_update_mouse
             + "\n"
             + fn_update_drop
+            + "\n"
+            + fn_drag_end
             + "\n"
             + fn_update_input
             + r"""

@@ -920,6 +920,7 @@ bool RE_plugin_bind(struct RE_plugin *plugin, int sprite)
 	plugin->sprite = sprite;
 	sprite_bind_plugin(sp, &plugin->plugin);
 	struct texture *texture = sprite_get_texture(sp);
+	gfx_invalidate_texture_alpha(texture);
 	RE_renderer_set_viewport_size(plugin->renderer, texture->w, texture->h);
 	return true;
 }

@@ -36,6 +36,7 @@ class FontSessionTests(unittest.TestCase):
         harness = r'''
 #include <assert.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #define ALICEHUB_IOS
@@ -52,6 +53,8 @@ static struct font_metrics font_metrics;
 static struct { const char *fnl_path; } config;
 static struct { int version; } *ain;
 static bool font_initialized, gfx_text_advance_edges, game_rance7_mg;
+static bool user_font_loaded[2], user_font_failed;
+static uint64_t glyph_lru_clock;
 static struct font *font_ttf[2], *font_fnl[MAX_FNL_FONTS];
 static struct fnl *session_fnl;
 static float fnl_substitute_scales[MAX_FNL_FONTS];
@@ -97,8 +100,11 @@ int main(void) {
     assert(gfx_text_advance_edges && fnl_substitute_count == 1);
     glyph_cache_trackers = malloc(16);
     nr_glyph_cache_trackers = cap_glyph_cache_trackers = 1;
+    glyph_lru_clock = 7;
+    user_font_loaded[0] = user_font_loaded[1] = user_font_failed = true;
     font_metrics.size = 99;
     gfx_font_fini();
+    assert(!glyph_lru_clock && !user_font_loaded[0] && !user_font_loaded[1] && !user_font_failed);
     assert(released == 2 && !glyph_cache_trackers && !nr_glyph_cache_trackers);
     assert(!font_ttf[0] && !gfx_text_advance_edges && font_metrics.size == 16);
     assert(!text_sprite_ts.font_size && text_sprite_ts.face == 0 && text_sprite_ts.size == 16);
@@ -696,12 +702,13 @@ enum { SDL_WINDOWEVENT_EXPOSED, SDL_WINDOWEVENT_ENTER, SDL_WINDOWEVENT_LEAVE,
        SDL_WINDOWEVENT_RESTORED, SDL_WINDOWEVENT_FOCUS_GAINED,
        SDL_WINDOWEVENT_FOCUS_LOST, SDL_WINDOWEVENT_SIZE_CHANGED, VK_CONTROL = 17 };
 typedef struct { struct { int event; } window; } SDL_Event;
-static bool mouse_focus, keyboard_focus, kbd_ctrl_down;
-static atomic_bool touch_ctrl_skip;
-static bool kbd_key_state[256], sdl_mouse_down[8], key_state[256];
-static bool multi_touch_active, two_finger_tap_candidate, two_finger_scrolled, synthetic_mouse_warped;
-static int touch_press_id = 0;
-static int cleared_touch_fingers = 0;
+static bool mouse_focus, keyboard_focus, gamepad_cursor_active, has_synthetic_mouse_pos;
+static float gamepad_cursor_norm_x, gamepad_cursor_norm_y;
+static int synthetic_mouse_x, synthetic_mouse_y;
+static struct { struct { int x, y, w, h; } viewport; } sdl;
+#define max(x, y) ((x) > (y) ? (x) : (y))
+static void mixer_retry_audio_device(void) {}
+static int focus_resets;
 static int restored, foreground, swaps, traces, recovered, backup_released;
 static bool next_recover_result = false;
 static bool mock_gl_ready = true;
@@ -720,10 +727,7 @@ static bool gfx_release_context_backup_if_ready(void) {
 }
 static void mixer_set_app_backgrounded(bool v) { (void)v; }
 static void mixer_set_window_focus(bool v) { (void)v; }
-static void clear_active_touch_fingers(void) { cleared_touch_fingers++; }
-static void release_long_touch_ctrl(void) {}
-static void reset_gamepad_transient_state(void) {}
-static void reset_movie_hold_state(void) {}
+static void reset_input_on_focus_loss(void) { focus_resets++; }
 ''' + '\n'.join([
             function('src/input.c', 'on_render_device_reset'),
             function('src/input.c', 'finish_event_drain'),
@@ -760,15 +764,10 @@ int main(void) {
     finish_event_drain(true, false);
     assert(restored == 3 && backup_released == 1);
 
-    // Focus loss clears active touch tracking and synthetic warp state.
-    multi_touch_active = true;
-    two_finger_tap_candidate = true;
-    two_finger_scrolled = true;
-    synthetic_mouse_warped = true;
+    // test_touch_drag_regressions exercises the shared input reset with real touch events.
     event.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
     handle_window_event(&event, &did_swap, &returned_fg);
-    assert(cleared_touch_fingers == 1 && !multi_touch_active &&
-           !two_finger_tap_candidate && !two_finger_scrolled && !synthetic_mouse_warped);
+    assert(focus_resets == 1);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
@@ -822,11 +821,7 @@ static SDL_Event queue[32];
 static int queue_len = 0;
 static Uint32 fake_ticks = 0;
 static int bg_calls = 0, fg_calls = 0, restore_calls = 0;
-static bool kbd_ctrl_down, kbd_key_state[256], sdl_mouse_down[8], key_state[256];
-static bool multi_touch_active, two_finger_tap_candidate, two_finger_scrolled, synthetic_mouse_warped;
-static int touch_press_id = 0;
-static int cleared_touch_fingers = 0;
-static atomic_bool touch_ctrl_skip = false;
+static int focus_resets;
 static bool s_android_in_background = false;
 static int s_delay_will_bg_handled = 0, s_delay_did_fg_handled = 0;
 static int64_t s_frame_sleep_ns = 0;
@@ -868,10 +863,7 @@ static void gfx_android_on_background(void) { s_android_in_background = true; bg
 static void gfx_android_on_foreground(void) { s_android_in_background = false; fg_calls++; }
 static void gfx_restore_window(void) { restore_calls++; }
 static void gfx_trace_resume(const char *p) { (void)p; }
-static void clear_active_touch_fingers(void) { cleared_touch_fingers++; }
-static void release_long_touch_ctrl(void) {}
-static void reset_gamepad_transient_state(void) {}
-static void reset_movie_hold_state(void) {}
+static void reset_input_on_focus_loss(void) { focus_resets++; }
 static void movie_on_background(bool v) { (void)v; }
 static void mixer_set_app_backgrounded(bool v) { (void)v; }
 static void mixer_retry_audio_device(void) {}
@@ -896,14 +888,9 @@ int main(void) {
     // Draining queued WILL + DID in input.c consumes them without re-running backup readback.
     bool returned_fg = false;
     assert(queue_len == 2);
-    multi_touch_active = true;
-    two_finger_tap_candidate = true;
-    two_finger_scrolled = true;
-    synthetic_mouse_warped = true;
     on_app_will_enter_background(&returned_fg);
     assert(!returned_fg && bg_calls == 1);
-    assert(cleared_touch_fingers == 1 && !multi_touch_active &&
-           !two_finger_tap_candidate && !two_finger_scrolled && !synthetic_mouse_warped);
+    assert(focus_resets == 1);
     on_app_did_enter_foreground(&returned_fg);
     assert(returned_fg && fg_calls == 1 && s_delay_will_bg_handled == 0 && s_delay_did_fg_handled == 0);
     queue_len = 0;
@@ -949,6 +936,7 @@ enum {
     GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_WRAP_R,
     GL_LINEAR, GL_LINEAR_MIPMAP_LINEAR, GL_CLAMP_TO_EDGE,
     GL_RENDERBUFFER, GL_DEPTH_COMPONENT16,
+    COLOR_TEXTURE_UNIT = 0, LIGHT_TEXTURE_UNIT = 1,
     DTX_SKYBOX = 5, DTX_NR_CELL_TEXTURE_TYPES = 7, DRAW_FIELD = 3, DRAW_DUNGEON_14 = 2
 };
 typedef struct { uint8_t r, g, b, a; } SDL_Color;
@@ -1055,6 +1043,9 @@ struct dungeon_renderer {
 struct dungeon_context {
     int version; struct dungeon_map *map; struct dgn *dgn; struct dtx *dtx;
     struct dungeon_renderer *renderer; Texture texture; GLuint depth_buffer;
+    GLuint fbo, fbo_color_tex, fbo_depth_rb;
+    int fbo_w, fbo_h;
+    bool fbo_complete;
 };
 static void dungeon_map_init(struct dungeon_context *ctx) { map_init_calls++; ctx->map->textures[0].handle = ++next_id; }
 static void dungeon_map_reveal(struct dungeon_context *ctx, int x, int y, int z, bool redraw) { (void)ctx; (void)x; (void)y; (void)z; (void)redraw; map_reveal_calls++; }
@@ -1096,10 +1087,12 @@ int main(void) {
     struct dtx dtx = { .nr_columns = 1 };
     struct dungeon_context ctx = {
         .version = DRAW_DUNGEON_14, .map = &map, .dgn = &dgn, .dtx = &dtx,
-        .renderer = &r, .texture = { .handle = 61, .w = 640, .h = 480 }, .depth_buffer = 62
+        .renderer = &r, .texture = { .handle = 61, .w = 640, .h = 480 }, .depth_buffer = 62,
+        .fbo = 63, .fbo_color_tex = 61, .fbo_depth_rb = 62, .fbo_w = 640, .fbo_h = 480, .fbo_complete = true
     };
     dungeon_context_on_gl_reset(&ctx);
     assert(gl_delete_calls == 0);
+    assert(ctx.fbo == 0 && !ctx.fbo_complete && ctx.fbo_color_tex == 0 && ctx.fbo_depth_rb == 0);
     assert(ctx.texture.handle >= 1000 && ctx.depth_buffer >= 1000);
     assert(map_tex.handle >= 1000 && map_init_calls == 0);
     assert(r.shader.program >= 1000 && r.raster_shader.s.program >= 1000);
@@ -1435,7 +1428,7 @@ int main(void) {
 
     def test_save_flags_have_version_gate(self):
         save = (ROOT / 'src/parts/save.c').read_text()
-        self.assertIn('#define CURRENT_SAVE_VERSION 36', save)
+        self.assertIn('#define CURRENT_SAVE_VERSION 38', save)
         for axis in ('lr', 'tb'):
             self.assertIn(f'iarray_write(w, parts->reverse_{axis});', save)
             self.assertIn(f'parts->reverse_{axis} = version >= 32 ? !!iarray_read(r) : false;', save)
@@ -1499,8 +1492,7 @@ static void dungeon_renderer_set_sky_texture_set(struct dungeon_renderer *r, str
 
 struct string { int size; char *text; };
 static char *last_wav_path = NULL;
-static char *gamedir_path_icase(const char *p) { return strcmp(p, "hit.wav") == 0 ? strdup("/game/HIT.WAV") : NULL; }
-static char *gamedir_path(const char *p) { (void)p; return strdup("/game/fallback.wav"); }
+static char *gamedir_path(const char *p) { return strcmp(p, "hit.wav") == 0 ? strdup("/game/HIT.WAV") : strdup("/game/fallback.wav"); }
 static int wav_prepare_from_file(int ch, char *path) {
     (void)ch;
     free(last_wav_path);

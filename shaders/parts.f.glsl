@@ -15,9 +15,9 @@
  */
 
 uniform sampler2D tex;
-uniform float blend_rate;
-uniform vec3 add_color;
-uniform vec3 multiply_color;
+flat in float instance_alpha;
+flat in vec3 instance_add;
+flat in vec3 instance_multiply;
 uniform int draw_filter;
 
 uniform int use_clipper;
@@ -39,8 +39,10 @@ void main() {
 	}
 
 	vec4 tex_color = texture(tex, tex_coord);
+	vec3 multiply_color = instance_multiply;
+	vec3 add_color = instance_add;
 	vec3 mod_color = clamp(tex_color.rgb * multiply_color + add_color, 0.0, 1.0);
-	float alpha = tex_color.a * blend_rate * clip_alpha;
+	float alpha = tex_color.a * instance_alpha * clip_alpha;
 
 	if (draw_filter == DRAW_FILTER_MULTIPLY) {
 		// result = mix(dst, mod_color*dst, alpha), used with (GL_DST_COLOR, GL_ZERO)

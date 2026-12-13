@@ -88,6 +88,9 @@ void gfx_set_wait_vsync(bool wait);
 void gfx_reset_frame_pacer(void);
 void gfx_android_on_background(void);
 void gfx_android_on_foreground(void);
+#ifdef __ANDROID__
+int64_t gfx_android_last_swap_ns(void);
+#endif
 void gfx_android_delay(Uint32 ms);
 void gfx_android_pump_lifecycle(void);
 void gfx_idle_frame_sleep(Uint32 ms);
@@ -107,6 +110,9 @@ void gfx_switch_present_cursor(void);
 uint32_t gfx_switch_swap_generation(void);
 uint32_t gfx_switch_last_scene_swap_tick(void);
 #endif
+#ifdef __ANDROID__
+bool gfx_consume_high_fps_swap(void);
+#endif
 void gfx_mark_frame_presented(void);
 void gfx_clear_frame_presented(void);
 bool gfx_consume_frame_presented(void);
@@ -119,6 +125,7 @@ void gfx_prepare_context_backup(void);
 void gfx_release_context_backup(void);
 bool gfx_release_context_backup_if_ready(void);
 bool gfx_recover_gl_if_needed(void);
+void gfx_request_gl_reset_check(void);
 void gfx_restore_window(void);
 void gfx_trace_resume(const char *phase);
 void gfx_set_view(struct texture *t);
@@ -148,6 +155,8 @@ void gfx_begin_draw_target(Texture *t);
 void gfx_end_draw_target(void);
 void gfx_flush_draw_target(Texture *t);
 SDL_Color gfx_get_pixel(Texture *t, int x, int y);
+int gfx_texture_test_alpha(Texture *t, int x, int y);
+void gfx_invalidate_texture_alpha(Texture *t);
 void *gfx_get_pixels(Texture *t);
 int gfx_save_texture(Texture *t, const char *path, enum cg_type);
 
@@ -246,6 +255,11 @@ void gfx_draw_shape_mask(Texture *dst, int dx, int dy, int w, int h, const uint8
 
 #ifdef __SWITCH__
 void gfx_switch_drain_deleted_textures(void);
+#endif
+
+#ifdef ALICEHUB_WINDOWS
+int gfx_check_opengl(void);
+int gfx_run_render_benchmark(const char *preset, const char *output_path);
 #endif
 
 #endif /* SYSTEM4_SDL_CORE_H */

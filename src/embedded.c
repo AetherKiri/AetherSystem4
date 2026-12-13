@@ -170,6 +170,7 @@ int xsystem4_host_run(const struct xsystem4_host *host, const char *game,
 			input_end_session();
 			sys4_reset_text_dict();
 			sys4_reset_mai_word_table();
+			clear_preloaded_ain();
 			reset_config();
 			input_reset();
 			break;

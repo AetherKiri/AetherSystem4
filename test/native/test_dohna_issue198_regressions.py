@@ -120,6 +120,7 @@ class DohnaIssue198RegressionTests(unittest.TestCase):
         input_c = XSYS4 / "src" / "parts" / "input.c"
         fn_update_mouse = extract_function(input_c, "static void parts_update_mouse(")
         fn_update_drop = extract_function(input_c, "static void update_drop_target(")
+        fn_drag_end = extract_function(input_c, "static void notify_drag_end(")
         fn_update_input = extract_function(input_c, "void PE_UpdateInputState(")
         fn_set_enable = extract_function(input_c, "void PE_SetEnableInputProcess(")
 
@@ -344,6 +345,8 @@ static void drag_state_reset(void) { is_dragging = false; drag_parts = NULL; dro
             + fn_update_mouse
             + "\n"
             + fn_update_drop
+            + "\n"
+            + fn_drag_end
             + "\n"
             + fn_update_input
             + "\n"

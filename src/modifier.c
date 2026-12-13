@@ -219,7 +219,7 @@ static bool g_has_r01_lock_mask_init = false;
 static int g_r02_lock_mask = 0;
 static bool g_has_r02_lock_mask_init = false;
 static int g_r02_encount_rate = 100;
-#define EX_MAX_GAMES 32
+#define EX_MAX_GAMES 40
 static void ex_snapshot_locks_locked(int *out_masks, bool *out_init);
 static bool ex_all_locks_initialized_locked(void);
 static void ex_load_locks_from_json_locked(cJSON *root);
@@ -849,7 +849,7 @@ static void persist_modifier_config_from_native(int lock_mask)
 
 #endif
 
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED) || defined(MODIFIER_STANDALONE_TEST) || defined(MODIFIER_OFFLINE_ONLY)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_MACOS) || defined(ALICEHUB_WINDOWS) || defined(MODIFIER_STANDALONE_TEST) || defined(MODIFIER_OFFLINE_ONLY)
 
 static int32_t gs_get_field_int(struct gsave *gs, int32_t rec_idx, const char *name1, const char *name2, int32_t def_val)
 {
@@ -999,6 +999,13 @@ static char *read_local_save_summary_str(const char *path)
 	enum savefile_error serr;
 	struct gsave *gs = gsave_read(path, &serr);
 	cJSON *root = cJSON_CreateObject();
+#ifdef ALICEHUB_WINDOWS
+	if (gs && !gs_find_global(gs, "g_gameContext", NULL) && !gs_find_global(gs, GBK_BATTLE_COUNT, SJIS_BATTLE_COUNT)) {
+		gsave_free(gs);
+		gs = NULL;
+		serr = SAVEFILE_UNSUPPORTED_FORMAT;
+	}
+#endif
 	if (!gs) {
 		cJSON_AddBoolToObject(root, "valid", false);
 		cJSON_AddStringToObject(root, "error", savefile_strerror(serr));
@@ -1112,6 +1119,12 @@ static bool write_local_save_mod_str(const char *path, const char *mod_json_str)
 
 	enum savefile_error serr;
 	struct gsave *gs = gsave_read(path, &serr);
+#ifdef ALICEHUB_WINDOWS
+	if (gs && !gs_find_global(gs, "g_gameContext", NULL) && !gs_find_global(gs, GBK_BATTLE_COUNT, SJIS_BATTLE_COUNT)) {
+		gsave_free(gs);
+		gs = NULL;
+	}
+#endif
 	if (!gs) {
 		cJSON_Delete(mod);
 		return false;
@@ -2080,16 +2093,147 @@ static struct page *vm_safe_get_page(int slot)
 	return heap[slot].page;
 }
 
+#define VM_IDX_CACHE_SIZE 256
+#define VM_IDX_CACHE_PROBE 8
+#define VM_IDX_CACHE_KEY_MAX 96
+
+struct vm_global_cache_entry {
+	uint32_t generation;
+	int32_t idx;
+	bool has_n1;
+	bool has_n2;
+	char name1[VM_IDX_CACHE_KEY_MAX];
+	char name2[VM_IDX_CACHE_KEY_MAX];
+};
+
+struct vm_member_cache_entry {
+	uint32_t generation;
+	int32_t struc_idx;
+	int32_t member_idx;
+	bool has_n1;
+	bool has_n2;
+	char name1[VM_IDX_CACHE_KEY_MAX];
+	char name2[VM_IDX_CACHE_KEY_MAX];
+};
+
+static const struct ain *s_idx_cache_ain = NULL;
+static const struct ain_variable *s_idx_cache_globals = NULL;
+static const struct ain_struct *s_idx_cache_structures = NULL;
+static int32_t s_idx_cache_nr_globals = -1;
+static int32_t s_idx_cache_nr_structures = -1;
+static uint32_t s_idx_cache_gen = 0;
+static struct vm_global_cache_entry s_global_idx_cache[VM_IDX_CACHE_SIZE];
+static struct vm_member_cache_entry s_member_idx_cache[VM_IDX_CACHE_SIZE];
+
+static void vm_idx_cache_invalidate(void)
+{
+	s_idx_cache_ain = NULL;
+	s_idx_cache_globals = NULL;
+	s_idx_cache_structures = NULL;
+	s_idx_cache_nr_globals = -1;
+	s_idx_cache_nr_structures = -1;
+	s_idx_cache_gen++;
+	if (s_idx_cache_gen == 0) {
+		memset(s_global_idx_cache, 0, sizeof(s_global_idx_cache));
+		memset(s_member_idx_cache, 0, sizeof(s_member_idx_cache));
+		s_idx_cache_gen = 1;
+	}
+}
+
+static inline void vm_idx_cache_validate(void)
+{
+	if (s_idx_cache_ain != ain ||
+	    s_idx_cache_globals != ain->globals ||
+	    s_idx_cache_structures != ain->structures ||
+	    s_idx_cache_nr_globals != ain->nr_globals ||
+	    s_idx_cache_nr_structures != ain->nr_structures ||
+	    s_idx_cache_gen == 0) {
+		vm_idx_cache_invalidate();
+		s_idx_cache_ain = ain;
+		s_idx_cache_globals = ain->globals;
+		s_idx_cache_structures = ain->structures;
+		s_idx_cache_nr_globals = ain->nr_globals;
+		s_idx_cache_nr_structures = ain->nr_structures;
+	}
+}
+
+static inline uint32_t vm_idx_hash_pair(uint32_t seed, const char *n1, const char *n2)
+{
+	uint32_t h = seed;
+	h = (h ^ (uint32_t)(n1 != NULL)) * 16777619u;
+	if (n1) {
+		for (const unsigned char *p = (const unsigned char *)n1; *p; p++)
+			h = (h ^ *p) * 16777619u;
+	}
+	h = (h ^ 0xFFu) * 16777619u;
+	h = (h ^ (uint32_t)(n2 != NULL)) * 16777619u;
+	if (n2) {
+		for (const unsigned char *p = (const unsigned char *)n2; *p; p++)
+			h = (h ^ *p) * 16777619u;
+	}
+	return h;
+}
+
 static int vm_find_global_idx(const char *name1, const char *name2)
 {
 	if (!vm_globals_ready() || !ain->globals) return -1;
+	if (!name1 && !name2) return -1;
+
+	vm_idx_cache_validate();
+	size_t len1 = name1 ? strlen(name1) : 0;
+	size_t len2 = name2 ? strlen(name2) : 0;
+	bool cacheable = (len1 < VM_IDX_CACHE_KEY_MAX && len2 < VM_IDX_CACHE_KEY_MAX);
+	uint32_t base_slot = 0;
+	int free_slot = -1;
+	if (cacheable) {
+		base_slot = vm_idx_hash_pair(2166136261u, name1, name2) & (VM_IDX_CACHE_SIZE - 1);
+		for (int p = 0; p < VM_IDX_CACHE_PROBE; p++) {
+			int slot = (int)((base_slot + (uint32_t)p) & (VM_IDX_CACHE_SIZE - 1));
+			struct vm_global_cache_entry *e = &s_global_idx_cache[slot];
+			if (e->generation != s_idx_cache_gen) {
+				if (free_slot < 0)
+					free_slot = slot;
+				continue;
+			}
+			if (e->has_n1 == (name1 != NULL) && e->has_n2 == (name2 != NULL) &&
+			    (!name1 || !strcmp(e->name1, name1)) &&
+			    (!name2 || !strcmp(e->name2, name2))) {
+				return e->idx;
+			}
+		}
+	}
+
+	int found = -1;
 	for (int i = 0; i < ain->nr_globals; i++) {
 		const char *n1 = ain->globals[i].name;
 		const char *n2 = ain->globals[i].name2;
-		if (name1 && ((n1 && !strcmp(n1, name1)) || (n2 && !strcmp(n2, name1)))) return i;
-		if (name2 && ((n1 && !strcmp(n1, name2)) || (n2 && !strcmp(n2, name2)))) return i;
+		if (name1 && ((n1 && !strcmp(n1, name1)) || (n2 && !strcmp(n2, name1)))) {
+			found = i;
+			break;
+		}
+		if (name2 && ((n1 && !strcmp(n1, name2)) || (n2 && !strcmp(n2, name2)))) {
+			found = i;
+			break;
+		}
 	}
-	return -1;
+
+	if (cacheable) {
+		int slot = free_slot >= 0 ? free_slot : (int)base_slot;
+		struct vm_global_cache_entry *e = &s_global_idx_cache[slot];
+		e->generation = s_idx_cache_gen;
+		e->idx = found;
+		e->has_n1 = (name1 != NULL);
+		e->has_n2 = (name2 != NULL);
+		if (name1)
+			memcpy(e->name1, name1, len1 + 1);
+		else
+			e->name1[0] = '\0';
+		if (name2)
+			memcpy(e->name2, name2, len2 + 1);
+		else
+			e->name2[0] = '\0';
+	}
+	return found;
 }
 
 static struct page *vm_get_global_page(const char *name1, const char *name2)
@@ -2100,20 +2244,81 @@ static struct page *vm_get_global_page(const char *name1, const char *name2)
 	return vm_safe_get_page(v.i);
 }
 
+static int vm_find_struct_member_idx_cached(int struc_idx, const char *name1, const char *name2)
+{
+	if (!ain || !ain->structures || struc_idx < 0 || struc_idx >= ain->nr_structures)
+		return -1;
+	if (!name1 && !name2)
+		return -1;
+
+	vm_idx_cache_validate();
+	size_t len1 = name1 ? strlen(name1) : 0;
+	size_t len2 = name2 ? strlen(name2) : 0;
+	bool cacheable = (len1 < VM_IDX_CACHE_KEY_MAX && len2 < VM_IDX_CACHE_KEY_MAX);
+	uint32_t base_slot = 0;
+	int free_slot = -1;
+	if (cacheable) {
+		uint32_t seed = (2166136261u ^ (uint32_t)struc_idx) * 16777619u;
+		base_slot = vm_idx_hash_pair(seed, name1, name2) & (VM_IDX_CACHE_SIZE - 1);
+		for (int p = 0; p < VM_IDX_CACHE_PROBE; p++) {
+			int slot = (int)((base_slot + (uint32_t)p) & (VM_IDX_CACHE_SIZE - 1));
+			struct vm_member_cache_entry *e = &s_member_idx_cache[slot];
+			if (e->generation != s_idx_cache_gen) {
+				if (free_slot < 0)
+					free_slot = slot;
+				continue;
+			}
+			if (e->struc_idx == struc_idx &&
+			    e->has_n1 == (name1 != NULL) && e->has_n2 == (name2 != NULL) &&
+			    (!name1 || !strcmp(e->name1, name1)) &&
+			    (!name2 || !strcmp(e->name2, name2))) {
+				return e->member_idx;
+			}
+		}
+	}
+
+	int found = -1;
+	struct ain_struct *st = &ain->structures[struc_idx];
+	for (int i = 0; i < st->nr_members; i++) {
+		const char *n1 = st->members[i].name;
+		const char *n2 = st->members[i].name2;
+		if (name1 && ((n1 && !strcmp(n1, name1)) || (n2 && n2[0] && !strcmp(n2, name1)))) {
+			found = i;
+			break;
+		}
+		if (name2 && ((n1 && !strcmp(n1, name2)) || (n2 && n2[0] && !strcmp(n2, name2)))) {
+			found = i;
+			break;
+		}
+	}
+
+	if (cacheable) {
+		int slot = free_slot >= 0 ? free_slot : (int)base_slot;
+		struct vm_member_cache_entry *e = &s_member_idx_cache[slot];
+		e->generation = s_idx_cache_gen;
+		e->struc_idx = struc_idx;
+		e->member_idx = found;
+		e->has_n1 = (name1 != NULL);
+		e->has_n2 = (name2 != NULL);
+		if (name1)
+			memcpy(e->name1, name1, len1 + 1);
+		else
+			e->name1[0] = '\0';
+		if (name2)
+			memcpy(e->name2, name2, len2 + 1);
+		else
+			e->name2[0] = '\0';
+	}
+	return found;
+}
+
 static union vm_value *vm_get_struct_member(struct page *page, const char *name1, const char *name2)
 {
 	if (!ain || !page || page->type != STRUCT_PAGE) return NULL;
-	if (page->index < 0 || page->index >= ain->nr_structures) return NULL;
-	struct ain_struct *st = &ain->structures[page->index];
-	for (int i = 0; i < st->nr_members && i < page->nr_vars; i++) {
-		const char *n1 = st->members[i].name;
-		const char *n2 = st->members[i].name2;
-		if (name1 && ((n1 && !strcmp(n1, name1)) || (n2 && n2[0] && !strcmp(n2, name1))))
-			return &page->values[i];
-		if (name2 && ((n1 && !strcmp(n1, name2)) || (n2 && n2[0] && !strcmp(n2, name2))))
-			return &page->values[i];
-	}
-	return NULL;
+	int idx = vm_find_struct_member_idx_cached(page->index, name1, name2);
+	if (idx < 0 || idx >= page->nr_vars)
+		return NULL;
+	return &page->values[idx];
 }
 
 static int32_t vm_get_field_int(struct page *page, const char *name1, const char *name2, int32_t def_val)
@@ -2255,18 +2460,7 @@ static struct string *s_override_off_msg_str = NULL;
 
 static int ain_find_struct_member_idx(int struc_idx, const char *name1, const char *name2)
 {
-	if (!ain || !ain->structures || struc_idx < 0 || struc_idx >= ain->nr_structures)
-		return -1;
-	struct ain_struct *st = &ain->structures[struc_idx];
-	for (int i = 0; i < st->nr_members; i++) {
-		const char *n1 = st->members[i].name;
-		const char *n2 = st->members[i].name2;
-		if (name1 && ((n1 && !strcmp(n1, name1)) || (n2 && n2[0] && !strcmp(n2, name1))))
-			return i;
-		if (name2 && ((n1 && !strcmp(n1, name2)) || (n2 && n2[0] && !strcmp(n2, name2))))
-			return i;
-	}
-	return -1;
+	return vm_find_struct_member_idx_cached(struc_idx, name1, name2);
 }
 
 static inline struct page *vm_get_global_page_idx(int glob_idx)
@@ -7779,6 +7973,7 @@ void modifier_end_session(void)
 	s_applied_scrollbar_scale_pct = 100;
 	s_game_config_ready = false;
 	s_game_config_loaded = false;
+	vm_idx_cache_invalidate();
 	s_inspected_ain = NULL;
 	s_dd_inspected_ain = NULL;
 	s_ev_inspected_ain = NULL;
@@ -10083,7 +10278,7 @@ static int get_game_lock_mask(const int *target)
 #endif
 #endif
 
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED) || defined(MODIFIER_OFFLINE_ONLY)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED) || defined(ALICEHUB_MACOS) || defined(ALICEHUB_WINDOWS) || defined(MODIFIER_OFFLINE_ONLY)
 char *modifier_api_read_local_save_summary(const char *path)
 {
 	if (!path)
@@ -10108,6 +10303,93 @@ bool modifier_api_write_global_save_mod(const char *global_path, const char *col
 	if (!mod_json)
 		return false;
 	return write_global_save_mod_str(global_path ? global_path : "", collection_path ? collection_path : "", mod_json);
+}
+#endif
+
+#ifdef ALICEHUB_WINDOWS
+static bool rsm_comment_encoding(const char *encoding)
+{
+	return !strcmp(encoding, "sjis") || !strcmp(encoding, "gbk") || !strcmp(encoding, "utf8");
+}
+
+char *modifier_api_read_rsm_comments(const char *path, const char *encoding)
+{
+	if (!rsm_comment_encoding(encoding))
+		return NULL;
+	enum savefile_error error;
+	struct rsave *save = rsave_read(path, RSAVE_READ_ALL, &error);
+	if (!save)
+		return NULL;
+	cJSON *root = cJSON_CreateObject();
+	cJSON_AddNumberToObject(root, "version", save->version);
+	cJSON *comments = cJSON_AddArrayToObject(root, "comments");
+	for (int i = 0; i < save->nr_comments; i++) {
+		const char *s = save->comments[i];
+		char *utf = !strcmp(encoding, "utf8") ? sanitize_utf8_alloc(s, strlen(s))
+			: mod_cjk2utf_enc_safe(s, strlen(s), !strcmp(encoding, "gbk"));
+		cJSON_AddItemToArray(comments, cJSON_CreateString(utf));
+		free(utf);
+	}
+	char *json = cJSON_PrintUnformatted(root);
+	cJSON_Delete(root);
+	rsave_free(save);
+	return json;
+}
+
+bool modifier_api_write_rsm_comments(const char *path, const char *encoding, const char *mod_json)
+{
+	if (!rsm_comment_encoding(encoding))
+		return false;
+	enum savefile_error error;
+	struct savefile *container = savefile_read(path, &error);
+	if (!container)
+		return false;
+	struct rsave *save = xcalloc(1, sizeof(struct rsave));
+	cJSON *root = cJSON_Parse(mod_json);
+	cJSON *changes = cJSON_GetObjectItemCaseSensitive(root, "comments");
+	bool ok = false;
+	if (!cJSON_IsArray(changes) || rsave_parse(container->buf, container->len, RSAVE_READ_ALL, save) != SAVEFILE_SUCCESS
+	    || save->version < 7 || cJSON_GetArraySize(changes) != save->nr_comments)
+		goto done;
+
+	int index = 0;
+	cJSON *value;
+	cJSON_ArrayForEach(value, changes) {
+		if (cJSON_IsNull(value)) {
+			index++;
+			continue;
+		}
+		if (!cJSON_IsString(value))
+			goto done;
+		bool gbk = !strcmp(encoding, "gbk");
+		bool utf8 = !strcmp(encoding, "utf8");
+		char *encoded = utf8 ? strdup(value->valuestring) : utf2cjk(value->valuestring, 0, gbk);
+		if (!encoded)
+			goto done;
+		char *roundtrip = utf8 ? sanitize_utf8_alloc(encoded, strlen(encoded)) : cjk2utf(encoded, 0, gbk);
+		bool matches = roundtrip && !strcmp(roundtrip, value->valuestring);
+		free(roundtrip);
+		if (!matches) {
+			free(encoded);
+			goto done;
+		}
+		free(save->comments[index]);
+		save->comments[index++] = encoded;
+	}
+
+	char *tmp = NULL;
+	FILE *out = atomic_save_open(path, "wb", &tmp);
+	if (out) {
+		if (rsave_write(save, out, container->encrypted, container->compression_level) == SAVEFILE_SUCCESS)
+			ok = atomic_save_commit(out, path, tmp, false);
+		else
+			atomic_save_abort(out, tmp);
+	}
+done:
+	cJSON_Delete(root);
+	rsave_free(save);
+	savefile_free(container);
+	return ok;
 }
 #endif
 
@@ -10307,6 +10589,21 @@ void modifier_api_set_ctrl_skip(bool enabled)
 bool modifier_api_get_ctrl_skip(void)
 {
 	return input_get_touch_ctrl_skip();
+}
+
+bool modifier_api_is_movie_playing(void)
+{
+	return input_is_movie_playing();
+}
+
+uint32_t modifier_api_movie_playback_seq(void)
+{
+	return input_get_movie_playback_seq();
+}
+
+bool modifier_api_request_movie_skip(void)
+{
+	return input_request_movie_skip();
 }
 
 void modifier_api_restart_game(void)

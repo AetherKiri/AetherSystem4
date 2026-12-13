@@ -260,6 +260,10 @@ int main(void) {{
     // Custom GameName still detects GBK for CN Ixseal
     free(config.game_name);
     config.game_name = strdup("Ixseal Custom");
+    // A custom title gives the detector no encoding hint. Supply the Chinese
+    // script content used by the real detection path.
+    for (int i = 0; i < 32; ++i)
+        ain_add_message(cn_ain, "\\xd6\\xd0\\xce\\xc4\\xb6\\xd4\\xbb\\xb0");
     sys4_set_text_gbk(false);
     apply_game_specific_hacks(cn_ain);
     assert(game_ixseal == true);
@@ -839,7 +843,14 @@ int main(void) {{
 struct ain *ain = NULL;
 struct vm_pointer *heap = NULL;
 size_t heap_size = 0;
+struct parts_context *parts_current = NULL;
 bool parts_v2 = true;
+bool page_index_valid(int i) { (void)i; return false; }
+bool string_index_valid(int i) { (void)i; return false; }
+const char *parts_utf8_to_cjk_literal_enc(const char *literal, bool gbk) {
+    (void)gbk;
+    return parts_utf8_to_cjk_literal(literal);
+}
 
 #include <stdarg.h>
 _Noreturn void _vm_error(const char *fmt, ...) { abort(); }
@@ -1220,6 +1231,7 @@ int main(void)
 
 bool game_ixseal = true;
 static struct parts part;
+struct parts *parts_try_get(int no) { (void)no; return &part; }
 
 struct parts *parts_get(int no)
 {
@@ -1241,6 +1253,7 @@ int main(void)
         .script = { .keys = &key, .count = 1 },
     };
     struct flat asset = { .hdr = { .fps = 25 }, .nr_timelines = 1, .timelines = &timeline };
+    part.states[0].type = PARTS_FLAT;
     struct parts_flat *flat = &part.states[0].flat;
     flat->flat = &asset;
     flat->end_frame = 120;

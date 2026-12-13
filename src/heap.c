@@ -126,6 +126,31 @@ static void prune_dead_delegate_entries(struct page *page, int **deferred_envs,
 	}
 }
 
+static void prune_delegate_target_refs(struct delegate_target_refs *refs)
+{
+	if (!refs)
+		return;
+	int stack_envs[32];
+	int *deferred_envs = stack_envs;
+	size_t nr_deferred = 0, cap_deferred = sizeof(stack_envs) / sizeof(stack_envs[0]);
+
+	for (uint32_t d = 0; d < refs->nr; d++) {
+		struct delegate_ref_entry e = refs->entries[d];
+		if (!page_index_valid(e.slot) || heap[e.slot].seq != e.seq
+				|| !heap[e.slot].page || heap[e.slot].page->type != DELEGATE_PAGE)
+			continue;
+		prune_dead_delegate_entries(heap[e.slot].page, &deferred_envs, &nr_deferred,
+				&cap_deferred, stack_envs);
+	}
+	free(refs->entries);
+	free(refs);
+
+	for (size_t i = 0; i < nr_deferred; i++)
+		heap_unref(deferred_envs[i]);
+	if (deferred_envs != stack_envs)
+		free(deferred_envs);
+}
+
 static const char *vm_ptrtype_strtab[] = {
 	[VM_PAGE] = "VM_PAGE",
 	[VM_STRING] = "VM_STRING",
@@ -293,9 +318,14 @@ void heap_unref(int slot)
 		}
 		break;
 	}
+	struct delegate_target_refs *refs = heap[slot].dg_refs;
+	heap[slot].dg_refs = NULL;
+	heap[slot].has_delegate_target = false;
 	heap[slot].ref = 0;
 	heap[slot].exiting = false;
 	heap_free_slot(slot);
+	if (refs)
+		prune_delegate_target_refs(refs);
 }
 
 // XXX: special version of heap_unref which avoids calling destructors

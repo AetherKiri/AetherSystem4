@@ -19,6 +19,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <cglm/cglm.h>
 
 #include "system4/mt19937int.h"
@@ -150,6 +153,9 @@ void parts_flat_layer_state_free(struct flat_layer_state *s)
 #ifdef __SWITCH__
 #define PARTS_FLAT_IDLE_CACHE_MAX 16
 #define PARTS_FLAT_IDLE_VRAM_DEFAULT (32u * 1024u * 1024u)
+#elif defined(__ANDROID__) || defined(ALICEHUB_IOS) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#define PARTS_FLAT_IDLE_CACHE_MAX 32
+#define PARTS_FLAT_IDLE_VRAM_DEFAULT (160u * 1024u * 1024u)
 #else
 #define PARTS_FLAT_IDLE_CACHE_MAX 64
 #define PARTS_FLAT_IDLE_VRAM_DEFAULT SIZE_MAX
@@ -313,6 +319,11 @@ static void flat_asset_destroy(struct parts_flat_asset *a)
 		}
 		free(a->base_textures);
 	}
+	if (a->regions) {
+		for (size_t i = 0; i < a->nr_libraries; i++)
+			free(a->regions[i]);
+		free(a->regions);
+	}
 	free(a->base_rects);
 	free(a->base_atlas_idx);
 	if (a->talt_atlases) {
@@ -366,10 +377,15 @@ static void flat_asset_evict_idle(int max_idle, size_t max_vram_bytes)
 #endif
 }
 
+void parts_flat_evict_idle_all(void)
+{
+	flat_asset_evict_idle(0, 0);
+}
+
 void parts_flat_cache_clear(void)
 {
 	emitter_spawn_cache_free_all();
-	flat_asset_evict_idle(0, 0);
+	parts_flat_evict_idle_all();
 }
 
 void parts_flat_set_idle_limit(int max_idle)
@@ -741,13 +757,34 @@ static void parts_flat_load_atlases(struct parts_flat_asset *a, size_t library_i
 			}
 			if (!atlas)
 				continue;
-			uint32_t x = meta->unknown2, y = meta->unknown3;
-			uint32_t w = meta->unknown4, h = meta->unknown5;
-			if (!w || !h || x > (uint32_t)atlas->metrics.w || y > (uint32_t)atlas->metrics.h
-					|| w > (uint32_t)atlas->metrics.w - x || h > (uint32_t)atlas->metrics.h - y) {
+			// TALT sub-rectangles may extend past the atlas edges (including
+			// negative x/y offsets or w/h overflowing the atlas dimensions in
+			// custom/MOD flats); intersect with [0, atlas_w] x [0, atlas_h]
+			// so the resulting cropped dimensions match PartsEngine.dll.
+			int64_t x0 = (int32_t)meta->unknown2;
+			int64_t y0 = (int32_t)meta->unknown3;
+			int64_t rw = (int32_t)meta->unknown4;
+			int64_t rh = (int32_t)meta->unknown5;
+			if (rw <= 0 || rh <= 0) {
 				WARNING("flat: invalid TALT rectangle for '%s'", display_sjis0(lib->name->text));
 				continue;
 			}
+			int64_t x1 = x0 + rw;
+			int64_t y1 = y0 + rh;
+			if (x0 < 0)
+				x0 = 0;
+			if (y0 < 0)
+				y0 = 0;
+			if (x1 > (int64_t)atlas->metrics.w)
+				x1 = (int64_t)atlas->metrics.w;
+			if (y1 > (int64_t)atlas->metrics.h)
+				y1 = (int64_t)atlas->metrics.h;
+			if (x1 <= x0 || y1 <= y0) {
+				WARNING("flat: invalid TALT rectangle for '%s'", display_sjis0(lib->name->text));
+				continue;
+			}
+			uint32_t x = (uint32_t)x0, y = (uint32_t)y0;
+			uint32_t w = (uint32_t)(x1 - x0), h = (uint32_t)(y1 - y0);
 			bool sub_opaque = !atlas->metrics.has_alpha;
 			if (!sub_opaque && atlas->pixels
 					&& (int)w >= config.view_width && (int)h >= config.view_height) {
@@ -903,6 +940,68 @@ static bool flat_asset_detect_origin_centered(const struct flat *fl, const int *
 	return nr_graphic > 0 && nr_cg > 0;
 }
 
+// A few large FLAT effects consist of small islands of nonzero alpha.
+// Find tight, disjoint rectangles once on the decoded standalone image.
+// Include neighbouring texels on BOTH sides of each cell boundary so linear
+// filtering reaches the same pixels without drawing any fragment twice.
+struct flat_regions *flat_regions_build(const uint8_t *rgba, int w, int h)
+{
+	if (!rgba || w < 128 || h < 128 || w > INT_MAX / 4 || h > INT_MAX / 4 ||
+			(size_t)w > SIZE_MAX / 4 / h || (size_t)w * h < 256 * 256)
+		return NULL;
+
+	struct flat_regions out = {0};
+	size_t area = 0;
+	for (int row = 0; row < 4; row++) {
+		int top = h * row / 4, bottom = h * (row + 1) / 4;
+		for (int col = 0; col < 4; col++) {
+			int left = w * col / 4, right = w * (col + 1) / 4;
+			int x0 = right, x1 = left, y0 = bottom, y1 = top;
+			int start = max(0, left - 1), end = min(w - 1, right);
+			for (int y = max(0, top - 1); y < min(h, bottom + 1); y++) {
+				// Only the two extremes matter. Dense rows take two probes.
+				const uint8_t *alpha = rgba + (size_t)y * w * 4 + 3;
+				int first = start, last = end;
+				while (first <= end && !alpha[first * 4])
+					first++;
+				if (first > end)
+					continue;
+				while (last > first && !alpha[last * 4])
+					last--;
+				x0 = min(x0, first - 1);
+				x1 = max(x1, last + 2);
+				y0 = min(y0, y - 1);
+				y1 = y + 2;
+			}
+			if (x0 >= x1)
+				continue;
+			x0 = max(left, x0);
+			x1 = min(right, x1);
+			y0 = max(top, y0);
+			y1 = min(bottom, y1);
+			area += (size_t)(x1 - x0) * (y1 - y0);
+			if (area > (size_t)w * h / 3)
+				return NULL;
+			out.rects[out.count++] = (Rectangle){ x0, y0, x1 - x0, y1 - y0 };
+		}
+	}
+	struct flat_regions *result = malloc(sizeof(out));
+	if (result)
+		*result = out;
+	return result;
+}
+
+static void flat_asset_set_regions(struct parts_flat_asset *asset, size_t i, struct flat_regions *regions)
+{
+	if (!asset->regions) {
+		if (!regions)
+			return;
+		asset->regions = xcalloc(asset->nr_libraries, sizeof(*asset->regions));
+	}
+	free(asset->regions[i]);
+	asset->regions[i] = regions;
+}
+
 static struct parts_flat_asset *flat_asset_load(struct string *filename)
 {
 	size_t len = (size_t)filename->size;
@@ -952,6 +1051,8 @@ static struct parts_flat_asset *flat_asset_load(struct string *filename)
 			continue;
 		}
 		gfx_init_texture_with_cg(&a->base_textures[i], cg);
+		if (cg->metrics.has_alpha && !a->base_textures[i].opaque)
+			flat_asset_set_regions(a, i, flat_regions_build(cg->pixels, cg->metrics.w, cg->metrics.h));
 		a->base_rects[i] = (Rectangle){ 0, 0, a->base_textures[i].w, a->base_textures[i].h };
 		cg_free(cg);
 		// Clear pointer into dfile->data before archive_free_data(dfile).
@@ -1083,6 +1184,10 @@ void parts_flat_recover_widget_skin(struct parts_flat *f, bool suspended)
 			if (source && (size_t)index < source->nr_libraries) {
 				*base = source->base_textures[index];
 				source->base_textures[index].handle = 0;
+				// Reload may have changed the image, even at the same size.
+				flat_asset_set_regions(f->asset, index, source->regions ? source->regions[index] : NULL);
+				if (source->regions)
+					source->regions[index] = NULL;
 			}
 		}
 		*t = *base;

@@ -17,6 +17,8 @@
 #include <assert.h>
 #include <limits.h>
 #include <math.h>
+#include <stdlib.h>
+#include <SDL.h>
 #include <cglm/cglm.h>
 
 #include "system4.h"
@@ -49,6 +51,7 @@ struct parts_context *parts_current = &live_context;
 
 bool parts_multi_controller;
 parts_motion_save_snapshot_t parts_motion_save_snapshot_fn = NULL;
+parts_motion_add_global_t parts_motion_add_global_fn = NULL;
 bool parts_v2 = false;
 bool parts_hierarchical_matrix = true;
 
@@ -191,6 +194,21 @@ struct parts *parts_try_get(int parts_no)
 	return ht_get_int(parts_table, parts_no, NULL);
 }
 
+static int parts_v2_controller_root_id(int controller_no)
+{
+	if (controller_no == PARTS_CONTROLLER_SYSTEM_OVERLAY)
+		return ctrl_stack.overlay_id;
+	if (controller_no >= 0 && controller_no < ctrl_stack.nr_controllers)
+		return ctrl_stack.ids[controller_no];
+	return 0;
+}
+
+static struct parts *parts_v2_controller_root(int controller_no)
+{
+	int root_id = parts_v2_controller_root_id(controller_no);
+	return root_id > 0 ? parts_try_get(root_id) : NULL;
+}
+
 struct parts *parts_get(int parts_no)
 {
 	struct ht_slot *slot = ht_put_int(parts_table, parts_no, NULL);
@@ -201,11 +219,13 @@ struct parts *parts_get(int parts_no)
 	parts->no = parts_no;
 	parts->controller_no = ctrl_stack.active;
 	slot->value = parts;
+	if (parts_v2 && parts_no >= 1000010000 && parts_no >= parts_current->next_free_no
+			&& parts_no < 1900000000)
+		parts_current->next_free_no = parts_no + 1;
 	parts_list_insert(parts);
 	if (parts_v2) {
-		int root = ctrl_stack.active == PARTS_CONTROLLER_SYSTEM_OVERLAY
-			? ctrl_stack.overlay_id : ctrl_stack.ids[ctrl_stack.active];
-		struct parts *parent = root != parts_no ? parts_try_get(root) : NULL;
+		int root = parts_v2_controller_root_id(ctrl_stack.active);
+		struct parts *parent = (root > 0 && root != parts_no) ? parts_try_get(root) : NULL;
 		if (parent) {
 			parts->parent = parent;
 			TAILQ_INSERT_TAIL(&parent->children, parts, child_list_entry);
@@ -520,6 +540,17 @@ void parts_configure_switch_memory_budgets(bool applet_mode)
 		applet_mode ? 6 : 16);
 }
 
+#ifdef ALICEHUB_IOS
+void parts_evict_idle_caches(void)
+{
+	if (!SDL_GL_GetCurrentContext())
+		return;
+	parts_cg_asset_evict_idle(0, 0);
+	parts_flat_evict_idle_all();
+	parts_cproc_cache_clear();
+}
+#endif
+
 static struct parts_cg_asset *parts_cg_asset_find_by_name(const char *name)
 {
 	if (!name || !name[0])
@@ -633,6 +664,36 @@ static void parts_cg_asset_ensure_alpha_mask(struct parts_cg_asset *asset)
 	}
 }
 
+/* Detection rectangles can outlive their source texture. Copy the compact
+ * mask, never the texture or an unowned pointer into the idle cache. */
+static bool parts_load_detection_mask(struct parts_common *common, const char *name, int *w, int *h)
+{
+	parts_cg_cache_sync_archive_gen();
+	struct parts_cg_asset *asset = parts_cg_asset_find_by_name(name);
+	if (asset && asset->alpha_mask_built && asset->alpha_w != 0) {
+		parts_common_free_alpha_mask(common);
+		common->alpha_w = asset->alpha_w;
+		common->alpha_h = asset->alpha_h;
+		if (asset->alpha_mask) {
+			size_t bytes = ((size_t)asset->alpha_w * asset->alpha_h + 7) / 8;
+			common->alpha_mask = xmalloc(bytes);
+			memcpy(common->alpha_mask, asset->alpha_mask, bytes);
+		}
+		*w = asset->w;
+		*h = asset->h;
+		return true;
+	}
+	int cg_no;
+	struct cg *cg = asset_cg_load_by_name(name, &cg_no);
+	if (!cg)
+		return false;
+	parts_common_set_alpha_from_cg(common, cg);
+	*w = cg->metrics.w;
+	*h = cg->metrics.h;
+	cg_free(cg);
+	return true;
+}
+
 bool parts_common_check_alpha(struct parts_state *state, int px, int py)
 {
 	struct parts_common *common = &state->common;
@@ -654,12 +715,8 @@ bool parts_common_check_alpha(struct parts_state *state, int px, int py)
 	if (common->alpha_w == 0) {
 		if (state->type == PARTS_RECT_DETECTION && state->rect.is_cg_detection
 				&& state->rect.cg_name && state->rect.cg_name->size > 0) {
-			int cg_no;
-			struct cg *cg = asset_cg_load_by_name(state->rect.cg_name->text, &cg_no);
-			if (cg) {
-				parts_common_set_alpha_from_cg(common, cg);
-				cg_free(cg);
-			} else {
+			int w, h;
+			if (!parts_load_detection_mask(common, state->rect.cg_name->text, &w, &h)) {
 				common->alpha_w = -1;
 				common->alpha_h = -1;
 			}
@@ -952,6 +1009,7 @@ static int parts_cg_worker_main(void *unused)
 		job->state = CG_JOB_DECODING;
 		cg_async.nr_decoding++;
 		const char *name = job->cg_name;
+		bool needs_mask = job->targets != NULL;
 		SDL_UnlockMutex(cg_async.mutex);
 
 		int cg_no = 0;
@@ -959,7 +1017,7 @@ static int parts_cg_worker_main(void *unused)
 		uint8_t *alpha_mask = NULL;
 		int alpha_w = 0, alpha_h = 0;
 		bool alpha_built = false;
-		if (cg) {
+		if (cg && needs_mask) {
 			build_alpha_mask_bits(cg->pixels, cg->metrics.w, cg->metrics.h,
 					cg->metrics.has_alpha, &alpha_mask, &alpha_w, &alpha_h);
 			alpha_built = true;
@@ -987,8 +1045,17 @@ static int parts_cg_worker_main(void *unused)
 	return 0;
 }
 
+void parts_cg_async_shutdown(void);
+
 static bool parts_cg_async_ensure_started(void)
 {
+#ifdef __SWITCH__
+	// Dohna Dohna polls for completion during scene changes. Keep both
+	// SetPartsCGThread and loop-frame prefetch on the synchronous path
+	// so the polling VM cannot starve the single Switch decoder (#291).
+	if (game_dohnadohna)
+		return false;
+#endif
 	if (cg_async.initialized)
 		return true;
 	cg_async.mutex = SDL_CreateMutex();
@@ -1048,10 +1115,17 @@ static bool parts_cg_async_ensure_started(void)
 		return false;
 	}
 	cg_async.initialized = true;
+#ifdef __SWITCH__
+	static bool cg_async_atexit_registered = false;
+	if (!cg_async_atexit_registered) {
+		atexit(parts_cg_async_shutdown);
+		cg_async_atexit_registered = true;
+	}
+#endif
 	return true;
 }
 
-static void parts_cg_async_shutdown(void)
+void parts_cg_async_shutdown(void)
 {
 	if (!cg_async.initialized)
 		return;
@@ -2696,13 +2770,15 @@ static void parts_update_animation(int passed_time, int scaled_time)
 	}
 }
 
-void parts_release(int parts_no)
+static void parts_release_internal(int parts_no, bool detach_activity)
 {
-	struct ht_slot *slot = ht_put_int(parts_table, parts_no, NULL);
-	if (!slot->value)
+	struct parts *parts = ht_get_int(parts_table, parts_no, NULL);
+	if (!parts) {
+		if (detach_activity && !parts_current->background)
+			parts_activity_on_part_released(parts_no);
 		return;
+	}
 
-	struct parts *parts = slot->value;
 	struct parts *root = parts;
 	while (root->parent) root = root->parent;
 	if (root->active_part == parts_no) root->active_part = 0;
@@ -2725,7 +2801,27 @@ void parts_release(int parts_no)
 	while (!TAILQ_EMPTY(&parts->children)) {
 		struct parts *child = TAILQ_FIRST(&parts->children);
 		TAILQ_REMOVE(&parts->children, child, child_list_entry);
-		child->parent = NULL;
+		struct parts *reparent = NULL;
+		if (parts_v2) {
+			// In parts_v2 every non-root part stays attached to its controller
+			// tree so PE_RemoveController / ctrl_stack_reindex never miss it.
+			struct parts *croot = parts_v2_controller_root(child->controller_no);
+			if (croot && croot != parts && croot != child) {
+				for (struct parts *p = croot; p; p = p->parent) {
+					if (p == child) {
+						croot = NULL;
+						break;
+					}
+				}
+				reparent = croot;
+			}
+		}
+		child->parent = reparent;
+		if (reparent) {
+			TAILQ_INSERT_TAIL(&reparent->children, child, child_list_entry);
+			parts_component_dirty(child);
+			parts_component_dirty(reparent);
+		}
 	}
 	if (parts->parent) {
 		TAILQ_REMOVE(&parts->parent->children, parts, child_list_entry);
@@ -2747,10 +2843,20 @@ void parts_release(int parts_no)
 		free(v);
 	}
 	free(parts);
-	slot->value = NULL;
-	if (parts_no >= 1000010000 && parts_no < parts_current->next_free_no)
-		parts_current->next_free_no = parts_no;
+	ht_remove_int(parts_table, parts_no);
+	if (detach_activity && !parts_current->background)
+		parts_activity_on_part_released(parts_no);
 	parts_engine_dirty();
+}
+
+void parts_release(int parts_no)
+{
+	parts_release_internal(parts_no, true);
+}
+
+void parts_release_keep_activity(int parts_no)
+{
+	parts_release_internal(parts_no, false);
 }
 
 void parts_release_all(void)
@@ -3230,6 +3336,11 @@ bool PE_SetPartsCGThread(int parts_no, struct string *cg_name, int state)
 	target->state = state;
 	target->gen = gen;
 
+	/* Pre-allocate job outside cg_async.mutex so a fatal OOM exit cannot invoke
+	 * atexit(parts_cg_async_shutdown) while this thread still holds the mutex. */
+	struct parts_cg_async_job *new_job = xcalloc(1, sizeof(*new_job));
+	new_job->cg_name = xstrdup(cg_name->text);
+
 	SDL_LockMutex(cg_async.mutex);
 	struct parts_cg_async_job *job = cg_async_find_job_locked(cg_name->text, archive_gen);
 	if (job) {
@@ -3239,8 +3350,8 @@ bool PE_SetPartsCGThread(int parts_no, struct string *cg_name, int state)
 			job->targets = target;
 		job->targets_tail = target;
 	} else {
-		job = xcalloc(1, sizeof(*job));
-		job->cg_name = xstrdup(cg_name->text);
+		job = new_job;
+		new_job = NULL;
 		job->archive_gen = archive_gen;
 		job->state = CG_JOB_QUEUED;
 		job->targets = job->targets_tail = target;
@@ -3250,6 +3361,10 @@ bool PE_SetPartsCGThread(int parts_no, struct string *cg_name, int state)
 		SDL_CondSignal(cg_async.work_cond);
 	}
 	SDL_UnlockMutex(cg_async.mutex);
+	if (new_job) {
+		free(new_job->cg_name);
+		free(new_job);
+	}
 	return true;
 }
 
@@ -3382,7 +3497,7 @@ static bool _parts_animation_set_cg(struct parts *parts, struct parts_animation 
 		int start_no, int nr_frames, int frame_time,
 		struct cg *(*load_cg)(int no, void *data), void *data)
 {
-	if (nr_frames <= 0)
+	if (nr_frames <= 0 || start_no > INT32_MAX - (nr_frames - 1))
 		return false;
 	int w = 0, h = 0;
 	Texture *frames = xcalloc(nr_frames, sizeof(Texture));
@@ -3469,6 +3584,73 @@ bool parts_animation_set_cg(struct parts *parts, struct parts_animation *anim,
 	return r;
 }
 
+/* Keep at most one extra frame in flight. The renderer owns it directly
+ * (sync_claimed), outside the named texture cache and the ready queue. */
+struct loop_cg_stream {
+	struct string *format;
+	int last_no;
+	size_t frame_bytes;
+	struct parts_cg_async_job *next;
+};
+
+static void prefetch_loop_frame(struct loop_cg_stream *stream, int no)
+{
+	/* The first synchronous decode supplies the size estimate. Avoid opening
+	 * another worker window while normal Parts CG jobs occupy the budget. */
+	if (!stream->frame_bytes || stream->frame_bytes > cg_async.max_ready_bytes / 2 ||
+			!parts_cg_async_ensure_started())
+		return;
+
+	/* Only the render thread enqueues work. If the pool is idle it stays
+	 * idle while we allocate, outside the lock used by the shutdown hook. */
+	SDL_LockMutex(cg_async.mutex);
+	bool busy = cg_async.shutdown || cg_async.nr_queued || cg_async.nr_decoding || cg_async.nr_ready;
+	SDL_UnlockMutex(cg_async.mutex);
+	if (busy)
+		return;
+
+	struct string *name = string_format(stream->format, (union vm_value){.i=no}, STRFMT_INT);
+	struct parts_cg_async_job *job = xcalloc(1, sizeof(*job));
+	job->cg_name = xstrdup(name->text);
+	free_string(name);
+	job->sync_claimed = true;
+	stream->next = job;
+	SDL_LockMutex(cg_async.mutex);
+	TAILQ_INSERT_TAIL(&cg_async.pending_q, job, queue_entry);
+	cg_async.nr_queued++;
+	SDL_CondSignal(cg_async.work_cond);
+	SDL_UnlockMutex(cg_async.mutex);
+}
+
+static struct cg *take_loop_frame(struct loop_cg_stream *stream)
+{
+	struct parts_cg_async_job *job = stream->next;
+	SDL_LockMutex(cg_async.mutex);
+	while (job->state != CG_JOB_DONE)
+		SDL_CondWait(cg_async.done_cond, cg_async.mutex);
+	SDL_UnlockMutex(cg_async.mutex);
+	struct cg *cg = job->cg;
+	job->cg = NULL;
+	parts_cg_async_free_job(job);
+	stream->next = NULL;
+	return cg;
+}
+
+static struct cg *load_loop_frame(int no, void *data)
+{
+	struct loop_cg_stream *stream = data;
+	struct cg *cg;
+	if (stream->next) {
+		cg = take_loop_frame(stream);
+	} else {
+		if (no < stream->last_no)
+			prefetch_loop_frame(stream, no + 1);
+		cg = load_loop_cg_by_name(no, stream->format);
+	}
+	stream->frame_bytes = parts_cg_async_job_bytes(cg, 0, 0, false);
+	return cg;
+}
+
 bool PE_SetLoopCG(int parts_no, struct string *cg_name, int start_no, int nr_frames,
 	int frame_time, int state)
 {
@@ -3479,9 +3661,26 @@ bool PE_SetLoopCG(int parts_no, struct string *cg_name, int start_no, int nr_fra
 		return false;
 	}
 
+	if (!cg_name || start_no > INT32_MAX - (nr_frames - 1))
+		return false;
 	struct parts *parts = parts_get(parts_no);
 	struct parts_animation *anim = parts_get_animation(parts, state);
-	return parts_animation_set_cg(parts, anim, cg_name, start_no, nr_frames, frame_time);
+	if (nr_frames < 3 || parts_current != &live_context || is_save_cg_name(cg_name->text))
+		return parts_animation_set_cg(parts, anim, cg_name, start_no, nr_frames, frame_time);
+
+	struct loop_cg_stream stream = {.format = cg_name, .last_no = start_no + (nr_frames - 1)};
+	bool ok = _parts_animation_set_cg(parts, anim, start_no, nr_frames, frame_time, load_loop_frame, &stream);
+	if (stream.next) {
+		/* A foreground decode failed. Join and release the unused lookahead. */
+		cg_free(take_loop_frame(&stream));
+	}
+	if (ok) {
+		struct string *name = string_dup(cg_name);
+		if (anim->cg_name)
+			free_string(anim->cg_name);
+		anim->cg_name = name;
+	}
+	return ok;
 }
 
 bool PE_SetLoopCGSurfaceArea(int parts_no, int x, int y, int w, int h, int state)
@@ -4378,9 +4577,9 @@ void PE_SetParentPartsNumber(int parts_no, int parent_parts_no)
 	struct parts *parts = parts_get(parts_no);
 	if (parts_v2) {
 		if (parent_parts_no <= 0)
-			parent_parts_no = parts->controller_no == PARTS_CONTROLLER_SYSTEM_OVERLAY
-				? ctrl_stack.overlay_id : ctrl_stack.ids[parts->controller_no];
-		struct parts *parent = parent_parts_no == parts_no ? NULL : parts_get(parent_parts_no);
+			parent_parts_no = parts_v2_controller_root_id(parts->controller_no);
+		struct parts *parent = (parent_parts_no <= 0 || parent_parts_no == parts_no)
+			? NULL : parts_get(parent_parts_no);
 		for (struct parts *p = parent; p; p = p->parent)
 			if (p == parts) VM_ERROR("Cyclic parts parent relationship");
 		if (parts->parent == parent) return;
@@ -4759,27 +4958,26 @@ bool PE_SetPartsCGDetectionSize(int parts_no, struct string *cg_name, int state)
 	if (rect->cg_name)
 		free_string(rect->cg_name);
 	rect->cg_name = cg_name ? string_dup(cg_name) : string_ref(&EMPTY_STRING);
-	if (cg_name && cg_name->size > 0) {
-		int cg_no;
-		struct cg *cg = asset_cg_load_by_name(cg_name->text, &cg_no);
-		if (cg) {
-			parts_common_set_alpha_from_cg(&rect->common, cg);
-			parts_set_dims(parts, &rect->common, cg->metrics.w, cg->metrics.h);
-			cg_free(cg);
-			return true;
-		}
-	}
-	return false;
+	int w, h;
+	if (rect->cg_name->size <= 0 || !parts_load_detection_mask(&rect->common, rect->cg_name->text, &w, &h))
+		return false;
+	parts_set_dims(parts, &rect->common, w, h);
+	return true;
 }
 
 int PE_GetFreeNumber(void)
 {
 	if (parts_v2) {
-		if (parts_current->next_free_no < 1000010000)
+		if (parts_current->next_free_no < 1000010000 || parts_current->next_free_no >= INT_MAX - 1)
 			parts_current->next_free_no = 1000010000;
-		int no = parts_current->next_free_no;
-		while (PE_IsExist(no)) no++;
-		parts_current->next_free_no = no;
+		int start = parts_current->next_free_no;
+		int no = start;
+		while (PE_IsExist(no)) {
+			no = (no >= INT_MAX - 1) ? 1000010000 : no + 1;
+			if (no == start)
+				VM_ERROR("Out of free parts numbers");
+		}
+		parts_current->next_free_no = (no >= INT_MAX - 1) ? 1000010000 : no + 1;
 		return no;
 	}
 	// NOTE: per GUIEngine.dll (Rance 01)
@@ -4907,14 +5105,34 @@ void PE_RemoveController(struct page **erase_number_list, int index)
 		if (pos < 0) pos = ctrl_stack.active == PARTS_CONTROLLER_SYSTEM_OVERLAY
 			? ctrl_stack.nr_controllers - 1 : ctrl_stack.active;
 		struct parts *root = parts_try_get(ctrl_stack.ids[pos]);
+		bool cleared_output = false;
 		if (root) {
 			// The v12 HLL leaves the caller's array unchanged for an empty result.
-			if (!TAILQ_EMPTY(&root->children)) parts_clear_int_output(erase_number_list);
+			if (!TAILQ_EMPTY(&root->children)) {
+				parts_clear_int_output(erase_number_list);
+				cleared_output = true;
+			}
 			parts_release_controller_children(root, erase_number_list);
 			parts_release(root->no);
 		}
 		if (ctrl_stack.input_roots[pos] > 0)
 			parts_release(ctrl_stack.input_roots[pos]);
+		// Defense-in-depth: also release any parts still tagged with this
+		// controller that became detached from `root` (e.g. from older saves).
+		struct parts *orphan = TAILQ_FIRST(&parts_list);
+		while (orphan) {
+			struct parts *next = TAILQ_NEXT(orphan, parts_list_entry);
+			if (orphan->controller_no == pos) {
+				if (!cleared_output) {
+					parts_clear_int_output(erase_number_list);
+					cleared_output = true;
+				}
+				*erase_number_list = array_pushback(*erase_number_list,
+						vm_int(orphan->delegate_index), AIN_ARRAY_INT, -1);
+				parts_release(orphan->no);
+			}
+			orphan = next;
+		}
 		ctrl_stack.nr_controllers--;
 		memmove(&ctrl_stack.ids[pos], &ctrl_stack.ids[pos + 1],
 				(ctrl_stack.nr_controllers - pos) * sizeof(*ctrl_stack.ids));

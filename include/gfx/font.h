@@ -48,6 +48,7 @@ struct glyph {
 	Rectangle rect;
 	float advance;
 	Texture t[NR_FONT_WEIGHTS];
+	uint64_t last_used;
 };
 
 struct font_size {

@@ -428,6 +428,13 @@ struct flat_stop_motion_frames {
 	int count;
 };
 
+struct flat_regions {
+	int count;
+	Rectangle rects[16];
+};
+
+struct flat_regions *flat_regions_build(const uint8_t *rgba, int w, int h);
+
 struct parts_flat_asset {
 	char *name;
 	size_t name_len;
@@ -450,6 +457,7 @@ struct parts_flat_asset {
 	bool origin_centered;
 	struct parts_flat_asset *prev;
 	struct parts_flat_asset *next;
+	struct flat_regions **regions;
 };
 
 struct parts_flat {
@@ -770,6 +778,7 @@ void parts_set_rotation_z(struct parts *parts, float rot);
 void parts_set_alpha(struct parts *parts, int alpha);
 void parts_set_state(struct parts *parts, enum parts_state_type state);
 void parts_release(int parts_no);
+void parts_release_keep_activity(int parts_no);
 void parts_release_all(void);
 void parts_set_surface_area(struct parts *parts, struct parts_common *common, int x, int y, int w, int h);
 bool parts_is_visible(struct parts *parts);
@@ -889,7 +898,9 @@ void parts_render_family(struct parts *parts);
 // motion.c
 typedef void (*parts_motion_save_snapshot_t)(bool *is_motion_out, int *t_out, int *end_t_out,
 		const struct parts_motion_list **global_out, const struct sound_motion_list **sounds_out);
+typedef void (*parts_motion_add_global_t)(struct parts_motion *motion);
 extern parts_motion_save_snapshot_t parts_motion_save_snapshot_fn;
+extern parts_motion_add_global_t parts_motion_add_global_fn;
 void parts_clear_motion(struct parts *parts);
 void parts_motion_end_session(void);
 void parts_motion_restore_state(bool active, int t, int end_t);
@@ -964,6 +975,7 @@ bool parts_flash_seek(struct parts_flash *f, int frame);
 // flat.c
 void parts_flat_free(struct parts_flat *f);
 void parts_flat_cache_clear(void);
+void parts_flat_evict_idle_all(void);
 void parts_flat_set_idle_limit(int max_idle);
 void parts_flat_set_idle_vram_budget(size_t max_bytes);
 bool parts_flat_load(struct parts *parts, struct parts_flat *f, struct string *filename);

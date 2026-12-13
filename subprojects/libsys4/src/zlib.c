@@ -14,6 +14,9 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <stdint.h>
+#include <string.h>
+#include <zlib.h>
 #include "system4/zlib.h"
 
 #ifdef HAVE_LIBDEFLATE
@@ -51,8 +54,6 @@ size_t zlib_compress_bound(size_t src_len)
 
 #else // !HAVE_LIBDEFLATE
 
-#include <zlib.h>
-
 bool zlib_decompress(void *dst, size_t dst_capacity, const void *src, size_t src_len,
 		size_t *actual_len_out)
 {
@@ -83,4 +84,67 @@ bool zlib_decompress_exact(void *dst, size_t dst_len, const void *src, size_t sr
 	size_t actual_len;
 	return zlib_decompress(dst, dst_len, src, src_len, &actual_len)
 		&& actual_len == dst_len;
+}
+
+bool zlib_compress_stream(const void *src, size_t src_len, int compression_level,
+		zlib_stream_sink sink, void *userdata)
+{
+	if (!sink || (!src && src_len > 0))
+		return false;
+
+	int level = compression_level;
+	if (level < -1)
+		level = Z_DEFAULT_COMPRESSION;
+	else if (level > 9)
+		level = 9;
+
+	z_stream zs;
+	memset(&zs, 0, sizeof(zs));
+	if (deflateInit(&zs, level) != Z_OK)
+		return false;
+
+	static const uint8_t empty_byte = 0;
+	const uint8_t *in = (const uint8_t *)src;
+	size_t remaining = src_len;
+	uint8_t outbuf[16384];
+	const size_t max_in_chunk = 16u * 1024u * 1024u;
+	bool ok = true;
+
+	while (ok) {
+		size_t feed = remaining > max_in_chunk ? max_in_chunk : remaining;
+		int flush = (feed == remaining) ? Z_FINISH : Z_NO_FLUSH;
+		zs.next_in = feed ? (Bytef *)in : (Bytef *)&empty_byte;
+		zs.avail_in = (uInt)feed;
+		in += feed;
+		remaining -= feed;
+
+		for (;;) {
+			zs.next_out = outbuf;
+			zs.avail_out = (uInt)sizeof(outbuf);
+			int rc = deflate(&zs, flush);
+			if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) {
+				ok = false;
+				break;
+			}
+			size_t produced = sizeof(outbuf) - zs.avail_out;
+			if (produced > 0 && !sink(outbuf, produced, userdata)) {
+				ok = false;
+				break;
+			}
+			if (flush == Z_FINISH) {
+				if (rc == Z_STREAM_END)
+					goto done;
+				if (rc == Z_BUF_ERROR && produced == 0) {
+					ok = false;
+					break;
+				}
+			} else if (zs.avail_in == 0 && zs.avail_out > 0) {
+				break;
+			}
+		}
+	}
+
+done:
+	deflateEnd(&zs);
+	return ok;
 }

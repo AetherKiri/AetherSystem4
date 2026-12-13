@@ -65,7 +65,8 @@ void free_page(struct page *page)
 {
 	if (!page)
 		return;
-	int cache_no = page->nr_vars - 1;
+	// Erase and filtering can leave a large allocation with only one live slot.
+	int cache_no = page->capacity - 1;
 	if (cache_no < 0 || cache_no >= NR_CACHES || page_cache[cache_no].cached >= CACHE_SIZE) {
 		free(page);
 		return;
@@ -79,6 +80,7 @@ struct page *alloc_page(enum page_type type, int type_index, int nr_vars)
 	page->type = type;
 	page->index = type_index;
 	page->nr_vars = nr_vars;
+	page->capacity = nr_vars;
 	memset(&page->array, 0, sizeof(page->array));
 	if (type == LOCAL_PAGE) {
 		page->local.struct_ptr = -1;
@@ -759,6 +761,7 @@ static struct page *realloc_array_impl(struct page *src, int slot, int rank, uni
 
 	int old_nr_vars = src->nr_vars;
 	src = xrealloc(src, sizeof(struct page) + sizeof(union vm_value) * dimensions->i);
+	src->capacity = dimensions->i;
 
 	// if growing array, init new children
 	enum ain_data_type type = array_type(data_type);
@@ -909,12 +912,15 @@ struct page *array_pushback(struct page *dst, union vm_value v, enum ain_data_ty
 	if (dst && dst->type == ARRAY_PAGE && dst->a_type == AIN_ARRAY) {
 		if (dst->array.element_type.data != array_type(data_type))
 			VM_ERROR("HLL array output has the wrong element type");
-		struct page *next = alloc_page(ARRAY_PAGE, AIN_ARRAY, dst->nr_vars + 1);
-		next->array = dst->array;
-		memcpy(next->values, dst->values, dst->nr_vars * sizeof(*dst->values));
-		next->values[dst->nr_vars] = v;
-		free_page(dst);
-		return next;
+		if (dst->nr_vars >= dst->capacity) {
+			if (dst->nr_vars >= INT_MAX / (int)sizeof(*dst->values))
+				VM_ERROR("HLL array output is too large");
+			int capacity = array_grown_capacity(dst->nr_vars, dst->nr_vars + 1);
+			dst = xrealloc(dst, sizeof(*dst) + sizeof(*dst->values) * (size_t)capacity);
+			dst->capacity = capacity;
+		}
+		dst->values[dst->nr_vars++] = v;
+		return dst;
 	}
 	if (dst) {
 		if (dst->type != ARRAY_PAGE)
@@ -995,6 +1001,7 @@ static struct page *array_erase_impl(struct page *page, int slot, int i, bool *s
 	}
 	page->nr_vars--;
 	page = xrealloc(page, sizeof(struct page) + sizeof(union vm_value) * page->nr_vars);
+	page->capacity = page->nr_vars;
 	if (slot >= 0)
 		heap_set_page(slot, page);
 
@@ -1034,6 +1041,7 @@ struct page *array_insert(struct page *page, int i, union vm_value v, enum ain_d
 
 	page->nr_vars++;
 	page = xrealloc(page, sizeof(struct page) + sizeof(union vm_value) * page->nr_vars);
+	page->capacity = page->nr_vars;
 	for (int j = page->nr_vars - 1; j > i; j--) {
 		page->values[j] = page->values[j-1];
 	}
@@ -1344,6 +1352,7 @@ struct page *delegate_append_captured(struct page *dst, int obj, int fun, int en
 		return dst;
 	}
 	dst = xrealloc(dst, sizeof(struct page) + sizeof(union vm_value) * (dst->nr_vars + width));
+	dst->capacity = dst->nr_vars + width;
 	dst->values[dst->nr_vars+0].i = obj;
 	dst->values[dst->nr_vars+1].i = fun;
 	dst->values[dst->nr_vars+2].i = heap_get_seq(obj);

@@ -930,6 +930,8 @@ static struct ain_function *read_functions(struct ain_reader *r, int count, stru
 {
 	struct ain_function *funs = calloc(count, sizeof(struct ain_function));
 	for (int i = 0; i < count; i++) {
+		funs[i].struct_type = -1;
+		funs[i].enum_type = -1;
 		funs[i].address = read_int32(r);
 		// XXX: Fix for broken CN dohnadohna.ain
 		//      Typically 0xFF is not valid as a first byte, so this is probably OK
@@ -1464,6 +1466,50 @@ err:
 	return NULL;
 }
 
+static void init_function_struct_types(struct ain *ain)
+{
+	if (!ain || !ain->functions || ain->nr_functions <= 0)
+		return;
+	for (int s = 0; s < ain->nr_structures; s++) {
+		int ctor = ain->structures[s].constructor;
+		if (ctor >= 0 && ctor < ain->nr_functions)
+			ain->functions[ctor].struct_type = s;
+		int dtor = ain->structures[s].destructor;
+		if (dtor >= 0 && dtor < ain->nr_functions)
+			ain->functions[dtor].struct_type = s;
+	}
+	for (int f = 0; f < ain->nr_functions; f++) {
+		struct ain_function *fn = &ain->functions[f];
+		if (fn->struct_type >= 0 || !fn->name)
+			continue;
+		const char *at = strchr(fn->name, '@');
+		while (at) {
+			size_t len = (size_t)(at - fn->name);
+			if (len > 0) {
+				char stack_buf[256];
+				char *prefix = len < sizeof(stack_buf) ? stack_buf : xmalloc(len + 1);
+				memcpy(prefix, fn->name, len);
+				prefix[len] = '\0';
+				int struct_no = ain_get_struct(ain, prefix);
+				if (struct_no >= 0) {
+					fn->struct_type = struct_no;
+					if (prefix != stack_buf)
+						free(prefix);
+					break;
+				}
+				if (ain->nr_enums > 0 && fn->enum_type < 0) {
+					int enum_no = ain_get_enum(ain, prefix);
+					if (enum_no >= 0)
+						fn->enum_type = enum_no;
+				}
+				if (prefix != stack_buf)
+					free(prefix);
+			}
+			at = strchr(at + 1, '@');
+		}
+	}
+}
+
 struct ain *ain_open_conv(const char *path, char*(*conv)(const char*), int *error)
 {
 	long len;
@@ -1497,6 +1543,7 @@ struct ain *ain_open_conv(const char *path, char*(*conv)(const char*), int *erro
 	if (ain->version >= 12 && !ain->MSGF.present)
 		ain->msgf = ain_get_function(ain, "message");
 	distribute_initvals(ain);
+	init_function_struct_types(ain);
 
 	free(buf);
 	*error = AIN_SUCCESS;

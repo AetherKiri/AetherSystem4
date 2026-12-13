@@ -21,6 +21,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <SDL.h>
 #ifdef __ANDROID__
 #include <jni.h>
@@ -78,6 +81,7 @@ static bool long_touch_ctrl_down = false;
 static uint64_t next_touch_press_id;
 static uint64_t touch_press_id;
 static uint64_t long_touch_click_cancel;
+static bool pointer_focus_lost;
 #define LONG_TOUCH_DURATION 1000
 
 #define MOVIE_HOLD_SKIP_MS 800
@@ -217,6 +221,9 @@ static uint32_t movie_key_hold_start_tick = 0;
 static bool suppressed_movie_keys[VK_NR_KEYCODES];
 static uint32_t movie_hold_token = 0;
 static bool movie_early_release_hint = false;
+static atomic_bool movie_active_cached = false;
+static atomic_uint_fast32_t movie_seq_cached = 0;
+static atomic_bool movie_skip_requested = false;
 
 static bool is_movie_skip_suppressed_key(enum sact_keycode code)
 {
@@ -355,6 +362,7 @@ static void handle_quit_event(void)
 		return;
 	}
 #endif
+	mixer_flush_state(true);
 	savedata_flush_on_background();
 	vm_exit(0);
 }
@@ -375,6 +383,24 @@ void input_set_touch_ctrl_skip(bool enabled)
 bool input_get_touch_ctrl_skip(void)
 {
 	return atomic_load(&touch_ctrl_skip);
+}
+
+bool input_is_movie_playing(void)
+{
+	return atomic_load(&movie_active_cached);
+}
+
+uint32_t input_get_movie_playback_seq(void)
+{
+	return (uint32_t)atomic_load(&movie_seq_cached);
+}
+
+bool input_request_movie_skip(void)
+{
+	if (!atomic_load(&movie_active_cached))
+		return false;
+	atomic_store(&movie_skip_requested, true);
+	return true;
 }
 
 void input_set_long_press_ctrl(bool enabled)
@@ -585,7 +611,7 @@ static uint32_t movie_pad_hold_start_tick = 0;
 
 static void ensure_gamepad_config_defaults_locked(void);
 static void process_gamepad_frame(void);
-static void reset_gamepad_transient_state(void);
+static void reset_gamepad_transient_state(bool focus_lost);
 
 #ifdef __ANDROID__
 struct deferred_keyevent {
@@ -684,6 +710,13 @@ void input_cancel_long_touch(void)
 uint64_t input_get_touch_press_id(void)
 {
 	return touch_press_id;
+}
+
+bool input_take_pointer_focus_loss(void)
+{
+	bool lost = pointer_focus_lost;
+	pointer_focus_lost = false;
+	return lost;
 }
 
 uint64_t input_take_long_touch_click_cancel(void)
@@ -1109,8 +1142,8 @@ static void synthetic_mouse_event(SDL_MouseButtonEvent *e)
 		}
 		SDL_Point p = { .x = e->x, .y = e->y };
 		if (SDL_PointInRect(&p, &sdl.viewport)) {
-			if (atomic_load(&long_press_ctrl_enabled))
-				touch_press_id = ++next_touch_press_id;
+			// Parts also needs to cancel a captured touch if focus is lost mid-drag.
+			touch_press_id = ++next_touch_press_id;
 			sdl_mouse_down[VK_LBUTTON] = true;
 			key_state[VK_LBUTTON] = true;
 		} else {
@@ -1827,7 +1860,7 @@ static void controller_button_event(SDL_ControllerButtonEvent *e)
 #ifdef __SWITCH__
 		if (s && (button == SDL_CONTROLLER_BUTTON_A || button == SDL_CONTROLLER_BUTTON_B)) {
 			if (pressed)
-				s->face_swapped_at_press[button] = alicehub_switch_face_button(e->which, button) != button;
+				s->face_swapped_at_press[button] = alicehub_switch_face_button(s->ctrl, e->which, button) != button;
 			if (s->face_swapped_at_press[button])
 				button = button == SDL_CONTROLLER_BUTTON_A ? SDL_CONTROLLER_BUTTON_B : SDL_CONTROLLER_BUTTON_A;
 		}
@@ -2215,7 +2248,7 @@ static void rebuild_effective_keys(uint32_t now)
 		|| pad_vk_down[VK_LBUTTON] || pad_vk_down[VK_RBUTTON];
 }
 
-static void reset_gamepad_transient_state(void)
+static void reset_gamepad_transient_state(bool focus_lost)
 {
 	pthread_mutex_lock(&gp_mutex);
 	for (int i = 0; i < MAX_VPAD_SLOTS; i++) {
@@ -2229,12 +2262,31 @@ static void reset_gamepad_transient_state(void)
 	phys_latch_reset_gen++;
 	seen_vpad_latch_reset_gen = vpad_latch_reset_gen;
 	seen_phys_latch_reset_gen = phys_latch_reset_gen;
+	memset(phys_slot_movie_suppressed, 0, sizeof(phys_slot_movie_suppressed));
+	if (focus_lost && gp_cfg.phys_enabled) {
+		// Reuse the movie hold guard: leave physical state intact, but don't
+		// map an already-held button to a fresh click until its release.
+		bool fallback = !get_active_pad_slot_locked(0) && android_pad.active;
+		for (int b = 0; b < NR_PAD_SLOTS; b++) {
+			int slot = remap_abxy_slot(b, gp_cfg.swap_ab_xy);
+			const struct input_action_spec *act = &gp_cfg.phys_bindings[slot];
+			bool mouse_key = act->type == INPUT_ACTION_VK && (act->code == VK_LBUTTON ||
+					act->code == VK_RBUTTON || act->code == VK_MBUTTON);
+			if (act->type != INPUT_ACTION_MOUSE_BTN && !mouse_key)
+				continue;
+			bool held = fallback && raw_android_pad_btn_locked(b);
+			if (fallback && (b == PAD_SLOT_LT || b == PAD_SLOT_RT))
+				held |= android_pad.trigger_latched[b - PAD_SLOT_LT];
+			for (int i = 0; i < MAX_CONTROLLERS && !held; i++)
+				held = raw_joy_btn_slot_locked(&pad_slots[i], b);
+			phys_slot_movie_suppressed[slot] = held;
+		}
+	}
 	pthread_mutex_unlock(&gp_mutex);
 
 	memset(vpad_rt_slots, 0, sizeof(vpad_rt_slots));
 	memset(phys_slot_latched, 0, sizeof(phys_slot_latched));
 	memset(phys_slot_prev_raw, 0, sizeof(phys_slot_prev_raw));
-	memset(phys_slot_movie_suppressed, 0, sizeof(phys_slot_movie_suppressed));
 	for (int b = 0; b < NR_PAD_SLOTS; b++) {
 		if (prev_mapped_joybtn[b]) {
 			joybutton_state[b] = false;
@@ -2308,6 +2360,12 @@ static void process_gamepad_frame(void)
 				for (unsigned b = 0; b < CP_BUTTONS; ++b)
 					if (pad_slots[i].btn_down[switch_slots[b]])
 						switch_physical |= 1u << b;
+#ifdef ALICEHUB_WINDOWS
+				if (windows_controls_profile())
+					for (unsigned b = CP_UP; b <= CP_RIGHT; ++b)
+						if (pad_slots[i].hat_dir[b])
+							switch_physical |= 1u << b;
+#endif
 			}
 		}
 #endif
@@ -2381,6 +2439,13 @@ static void process_gamepad_frame(void)
 #if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 	if (use_switch_profile) {
 		uint32_t mapped = switch_controls_buttons(switch_physical);
+#ifdef ALICEHUB_WINDOWS
+		if (windows_controls_profile()) {
+			cfg.phys_enabled = true;
+			cfg.deadzone = windows_controls_deadzone();
+			cfg.cursor_speed *= windows_controls_sensitivity();
+		}
+#endif
 		has_sdl_pad |= mapped != 0;
 		for (unsigned b = 0; b < CP_BUTTONS; ++b) {
 			int slot = switch_slots[b];
@@ -2752,7 +2817,7 @@ void input_end_session(void)
 			SDL_JoystickClose(joys[i]);
 	}
 
-	reset_gamepad_transient_state();
+	reset_gamepad_transient_state(false);
 	input_reset_close_hook();
 
 	memset(key_state, 0, sizeof(key_state));
@@ -2766,6 +2831,7 @@ void input_end_session(void)
 	long_touch_ctrl_down = false;
 	touch_press_id = 0;
 	long_touch_click_cancel = 0;
+	pointer_focus_lost = false;
 
 	movie_mode_active = false;
 	movie_mode_seq = 0;
@@ -3012,7 +3078,7 @@ static void update_long_touch_ctrl(void)
 	sync_ctrl_key_state();
 }
 
-static void reset_inputs_on_movie_start(void)
+static void reset_pointer_input(void)
 {
 	touch_press_id = 0;
 	key_state[VK_LBUTTON] = false;
@@ -3036,6 +3102,11 @@ static void reset_inputs_on_movie_start(void)
 	two_finger_tap_candidate = false;
 	two_finger_scrolled = false;
 	release_long_touch_ctrl();
+}
+
+static void reset_inputs_on_movie_start(void)
+{
+	reset_pointer_input();
 	movie_pad_holding = false;
 	for (int s = 0; s < NR_PAD_SLOTS; s++) {
 		if (phys_slot_prev_raw[s])
@@ -3063,6 +3134,9 @@ static void reset_movie_hold_state(void)
 	movie_key_holding = false;
 	movie_pad_holding = false;
 	movie_early_release_hint = false;
+	atomic_store(&movie_active_cached, false);
+	atomic_store(&movie_seq_cached, 0);
+	atomic_store(&movie_skip_requested, false);
 	memset(suppressed_movie_keys, 0, sizeof(suppressed_movie_keys));
 	send_movie_skip_ui_state(0, 0, 0, 0, false);
 }
@@ -3072,8 +3146,11 @@ static void update_movie_skip_state(void)
 	uint32_t now = SDL_GetTicks();
 	bool active = movie_has_active_playback();
 	uint32_t seq = movie_get_playback_seq();
+	atomic_store(&movie_active_cached, active);
+	atomic_store(&movie_seq_cached, seq);
 
 	if (!active) {
+		atomic_store(&movie_skip_requested, false);
 		if (movie_mode_active) {
 			movie_mode_active = false;
 			movie_touch_hold_eligible = false;
@@ -3081,6 +3158,20 @@ static void update_movie_skip_state(void)
 			movie_key_holding = false;
 			movie_pad_holding = false;
 			movie_early_release_hint = false;
+			send_movie_skip_ui_state(0, seq, 0, 0, false);
+		}
+		return;
+	}
+
+	if (atomic_exchange(&movie_skip_requested, false)) {
+		movie_touch_hold_eligible = false;
+		movie_mouse_holding = false;
+		movie_key_holding = false;
+		movie_pad_holding = false;
+		movie_early_release_hint = false;
+		if (movie_skip_active()) {
+			movie_mode_active = false;
+			atomic_store(&movie_active_cached, false);
 			send_movie_skip_ui_state(0, seq, 0, 0, false);
 		}
 		return;
@@ -3184,25 +3275,30 @@ static void on_render_device_reset(bool *did_swap)
 	}
 }
 
+static void reset_input_on_focus_loss(void)
+{
+	kbd_ctrl_down = false;
+	atomic_store(&touch_ctrl_skip, false);
+	memset(kbd_key_state, 0, sizeof(kbd_key_state));
+	memset(sdl_mouse_down, 0, sizeof(sdl_mouse_down));
+	// A pause can swallow UP. Also invalidate Parts captures from physical
+	// mouse buttons, which have no synthetic touch ID.
+	pointer_focus_lost = true;
+	cancel_long_touch_click();
+	reset_pointer_input();
+	key_state[VK_CONTROL] = false;
+	clear_active_touch_fingers();
+	multi_touch_active = false;
+	reset_gamepad_transient_state(true);
+	reset_movie_hold_state();
+}
+
 static void on_app_will_enter_background(bool *returned_foreground)
 {
 	if (returned_foreground)
 		*returned_foreground = false;
 	gfx_trace_resume("app.background");
-	kbd_ctrl_down = false;
-	atomic_store(&touch_ctrl_skip, false);
-	memset(kbd_key_state, 0, sizeof(kbd_key_state));
-	memset(sdl_mouse_down, 0, sizeof(sdl_mouse_down));
-	touch_press_id = 0;
-	key_state[VK_CONTROL] = false;
-	clear_active_touch_fingers();
-	multi_touch_active = false;
-	two_finger_tap_candidate = false;
-	two_finger_scrolled = false;
-	synthetic_mouse_warped = false;
-	release_long_touch_ctrl();
-	reset_gamepad_transient_state();
-	reset_movie_hold_state();
+	reset_input_on_focus_loss();
 	movie_on_background(true);
 	mixer_set_app_backgrounded(true);
 	if (!gfx_android_consume_lifecycle_event(SDL_APP_WILLENTERBACKGROUND)) {
@@ -3291,23 +3387,13 @@ static void handle_window_event(SDL_Event *e, bool *did_swap, bool *returned_for
 		gfx_android_on_foreground();
 		break;
 	case SDL_WINDOWEVENT_FOCUS_LOST:
+#ifdef ALICEHUB_WINDOWS
+		switch_controls_release_touch();
+#endif
 #ifndef __ANDROID__
 		keyboard_focus = false;
 #endif
-		kbd_ctrl_down = false;
-		atomic_store(&touch_ctrl_skip, false);
-		memset(kbd_key_state, 0, sizeof(kbd_key_state));
-		memset(sdl_mouse_down, 0, sizeof(sdl_mouse_down));
-		touch_press_id = 0;
-		key_state[VK_CONTROL] = false;
-		clear_active_touch_fingers();
-		multi_touch_active = false;
-		two_finger_tap_candidate = false;
-		two_finger_scrolled = false;
-		synthetic_mouse_warped = false;
-		release_long_touch_ctrl();
-		reset_gamepad_transient_state();
-		reset_movie_hold_state();
+		reset_input_on_focus_loss();
 		mixer_set_window_focus(false);
 		break;
 	case SDL_WINDOWEVENT_SIZE_CHANGED:
@@ -3536,13 +3622,25 @@ void handle_window_events(void)
 		case SDL_WINDOWEVENT:
 			handle_window_event(&e, &did_swap, &returned_foreground);
 			break;
+		case SDL_APP_LOWMEMORY:
+			if (SDL_GL_GetCurrentContext()) {
+				PE_FlushCGCache();
+				parts_flat_evict_idle_all();
+			}
+			break;
 		case SDL_RENDER_DEVICE_RESET:
+			gfx_request_gl_reset_check();
 			on_render_device_reset(&did_swap);
 			break;
 		case SDL_RENDER_TARGETS_RESET:
+			gfx_request_gl_reset_check();
 			gfx_trace_resume("targets_reset");
 			break;
 		case SDL_APP_WILLENTERBACKGROUND:
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+			if (SDL_GL_GetCurrentContext())
+				parts_flat_evict_idle_all();
+#endif
 			on_app_will_enter_background(&returned_foreground);
 			break;
 		case SDL_APP_DIDENTERBACKGROUND:
@@ -3573,30 +3671,70 @@ void handle_events_once_per_ms(void)
 	handle_events();
 }
 
+void input_drain_stale_taps_after_wait(void)
+{
+	SDL_PumpEvents();
+	SDL_FlushEvent(SDL_FINGERDOWN);
+	SDL_FlushEvent(SDL_FINGERUP);
+	SDL_FlushEvent(SDL_FINGERMOTION);
+	SDL_FlushEvent(SDL_MOUSEBUTTONDOWN);
+	SDL_FlushEvent(SDL_MOUSEBUTTONUP);
+	clear_active_touch_fingers();
+	single_touch_down = false;
+	multi_touch_active = false;
+	two_finger_tap_candidate = false;
+	two_finger_scrolled = false;
+	nr_deferred_synthetic_mouse_events = 0;
+	synthetic_mouse_hover_observed = false;
+	synthetic_mouse_down_observed = false;
+	synthetic_mouse_up_observed = true;
+	synthetic_mouse_release_pos_observed = false;
+	synthetic_mouse_release_pos_obs_count = 0;
+	synthetic_mouse_release_queued_before_down_obs = false;
+	has_last_touch_down_pos = false;
+	static const enum sact_keycode mbtns[] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON };
+	for (size_t i = 0; i < sizeof(mbtns) / sizeof(mbtns[0]); i++) {
+		enum sact_keycode code = mbtns[i];
+		sdl_mouse_down[code] = false;
+		mouse_down_unobserved[code] = false;
+		deferred_mouse_release[code] = false;
+		if (!vpad_vk_down[code] && !pad_vk_down[code])
+			key_state[code] = false;
+	}
+}
+
+#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
+void input_reset_after_runtime_menu(void)
+{
+	kbd_ctrl_down = false;
+	memset(kbd_key_state, 0, sizeof(kbd_key_state));
+	memset(sdl_mouse_down, 0, sizeof(sdl_mouse_down));
+	clear_active_touch_fingers();
+	single_touch_down = multi_touch_active = false;
+	cancel_long_touch_click();
+	reset_inputs_on_movie_start();
+	reset_gamepad_transient_state(false);
+	pthread_mutex_lock(&gp_mutex);
+	for (size_t i = 0; i < MAX_CONTROLLERS; ++i) {
+		memset(pad_slots[i].btn_down, 0, sizeof(pad_slots[i].btn_down));
+		memset(pad_slots[i].hat_dir, 0, sizeof(pad_slots[i].hat_dir));
+		memset(pad_slots[i].axes, 0, sizeof(pad_slots[i].axes));
+	}
+	pthread_mutex_unlock(&gp_mutex);
+	joy_clear_flag();
+}
+#endif
+
 void handle_events(void)
 {
+	mixer_flush_state(false);
 	s_last_handle_events_tick = SDL_GetTicks();
 	s_has_handled_events = true;
 #if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
 	// Keep the video clock running normally; do not park the VM in a modal
 	// while a movie is using the game's input/render loop.
 	if (!movie_has_active_playback() && switch_menu4_poll()) {
-		kbd_ctrl_down = false;
-		memset(kbd_key_state, 0, sizeof(kbd_key_state));
-		memset(sdl_mouse_down, 0, sizeof(sdl_mouse_down));
-		clear_active_touch_fingers();
-		single_touch_down = multi_touch_active = false;
-		cancel_long_touch_click();
-		reset_inputs_on_movie_start();
-		reset_gamepad_transient_state();
-		pthread_mutex_lock(&gp_mutex);
-		for (size_t i = 0; i < MAX_CONTROLLERS; ++i) {
-			memset(pad_slots[i].btn_down, 0, sizeof(pad_slots[i].btn_down));
-			memset(pad_slots[i].hat_dir, 0, sizeof(pad_slots[i].hat_dir));
-			memset(pad_slots[i].axes, 0, sizeof(pad_slots[i].axes));
-		}
-		pthread_mutex_unlock(&gp_mutex);
-		joy_clear_flag();
+		input_reset_after_runtime_menu();
 		if (!switch_menu_lifecycle_pending())
 			gfx_swap();
 	}
@@ -3635,15 +3773,24 @@ void handle_events(void)
 			handle_window_event(&e, &did_swap, &returned_foreground);
 			break;
 		case SDL_APP_LOWMEMORY:
-			PE_FlushCGCache();
+			if (SDL_GL_GetCurrentContext()) {
+				PE_FlushCGCache();
+				parts_flat_evict_idle_all();
+			}
 			break;
 		case SDL_RENDER_DEVICE_RESET:
+			gfx_request_gl_reset_check();
 			on_render_device_reset(&did_swap);
 			break;
 		case SDL_RENDER_TARGETS_RESET:
+			gfx_request_gl_reset_check();
 			gfx_trace_resume("targets_reset");
 			break;
 		case SDL_APP_WILLENTERBACKGROUND:
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+			if (SDL_GL_GetCurrentContext())
+				parts_flat_evict_idle_all();
+#endif
 			on_app_will_enter_background(&returned_foreground);
 			break;
 		case SDL_APP_DIDENTERBACKGROUND:

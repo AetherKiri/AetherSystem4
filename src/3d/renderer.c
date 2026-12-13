@@ -62,6 +62,16 @@ enum draw_phase {
 	DRAW_TRANSPARENT,
 };
 
+// Sort entry for per-object ordering (reused across frames).
+struct s3de_obj_sort_key {
+	float key;
+	int idx;
+};
+
+static struct s3de_obj_sort_key *s3de_sort_keys = NULL;
+static int s3de_sort_keys_cap = 0;
+static int active_re_renderers = 0;
+
 static GLuint load_shader(const char *vertex_shader_path, const char *fragment_shader_path, enum RE_plugin_version version)
 {
 	char defines[256];
@@ -423,6 +433,7 @@ static void re_renderer_on_gl_reset(void *user)
 struct RE_renderer *RE_renderer_new(enum RE_plugin_version version)
 {
 	struct RE_renderer *r = xcalloc(1, sizeof(struct RE_renderer));
+	active_re_renderers++;
 	r->version = version;
 	init_renderer_gl_resources(r);
 	r->billboard_textures_by_no = ht_create(256);
@@ -509,6 +520,11 @@ void RE_renderer_free(struct RE_renderer *r)
 	destroy_shadow_renderer(&r->shadow);
 	destroy_outline_renderer(&r->outline);
 	free(r);
+	if (active_re_renderers > 0 && --active_re_renderers == 0) {
+		free(s3de_sort_keys);
+		s3de_sort_keys = NULL;
+		s3de_sort_keys_cap = 0;
+	}
 }
 
 void RE_calc_view_matrix(struct RE_camera *camera, vec3 up, mat4 out)
@@ -588,7 +604,6 @@ static void render_model(struct RE_instance *inst, struct RE_renderer *r, enum d
 	if (draw_shadow) {
 		glActiveTexture(GL_TEXTURE0 + SHADOW_TEXTURE_UNIT);
 		glBindTexture(GL_TEXTURE_2D, r->shadow.texture);
-		glUniform1i(r->shadow_texture, SHADOW_TEXTURE_UNIT);
 	}
 
 	for (int i = 0; i < model->nr_meshes; i++) {
@@ -641,7 +656,6 @@ static void render_model(struct RE_instance *inst, struct RE_renderer *r, enum d
 			if (material->specular_map) {
 				glActiveTexture(GL_TEXTURE0 + SPECULAR_TEXTURE_UNIT);
 				glBindTexture(GL_TEXTURE_2D, material->specular_map);
-				glUniform1i(r->specular_texture, SPECULAR_TEXTURE_UNIT);
 				use_specular_map = GL_TRUE;
 			}
 		} else {
@@ -658,7 +672,6 @@ static void render_model(struct RE_instance *inst, struct RE_renderer *r, enum d
 		int animation_index = (tex_index >= 0 && tex_index < material->nr_color_maps) ? tex_index : 0;
 		GLuint color_tex = (material->color_maps && material->nr_color_maps > 0) ? material->color_maps[animation_index] : 0;
 		glBindTexture(GL_TEXTURE_2D, color_tex);
-		glUniform1i(r->texture, COLOR_TEXTURE_UNIT);
 
 		if (draw_shadow && should_draw_shadow(mesh, material))
 			glUniform1f(r->shadow_darkness, material->shadow_darkness);
@@ -673,7 +686,6 @@ static void render_model(struct RE_instance *inst, struct RE_renderer *r, enum d
 			glUniform1i(r->diffuse_type, DIFFUSE_LIGHT_MAP);
 			glActiveTexture(GL_TEXTURE0 + LIGHT_TEXTURE_UNIT);
 			glBindTexture(GL_TEXTURE_2D, material->light_map);
-			glUniform1i(r->light_texture, LIGHT_TEXTURE_UNIT);
 		} else {
 			glUniform1i(r->diffuse_type, DIFFUSE_NORMAL);
 		}
@@ -682,7 +694,6 @@ static void render_model(struct RE_instance *inst, struct RE_renderer *r, enum d
 			glUniform1i(r->use_normal_map, GL_TRUE);
 			glActiveTexture(GL_TEXTURE0 + NORMAL_TEXTURE_UNIT);
 			glBindTexture(GL_TEXTURE_2D, material->normal_map);
-			glUniform1i(r->normal_texture, NORMAL_TEXTURE_UNIT);
 		} else {
 			glUniform1i(r->use_normal_map, GL_FALSE);
 		}
@@ -691,7 +702,6 @@ static void render_model(struct RE_instance *inst, struct RE_renderer *r, enum d
 			glUniform1i(r->alpha_mode, is_transparent ? ALPHA_MAP_BLEND : ALPHA_MAP_TEST);
 			glActiveTexture(GL_TEXTURE0 + ALPHA_TEXTURE_UNIT);
 			glBindTexture(GL_TEXTURE_2D, material->alpha_map);
-			glUniform1i(r->alpha_texture, ALPHA_TEXTURE_UNIT);
 		} else {
 			glUniform1i(r->alpha_mode, is_transparent ? ALPHA_BLEND : ALPHA_TEST);
 		}
@@ -700,7 +710,6 @@ static void render_model(struct RE_instance *inst, struct RE_renderer *r, enum d
 			glUniform1i(r->use_blend_texture, GL_TRUE);
 			glActiveTexture(GL_TEXTURE0 + BLEND_TEXTURE_UNIT);
 			glBindTexture(GL_TEXTURE_2D, material->blend_texture);
-			glUniform1i(r->blend_tex, BLEND_TEXTURE_UNIT);
 		} else {
 			glUniform1i(r->use_blend_texture, GL_FALSE);
 		}
@@ -830,7 +839,6 @@ static void render_billboard(struct RE_instance *inst, struct RE_renderer *r, ma
 	glDepthFunc(GL_LEQUAL);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, bt->texture);
-	glUniform1i(r->texture, 0);
 	GLfloat vertices[4][8];
 	for (int i = 0; i < 4; i++) {
 		glm_vec3_copy(inst->vertex_pos[i], vertices[i]);
@@ -862,7 +870,6 @@ static void render_billboard_particles(struct RE_renderer *r, struct RE_instance
 	glUniform1i(r->use_vertex_color, GL_FALSE);
 
 	glActiveTexture(GL_TEXTURE0);
-	glUniform1i(r->texture, 0);
 	glBindVertexArray(r->billboard_particle_vao);
 
 	for (int index = 0; index < pae_obj->nr_particles; index++) {
@@ -937,7 +944,6 @@ static void render_polygon_particles(struct RE_renderer *r, struct RE_instance *
 
 			glActiveTexture(GL_TEXTURE0);
 			glBindTexture(GL_TEXTURE_2D, (material->color_maps && material->nr_color_maps > 0) ? material->color_maps[0] : 0);
-			glUniform1i(r->texture, 0);
 
 			glBindVertexArray(mesh->vao);
 			glDrawArrays(GL_TRIANGLES, 0, mesh->nr_vertices);
@@ -971,7 +977,6 @@ static void render_s3de_billboard_particles(struct RE_renderer *r, struct RE_ins
 		break;
 	}
 	glActiveTexture(GL_TEXTURE0);
-	glUniform1i(r->texture, 0);
 	glBindVertexArray(r->billboard_particle_vao);
 	glDisable(GL_CULL_FACE);
 	glBindTexture(GL_TEXTURE_2D, bt->texture);
@@ -1051,7 +1056,6 @@ static void render_s3de_polygon_particles(struct RE_renderer *r, struct RE_insta
 
 			glActiveTexture(GL_TEXTURE0);
 			glBindTexture(GL_TEXTURE_2D, (material->color_maps && material->nr_color_maps > 0) ? material->color_maps[0] : 0);
-			glUniform1i(r->texture, 0);
 			glBindVertexArray(mesh->vao);
 
 			if (mesh->flags & MESH_BOTH)
@@ -1066,12 +1070,6 @@ static void render_s3de_polygon_particles(struct RE_renderer *r, struct RE_insta
 	}
 }
 
-// Sort entry for per-object ordering.
-struct s3de_obj_sort_key {
-	float key;
-	int idx;
-};
-
 static int cmp_s3de_obj(const void *lhs, const void *rhs)
 {
 	const struct s3de_obj_sort_key *l = lhs;
@@ -1082,7 +1080,7 @@ static int cmp_s3de_obj(const void *lhs, const void *rhs)
 	return (l->idx > r->idx) - (l->idx < r->idx);
 }
 
-static void render_s3de_effect(struct RE_instance *inst, struct RE_renderer *r, enum draw_phase phase)
+static void render_s3de_effect(struct RE_instance *inst, struct RE_renderer *r, mat4 view_mat, enum draw_phase phase)
 {
 	if (!inst->s3de_effect || !inst->draw || !inst->motion)
 		return;
@@ -1100,8 +1098,6 @@ static void render_s3de_effect(struct RE_instance *inst, struct RE_renderer *r, 
 	if (phase == DRAW_TRANSPARENT)
 		glDepthMask(GL_FALSE);
 
-	mat4 view_mat;
-	RE_calc_view_matrix(&inst->plugin->camera, NULL, view_mat);
 	mat3 camera_rot;
 	glm_mat4_pick3t(view_mat, camera_rot);
 
@@ -1112,7 +1108,11 @@ static void render_s3de_effect(struct RE_instance *inst, struct RE_renderer *r, 
 	float *camera_pos = inst->plugin->camera.override_active
 		? inst->plugin->camera.override_pos : inst->plugin->camera.pos;
 	float key_sign = phase == DRAW_OPAQUE ? 1.0f : -1.0f;
-	struct s3de_obj_sort_key *keys = xmalloc(s->nr_objects * sizeof(*keys));
+	if (s->nr_objects > s3de_sort_keys_cap) {
+		s3de_sort_keys_cap = s->nr_objects;
+		s3de_sort_keys = xrealloc(s3de_sort_keys, (size_t)s3de_sort_keys_cap * sizeof(*s3de_sort_keys));
+	}
+	struct s3de_obj_sort_key *keys = s3de_sort_keys;
 	for (int i = 0; i < s->nr_objects; i++) {
 		keys[i].idx = i;
 		vec3 emitter_world;
@@ -1150,7 +1150,6 @@ static void render_s3de_effect(struct RE_instance *inst, struct RE_renderer *r, 
 			break;
 		}
 	}
-	free(keys);
 
 	if (phase == DRAW_TRANSPARENT)
 		glDepthMask(GL_TRUE);
@@ -1210,7 +1209,7 @@ static void render_instance(struct RE_instance *inst, struct RE_renderer *r, mat
 		break;
 	case RE_ITYPE_PARTICLE_EFFECT:
 		if (inst->s3de_effect)
-			render_s3de_effect(inst, r, phase);
+			render_s3de_effect(inst, r, view_mat, phase);
 		else
 			render_particle_effect(inst, r, phase);
 		break;

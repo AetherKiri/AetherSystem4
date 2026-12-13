@@ -200,13 +200,9 @@ static struct inflate_stream *rea_open_entry(struct rea_entry *entry, struct rea
 
 static char *file2_resolve_path(const char *sjis_path, bool for_write)
 {
+	(void)for_write;
 	if (!config.game_dir)
 		return unix_path(sjis_path);
-	if (!for_write) {
-		char *path = gamedir_path_icase(sjis_path);
-		if (path)
-			return path;
-	}
 	return gamedir_path(sjis_path);
 }
 
