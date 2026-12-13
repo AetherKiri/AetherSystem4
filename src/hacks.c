@@ -66,6 +66,7 @@ bool game_evenicle2_rance = false;
 bool game_haharanman = false;
 bool game_okusama = false;
 bool game_okusama_ntr = false;
+bool game_okusama_healing_touch = false;
 bool game_night_remaster = false;
 bool game_oyakorankan = false;
 bool game_toushin3 = false;
@@ -1737,6 +1738,7 @@ void apply_game_specific_hacks(struct ain *ain)
 	game_haharanman = false;
 	game_okusama = false;
 	game_okusama_ntr = false;
+	game_okusama_healing_touch = false;
 	game_night_remaster = false;
 	game_oyakorankan = false;
 	game_toushin3 = false;
@@ -1795,6 +1797,9 @@ void apply_game_specific_hacks(struct ain *ain)
 		&& (ain_has_gbk_string(ain, "4fnd6e97tn9")
 			|| (ain_get_struct(ain, "CharaStatusList") >= 0
 				&& ain_get_global(ain, "g_resources") >= 0));
+	// The English release shares the original engine layout but expects a
+	// different version identifier. Translations may rename the AIN file.
+	game_okusama_healing_touch = game_okusama && ain_has_gbk_string(ain, "b544iofea");
 	game_okusama_ntr = game_okusama && (
 		ain_get_function(ain, "\xa3\xc5\xa3\xd6\xa3\xaf\xa3\xce\xa3\xd4\xa3\xd2\xa3\xaf\xcd\xd1\xb4\xa6\xa3\xaf\xa3\xb1") >= 0
 		|| ain_get_function(ain, "\x82\x64\x82\x75\x81\x5e\x82\x6d\x82\x73\x82\x71\x81\x5e\x92\x45\x8f\x88\x81\x5e\x82\x50") >= 0

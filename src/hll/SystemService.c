@@ -95,6 +95,8 @@ static const char *game_version_text(void)
 		return "8938gohds983ogh1223fg086qirkcvn36";
 	if (game_haharanman)
 		return "bmjr78365hd5ghd2337fh2jf";
+	if (game_okusama_healing_touch)
+		return "fea6gb546arj74io6usdfh6104";
 	if (game_okusama)
 		return "0000004fn0000d6e000097tn9000";
 	if (game_night_remaster)
