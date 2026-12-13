@@ -219,22 +219,9 @@ static struct cg *dcf_get_base_cg(const char *name, struct archive *ar)
 		WARNING("DCF base CG recursion depth exceeded (%d)", dcf_depth);
 		return NULL;
 	}
-	struct string *tmp = (ar && ar->conv ? ar->conv : make_string)(name, strlen(name));
 	dcf_depth++;
-	struct cg *cg = NULL;
-	if (cg_has_base_loader_by_name()) {
-		cg = cg_load_base_by_name(ar, tmp->text);
-	} else if (ar) {
-		char *basename = archive_basename(tmp->text);
-		struct archive_data *data = archive_get_by_basename(ar, basename);
-		free(basename);
-		if (data) {
-			cg = cg_load_data(data);
-			archive_free_data(data);
-		}
-	}
+	struct cg *cg = cg_load_base_by_name_bytes(ar, name, strlen(name));
 	dcf_depth--;
-	free_string(tmp);
 	return cg;
 }
 

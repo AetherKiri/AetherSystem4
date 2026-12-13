@@ -85,6 +85,7 @@ void cg_set_base_loader_by_id(cg_base_loader_by_id_fn fn);
 bool cg_has_base_loader_by_name(void);
 bool cg_has_base_loader_by_id(void);
 struct cg *cg_load_base_by_name(struct archive *src_ar, const char *name);
+struct cg *cg_load_base_by_name_bytes(struct archive *ar, const char *name, size_t len);
 struct cg *cg_load_base_by_id(struct archive *src_ar, int id);
 
 enum cg_type cg_check_format(uint8_t *data);

@@ -1813,6 +1813,39 @@ char *save_transcode_cstr_strict(const char *s, size_t n, bool sg, bool dg, size
 
 #include "asset_manager.c"
 
+#include <webp/encode.h>
+#include "system4/webp.h"
+
+// A named OVER extends the payload but the RIFF size still budgets just
+// four bytes for the reference. Some releases append a second chunk.
+static void check_webp_over(struct afa_archive *ar, bool named, bool tail, bool truncate) {
+    uint8_t pixels[32 * 16 * 4] = {0};
+    memcpy(pixels, "\xff\x00\xff\xff\x11\x22\x33\xff", 8);
+    uint8_t *encoded;
+    size_t n = WebPEncodeLosslessRGBA(pixels, 32, 16, 32 * 4, &encoded);
+    assert(n && !(n & 1) && n < 65000);
+    const char *key = named ? "base_img.qnt" : "\x01\0\0\0";
+    size_t len = named ? strlen(key) : 4;
+    size_t size = n + 8 + len + (tail ? 12 : 0);
+    uint8_t *buf = calloc(1, size);
+    memcpy(buf, encoded, n);
+    WebPFree(encoded);
+    unsigned riff_size = n + 4 + (tail ? 12 : 0);
+    buf[4] = riff_size & 255;
+    buf[5] = riff_size >> 8;
+    memcpy(buf+n, "OVER", 4);
+    buf[n+4] = len + (truncate ? 1 : 0);
+    memcpy(buf+n+8, key, len);
+    if (tail) memcpy(buf+n+8+len, "META\x04", 5);
+    struct cg cg = {0};
+    webp_extract(buf, size, &cg, &ar->ar);
+    assert(cg.pixels);
+    assert(!memcmp(cg.pixels, truncate ? "\xff\x00\xff\xff" : "\x0a\xc8\x1e\xff", 4));
+    assert(!memcmp((uint8_t *)cg.pixels + 4, "\x11\x22\x33\xff", 4));
+    WebPFree(cg.pixels);
+    free(buf);
+}
+
 static void check_dcf_composite(struct afa_archive *extra_ar,
         uint8_t exp_left_r, uint8_t exp_left_g, uint8_t exp_left_b,
         uint8_t exp_right_r, uint8_t exp_right_g, uint8_t exp_right_b) {
@@ -1840,6 +1873,11 @@ int main(int argc, char **argv) {
     int err = 0;
     struct afa_archive *extra_ar = afa_open(extra_afa_path, MMAP_IF_64BIT, &err);
     assert(extra_ar != NULL);
+
+    check_webp_over(extra_ar, false, false, false);
+    check_webp_over(extra_ar, true, false, false);
+    check_webp_over(extra_ar, true, true, false);
+    check_webp_over(extra_ar, true, false, true);
 
     // 1. ALD-backed ASSET_CG with NO overlay: asset_manager_init installs asset_cg_load_base_by_name,
     //    cg_has_base_loader_by_name() is true, yet DCF base CG MUST still fall back to extra_ar!
