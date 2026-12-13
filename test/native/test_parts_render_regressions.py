@@ -1428,7 +1428,10 @@ int main(void) {
 
     def test_save_flags_have_version_gate(self):
         save = (ROOT / 'src/parts/save.c').read_text()
-        self.assertIn('#define CURRENT_SAVE_VERSION 38', save)
+        self.assertIn('#define CURRENT_SAVE_VERSION 39', save)
+        self.assertIn('text->use_float_coordinates = version >= 39 && iarray_read(r);', save)
+        self.assertIn('text->x_offset = version >= 39 ? iarray_read_float(r) : 0;', save)
+        self.assertIn('m->disable_wrapping = version >= 39 && iarray_read(r);', save)
         for axis in ('lr', 'tb'):
             self.assertIn(f'iarray_write(w, parts->reverse_{axis});', save)
             self.assertIn(f'parts->reverse_{axis} = version >= 32 ? !!iarray_read(r) : false;', save)

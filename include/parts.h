@@ -408,6 +408,11 @@ bool PE_SetPartsFontBoldWeight(int parts_no, float bold_weight, int state);
 bool PE_SetPartsFontEdgeColor(int parts_no, int r, int g, int b, int state);
 bool PE_SetPartsFontEdgeWeight(int parts_no, float edge_weight, int state);
 bool PE_SetTextCharSpace(int parts_no, int char_space, int state);
+void PE_SetTextCharSpaceFloat(int parts_no, float char_space, int state);
+void PE_SetTextScaleX(int parts_no, float scale, int state);
+void PE_SetTextSpaceScaleX(int parts_no, float scale, int state);
+void PE_SetTextXOffset(int parts_no, float offset, int state);
+void PE_SetTextUseFloatCoordinates(int parts_no, bool enable, int state);
 bool PE_SetTextLineSpace(int parts_no, int line_space, int state);
 
 // flash.c

@@ -130,6 +130,7 @@ int xsystem4_host_run(const struct xsystem4_host *host, const char *game,
 			sys4_set_text_gbk(!strcasecmp(encoding, "GBK"));
 		free(config.save_dir);
 		config.save_dir = xstrdup(save_directory);
+		bool host_default_font = !config.font_paths[0];
 		if (font && *font) {
 			for (int i = 0; i < 2; i++) {
 				if (!config.font_paths[i]) config.font_paths[i] = xstrdup(font);
@@ -143,6 +144,11 @@ int xsystem4_host_run(const struct xsystem4_host *host, const char *game,
 		ain = open_game_ain(path, &error);
 		free(path);
 		if (!ain) ERROR("%s", ain_strerror(error));
+		// A script measuring individual letters needs the proportional glyphs
+		// from its own FNL. The host default is a fallback, not a font override.
+		int chipmunk = ain_get_library(ain, "ChipmunkSpriteEngine");
+		config.prefer_fnl_metrics = host_default_font && chipmunk >= 0
+			&& ain_get_library_function(ain, chipmunk, "SP_GetTextWidthFloat") >= 0;
 		mkdir_p(config.save_dir);
 		savedir_begin_memory_session();
 		configure_game_text(ain);

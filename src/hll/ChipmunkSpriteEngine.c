@@ -251,6 +251,11 @@ static bool ChipmunkSpriteEngine_SP_RenderView(int sp_no)
 
 //static bool ChipmunkSpriteEngine_SP_GetFontDescent(int *descent);
 
+static float ChipmunkSpriteEngine_SP_GetTextWidthFloat(struct string **text)
+{
+	return text && *text && (*text)->size ? gfx_size_text(&text_sprite_ts, (*text)->text) : 0.0f;
+}
+
 static bool ChipmunkSpriteEngine_SP_GetFontWidth(struct string *text, int *width)
 {
 	if (!text || !text->size) {
@@ -365,6 +370,7 @@ HLL_LIBRARY(ChipmunkSpriteEngine,
 	    HLL_EXPORT(SP_SetTextSpriteEdgeColor, StoatSpriteEngine_SP_SetTextSpriteEdgeColor),
 	    HLL_TODO_EXPORT(SP_GetFontDescent, ChipmunkSpriteEngine_SP_GetFontDescent),
 	    HLL_EXPORT(SP_GetFontWidth, ChipmunkSpriteEngine_SP_GetFontWidth),
+	    HLL_EXPORT(SP_GetTextWidthFloat, ChipmunkSpriteEngine_SP_GetTextWidthFloat),
 	    HLL_EXPORT(SP_SetDashTextSprite, StoatSpriteEngine_SP_SetDashTextSprite),
 	    HLL_TODO_EXPORT(SP_SetAlphaClipperSpriteNumber, ChipmunkSpriteEngine_SP_SetAlphaClipperSpriteNumber),
 	    HLL_TODO_EXPORT(SP_GetAlphaClipperSpriteNumber, ChipmunkSpriteEngine_SP_GetAlphaClipperSpriteNumber),

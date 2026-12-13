@@ -102,6 +102,8 @@ class FontAndDrawScissorTests(unittest.TestCase):
 
 #define MAX_FNL_FONTS 32
 struct config config;
+#define FONT_GOTHIC 0
+static bool user_font_loaded[2];
 bool game_night_remaster = false;
 bool game_evenicle2 = false;
 bool game_evenicle2_rance = false;

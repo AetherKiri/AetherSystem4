@@ -95,7 +95,7 @@ struct parts_text_char {
 	Texture t;
 	Texture t_edge;
 	char ch[4];
-	int advance;
+	float advance;
 	int cache_idx;
 	Point off;
 	Point pad;
@@ -167,6 +167,8 @@ struct parts_text {
 	bool enable_tag;
 	bool fixed;
 	bool count_return;
+	bool use_float_coordinates;
+	float x_offset;
 };
 
 struct parts_animation {
@@ -598,6 +600,7 @@ struct parts_scrollbar {
 
 struct parts_message_window {
 	bool active, fixed, key_show;
+	bool disable_wrapping;
 	bool use_read_color;
 	SDL_Color read_color;
 	int inactive_color[3], text_origin, text_speed, flat_wait_frame;

@@ -32,6 +32,8 @@ void PE_SetMessageWindowText(int no, struct string *text, int message,
 struct string *PE_GetMessageWindowText(int no);
 void PE_FixMessageWindowText(int no);
 bool PE_IsFixedMessageWindowText(int no);
+void PE_SetEnableMessageWindowTextWrapping(int no, bool enable);
+bool PE_IsEnableMessageWindowTextWrapping(int no);
 void PE_SetMessageWindowTextArea(int no, int x, int y, int width, int height);
 void PE_GetMessageWindowTextArea(int no, int *x, int *y, int *width, int *height);
 void PE_SetMessageWindowTextOriginPosMode(int no, int mode);

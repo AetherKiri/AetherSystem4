@@ -498,7 +498,7 @@ static void parts_render_text(struct parts *parts, struct parts_text *t,
 	}
 
 	for (int pass = any_edge ? 0 : 1; pass < 2; pass++) {
-		int x = t->common.origin_offset.x;
+		float x = t->common.origin_offset.x + t->x_offset;
 		int y = t->common.origin_offset.y;
 		for (unsigned i = 0; i < t->nr_lines; i++) {
 			struct parts_text_line *line = &t->lines[i];
@@ -514,7 +514,7 @@ static void parts_render_text(struct parts *parts, struct parts_text *t,
 					double time = message->elapsed - ch->fade_start;
 					alpha *= time < 0 ? 0 : ch->fade_time > 0 ? min(1., time / ch->fade_time) : 1.;
 				}
-				int draw_x = x - ch->pad.x;
+				float draw_x = x - ch->pad.x;
 				int draw_y = y - ch->pad.y;
 				Rectangle r = { 0, 0, tex->w, tex->h };
 				if (message) {
@@ -554,7 +554,7 @@ static void parts_render_text(struct parts *parts, struct parts_text *t,
 				}
 				x += ch->advance;
 			}
-			x = t->common.origin_offset.x;
+			x = t->common.origin_offset.x + t->x_offset;
 			y += line->height + line->line_space;
 		}
 	}

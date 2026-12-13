@@ -31,7 +31,7 @@
 #include "sprite.h"
 #include "../hll/iarray.h"
 
-#define CURRENT_SAVE_VERSION 38
+#define CURRENT_SAVE_VERSION 39
 #define MIN_SINGLE_PART_SAVE_VERSION 32
 
 static struct parts_context *back_scene;
@@ -97,6 +97,8 @@ static void save_parts_text(struct iarray_writer *w, struct parts_text *text)
 {
 	iarray_write(w, text->line_space);
 	iarray_write_text_style(w, &text->ts);
+	iarray_write(w, text->use_float_coordinates);
+	iarray_write_float(w, text->x_offset);
 	iarray_write(w, text->nr_lines);
 	for (unsigned i = 0; i < text->nr_lines; i++) {
 		struct string *s = parts_text_line_get(&text->lines[i]);
@@ -106,12 +108,14 @@ static void save_parts_text(struct iarray_writer *w, struct parts_text *text)
 }
 
 static void load_parts_text(struct iarray_reader *r, struct parts *parts,
-		struct parts_text *text)
+		struct parts_text *text, int version)
 {
 	// FIXME: this won't accurately restore the text state if the text style
 	//        varies per-character
 	text->line_space = iarray_read(r);
 	iarray_read_text_style(r, &text->ts);
+	text->use_float_coordinates = version >= 39 && iarray_read(r);
+	text->x_offset = version >= 39 ? iarray_read_float(r) : 0;
 
 	text->nr_lines = 0;
 	text->lines = NULL;
@@ -1142,7 +1146,7 @@ static void load_parts_state(struct iarray_reader *r, struct parts *parts,
 		load_parts_cg(r, parts, &state->cg);
 		break;
 	case PARTS_TEXT:
-		load_parts_text(r, parts, &state->text);
+		load_parts_text(r, parts, &state->text, version);
 		break;
 	case PARTS_ANIMATION:
 		load_parts_animation(r, parts, &state->anim);
@@ -1308,6 +1312,7 @@ static void save_message_window(struct iarray_writer *w, struct parts *parts, st
 	iarray_write_text_style(w, &m->label.text.ruby_ts);
 	iarray_write(w, m->label.text.ruby_char_space);
 	iarray_write(w, m->ruby_line_space);
+	iarray_write(w, m->disable_wrapping);
 	save_parts_state(w, parts, &m->key_wait);
 }
 
@@ -1353,6 +1358,7 @@ static void load_message_window(struct iarray_reader *r, struct parts *parts, in
 		m->label.text.ruby_char_space = iarray_read(r);
 		m->ruby_line_space = iarray_read(r);
 	}
+	m->disable_wrapping = version >= 39 && iarray_read(r);
 	parts_message_window_rebuild_text(parts);
 	load_parts_state(r, parts, &m->key_wait, version, fonts);
 	// Sys43 resumes a loaded message fully visible, without its wait marker.

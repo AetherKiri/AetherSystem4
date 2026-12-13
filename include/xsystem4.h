@@ -60,6 +60,7 @@ struct config {
 	char *ex_path;
 	char *fnl_path;
 	char *font_paths[2];
+	bool prefer_fnl_metrics;
 
 	bool joypad;
 	bool echo;

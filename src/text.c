@@ -306,7 +306,7 @@ static bool fnl_uses_ttf_substitute(void)
 		return true;
 #endif
 	return sys4_text_is_gbk || sys4_has_mai_word_table() || !config.fnl_path
-		|| user_font_loaded[FONT_GOTHIC];
+		|| (user_font_loaded[FONT_GOTHIC] && !config.prefer_fnl_metrics);
 }
 
 static void set_fnl_substitute_scales(const float *scales, unsigned count)
