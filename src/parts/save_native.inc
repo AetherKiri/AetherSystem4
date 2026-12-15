@@ -2079,15 +2079,26 @@ static bool npe_parse_scene_pass(const uint8_t *raw, size_t raw_len, int version
 		ok = npe_skip_message_queue(&r);
 
 	/* CActivityDataList */
+	struct string **act_names = NULL;
+	int32_t nr_act_names = 0;
 	if (ok) {
 		int32_t act_cnt = npe_read_i32(&r);
 		if (r.error || act_cnt < 0 || act_cnt > NATIVE_PE_MAX_COUNT) {
 			ok = false;
 		} else {
+			if (apply && !parts_current->background && act_cnt > 0)
+				act_names = xcalloc((size_t)act_cnt, sizeof(*act_names));
 			for (int32_t i = 0; i < act_cnt; i++) {
 				struct string *aname = npe_read_cstr(&r);
-				free_string(aname);
-				if (r.error) { ok = false; break; }
+				if (r.error) {
+					free_string(aname);
+					ok = false;
+					break;
+				}
+				if (act_names)
+					act_names[nr_act_names++] = aname;
+				else
+					free_string(aname);
 			}
 		}
 	}
@@ -2167,11 +2178,20 @@ static bool npe_parse_scene_pass(const uint8_t *raw, size_t raw_len, int version
 			parts_motion_restore_state(is_motion, motion_time, motion_end_time);
 			npe_restore_sound_motions(&m_sound, version >= 3, is_motion, motion_time);
 			parts_activities_reconcile_legacy();
+			for (int32_t i = 0; i < nr_act_names; i++) {
+				if (act_names[i] && act_names[i]->size > 0)
+					parts_activity_recover_legacy_named(act_names[i]);
+			}
 			parts_input_load_legacy_state();
 		}
 		parts_engine_clean();
 	}
 
+	if (act_names) {
+		for (int32_t i = 0; i < nr_act_names; i++)
+			free_string(act_names[i]);
+		free(act_names);
+	}
 	npe_motion_vec_free(&m_sound);
 	if (child_lists) {
 		for (int i = 0; i < nr_child_lists; i++)
@@ -3498,7 +3518,7 @@ bool PE_LoadPartsNative(int parts_no, struct page **buffer)
 		return false;
 	}
 
-	parts_release(parts_no);
+	parts_release_keep_activity(parts_no);
 	struct native_pe_reader r = {
 		.data = raw, .size = raw_len, .pos = matched_ver == 0 ? 0 : 4,
 		.version = matched_ver, .movie_legacy_21b = matched_movie_21b, .error = false
@@ -4677,9 +4697,10 @@ static bool save_native_parts_scene(struct page **buffer, bool save_hidden, bool
 	enum npe_write_profile prof = npe_detect_write_profile();
 	if (prof == NPE_WRITE_NONE)
 		return false;
-	/* Native foreground scenes do not store global PE_SetEnableInput(false);
-	 * fall back to XPE so disabled global input round-trips losslessly. */
-	if (!backscene && !parts_current->background && !PE_IsEnableInput())
+	/* Native foreground scenes do not store global PE_SetEnableInput(false)
+	 * or PACT activity ownership (CActivityDataList is written empty);
+	 * fall back to XPE so they round-trip losslessly. */
+	if (!backscene && !parts_current->background && (!PE_IsEnableInput() || parts_has_activities()))
 		return false;
 
 	struct native_pe_writer w;

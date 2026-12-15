@@ -223,6 +223,9 @@ float PE_parts_get_absolute_y(int parts_no);
 int PE_parts_get_absolute_z(int parts_no);
 void PE_parts_set_lock_input_state(int parts_no, bool lock);
 void parts_configure_switch_memory_budgets(bool applet_mode);
+#ifdef ALICEHUB_IOS
+void parts_evict_idle_caches(void);
+#endif
 
 // construction.c
 bool PE_AddCreateToPartsConstructionProcess(int parts_no, int w, int h, int state);
@@ -318,6 +321,7 @@ void PE_EndInput(void);
 int PE_GetClickPartsNumber(void);
 bool PE_IsCursorIn(int parts_no, int mouse_x, int mouse_y, int state);
 void PE_FlushCGCache(void);
+void parts_flat_evict_idle_all(void);
 
 // message.c
 void PE_ReleaseMessage(void);
@@ -404,6 +408,11 @@ bool PE_SetPartsFontBoldWeight(int parts_no, float bold_weight, int state);
 bool PE_SetPartsFontEdgeColor(int parts_no, int r, int g, int b, int state);
 bool PE_SetPartsFontEdgeWeight(int parts_no, float edge_weight, int state);
 bool PE_SetTextCharSpace(int parts_no, int char_space, int state);
+void PE_SetTextCharSpaceFloat(int parts_no, float char_space, int state);
+void PE_SetTextScaleX(int parts_no, float scale, int state);
+void PE_SetTextSpaceScaleX(int parts_no, float scale, int state);
+void PE_SetTextXOffset(int parts_no, float offset, int state);
+void PE_SetTextUseFloatCoordinates(int parts_no, bool enable, int state);
 bool PE_SetTextLineSpace(int parts_no, int line_space, int state);
 
 // flash.c

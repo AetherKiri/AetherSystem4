@@ -26,16 +26,21 @@
 #include "system4.h"
 #include "system4/file.h"
 #include "system4/instructions.h"
+#include "system4/little_endian.h"
 #include "system4/savefile.h"
 #include "system4/string.h"
 #include "system4/utfsjis.h"
 
 #include "modifier.h"
+#ifdef ALICEHUB_IOS
+#include "parts.h"
+#endif
 #include "savedata.h"
 #include "vm.h"
 #include "vm/heap.h"
 #include "vm/page.h"
 #include "xsystem4.h"
+#include "rsm_heap_repair.inc"
 
 struct interned_ain_type {
 	enum ain_data_type leaf_data;
@@ -926,18 +931,15 @@ static void *heap_item_to_rsave(int i)
 	}
 	struct page *page = heap[i].page;
 	if (!page) {
-		// Empty array.
+		// Empty array or empty delegate; rsm_repair_empty_arrays_and_delegates()
+		// fills data_type/struct_type and re-tags empty delegates for RSM < v14.
 		struct rsave_heap_array *o = xcalloc(1, sizeof(struct rsave_heap_array));
 		o->tag = RSAVE_ARRAY;
 		o->ref = heap[i].ref;
 		o->seq = heap[i].seq;
 		o->rank_minus_1 = -1;
-
-		// FIXME: System40.exe populates them but we don't have the type
-		// information of the array here.
 		o->data_type = 0;
 		o->struct_type.name = xstrdup("");
-
 		o->root_rank = -1;
 		o->is_not_empty = 0;
 		o->nr_slots = 0;
@@ -982,15 +984,25 @@ static void save_call_stack_to_rsave(struct rsave *rs)
 	for (int i = 0; i < call_stack_ptr; i++) {
 		struct function_call *call = &call_stack[i];
 		struct ain_function *func = &ain->functions[call->fno];
-		if (call->struct_page >= 0 || (call->has_struct_page && func->struct_type >= 0)) {
+		/* Native Windows Sys42/Sys43 VM (< v14) crashes with "構造体ページ【-1】の取得に失敗しました"
+		 * if any RSAVE_METHOD_CALL frame pushes a negative struct_ptr onto struct_page_stack.
+		 * For RSM v14+, preserve genuine null-this method/lambda barriers as RSAVE_METHOD_CALL(-1). */
+		if (call->struct_page >= 0) {
 			rs->call_frames[i + 1].type = RSAVE_METHOD_CALL;
-		} else if (!strcmp(func->name, "main")) {
+			rs->call_frames[i + 1].struct_ptr = call->struct_page;
+		} else if (func->name && !strcmp(func->name, "main")) {
 			rs->call_frames[i + 1].type = RSAVE_ENTRY_POINT;
+			rs->call_frames[i + 1].struct_ptr = -1;
+		} else if (rs->version >= 14 && call->has_struct_page
+				&& (func->struct_type >= 0 || func->is_lambda
+					|| (ain->alloc >= 0 && call->fno == ain->alloc))) {
+			rs->call_frames[i + 1].type = RSAVE_METHOD_CALL;
+			rs->call_frames[i + 1].struct_ptr = -1;
 		} else {
 			rs->call_frames[i + 1].type = RSAVE_FUNCTION_CALL;
+			rs->call_frames[i + 1].struct_ptr = -1;
 		}
 		rs->call_frames[i + 1].local_ptr = call->page_slot;
-		rs->call_frames[i + 1].struct_ptr = call->struct_page;
 		if (i > 0 && prev_func) {
 			rs->return_records[i].return_addr = call->return_address;
 			rs->return_records[i].local_addr = call->return_address - prev_func->address;
@@ -1064,12 +1076,18 @@ static struct rsave *vm_image_to_rsave(const char *key)
 	save_heap_to_rsave(save);
 	save_call_stack_to_rsave(save);
 	save_stack_to_rsave(save);
-	save_func_names_to_rsave(save);
+	if (save->version < 14) {
+		save_func_names_to_rsave(save);
+		rsm_repair_empty_arrays_and_delegates(save, ain, false);
+	}
 	return save;
 }
 
 static int save_rsave_image(const char *key, const char *path)
 {
+#ifdef ALICEHUB_IOS
+	parts_evict_idle_caches();
+#endif
 	struct rsave *save = vm_image_to_rsave(key);
 	if (!save)
 		return 0;
@@ -1085,8 +1103,7 @@ static int save_rsave_image(const char *key, const char *path)
 
 	bool encrypt = !AIN_VERSION_GTE(ain, 6, 0);
 	int compression_level = 1;
-	enum savefile_error error = rsave_write(save, fp, encrypt, compression_level);
-	rsave_free(save);
+	enum savefile_error error = rsave_write_and_free(save, fp, encrypt, compression_level);
 	if (error != SAVEFILE_SUCCESS) {
 		WARNING("Failed to write save file: %s", savefile_strerror(error));
 		atomic_save_abort(fp, tmp_path);
@@ -1459,7 +1476,7 @@ static bool load_rsave_frame(int slot, struct rsave_heap_frame *f, int32_t versi
 	return nr_vars > f->nr_slots;
 }
 
-static void load_rsave_string(int slot, struct rsave_heap_string *s, int32_t version, bool src_is_gbk)
+static void load_rsave_string(int slot, struct rsave_heap_string *s, int32_t version, bool src_is_gbk, bool src_is_utf8)
 {
 	if (s->ref <= 0 || s->len < 0)
 		invalid_save_data("Invalid string metadata in VM image");
@@ -1467,7 +1484,11 @@ static void load_rsave_string(int slot, struct rsave_heap_string *s, int32_t ver
 	heap[slot].ref = s->ref;
 	heap[slot].seq = version == 14 ? slot + 1 : s->seq;
 	heap[slot].type = VM_STRING;
-	heap[slot].s = save_decode_vm_string(s->text, s->len > 0 ? (size_t)(s->len - 1) : 0, src_is_gbk);
+	size_t text_len = s->len > 0 ? (size_t)(s->len - 1) : 0;
+	if (src_is_utf8 && text_len > 0 && save_is_strict_utf8(s->text, text_len))
+		heap[slot].s = save_decode_utf8_vm_string(s->text, text_len);
+	else
+		heap[slot].s = save_decode_vm_string(s->text, text_len, src_is_gbk);
 }
 
 static void load_rsave_array(int slot, struct rsave_heap_array *a, int32_t version)
@@ -1659,10 +1680,13 @@ static void load_rsave_delegate(int slot, struct rsave_heap_delegate *d, struct 
 	heap_set_page(slot, page);
 }
 
-static bool rsave_detect_is_gbk(const struct rsave *save, const char *expected_key)
+static bool rsave_detect_encoding(const struct rsave *save, const char *expected_key, bool *src_is_utf8_out)
 {
+	if (src_is_utf8_out)
+		*src_is_utf8_out = false;
 	int native_votes = 0;
 	int opp_votes = 0;
+	int utf8_votes = 0;
 	if (expected_key && save && save->key) {
 		bool ascii = true;
 		for (const unsigned char *p = (const unsigned char *)save->key; *p; p++) {
@@ -1674,13 +1698,19 @@ static bool rsave_detect_is_gbk(const struct rsave *save, const char *expected_k
 		if (!ascii) {
 			if (!strcmp(expected_key, save->key))
 				native_votes += 40;
-			else if (save_names_equal(expected_key, save->key))
-				opp_votes += 40;
+			else if (save_names_equal(expected_key, save->key)) {
+				if (save_is_strict_utf8(save->key, strlen(save->key)))
+					utf8_votes += 40;
+				else
+					opp_votes += 40;
+			}
 		}
 	}
 
 	int checked_syms = 0;
 	int checked_strs = 0;
+	int utf8_str_ok = 0;
+	int utf8_str_fail = 0;
 	int bias = 0;
 	for (int slot = 0; save && slot < save->nr_heap_objs; slot++) {
 		enum rsave_heap_tag *tag = save->heap[slot];
@@ -1700,8 +1730,12 @@ static bool rsave_detect_is_gbk(const struct rsave *save, const char *expected_k
 					checked_syms++;
 					if (ain_get_struct(ain, (char *)name) >= 0)
 						native_votes += 5;
-					else if (resolve_struct_symbol((struct rsave_symbol *)&s->struct_type) >= 0)
-						opp_votes += 5;
+					else if (resolve_struct_symbol((struct rsave_symbol *)&s->struct_type) >= 0) {
+						if (save_is_strict_utf8(name, strlen(name)))
+							utf8_votes += 5;
+						else
+							opp_votes += 5;
+					}
 				}
 			}
 		} else if (*tag == RSAVE_LOCALS && checked_syms < 64) {
@@ -1716,13 +1750,28 @@ static bool rsave_detect_is_gbk(const struct rsave *save, const char *expected_k
 					checked_syms++;
 					if (ain_get_function(ain, (char *)name) >= 0)
 						native_votes += 5;
-					else if (resolve_rsave_function_ex(name, f->func.id, 0, false, f->nr_slots, false) >= 0)
-						opp_votes += 5;
+					else if (resolve_rsave_function_ex(name, f->func.id, 0, false, f->nr_slots, false) >= 0) {
+						if (save_is_strict_utf8(name, strlen(name)))
+							utf8_votes += 5;
+						else
+							opp_votes += 5;
+					}
 				}
 			}
 		} else if (*tag == RSAVE_STRING && checked_strs < 64) {
 			const struct rsave_heap_string *s = save->heap[slot];
 			if (s->len > 1) {
+				size_t slen = (size_t)(s->len - 1);
+				bool has_non_ascii = false;
+				for (size_t i = 0; i < slen; i++) {
+					if ((unsigned char)s->text[i] >= 0x80) { has_non_ascii = true; break; }
+				}
+				if (has_non_ascii) {
+					if (save_text_looks_like_utf8_cjk(s->text, slen))
+						utf8_str_ok++;
+					else
+						utf8_str_fail++;
+				}
 				int b = save_text_gbk_bias(s->text);
 				if (b) {
 					bias += b;
@@ -1733,6 +1782,17 @@ static bool rsave_detect_is_gbk(const struct rsave *save, const char *expected_k
 	}
 	for (int i = 0; save && i < save->nr_comments && checked_strs < 64; i++) {
 		if (save->comments[i] && save->comments[i][0]) {
+			size_t clen = strlen(save->comments[i]);
+			bool has_non_ascii = false;
+			for (size_t j = 0; j < clen; j++) {
+				if ((unsigned char)save->comments[i][j] >= 0x80) { has_non_ascii = true; break; }
+			}
+			if (has_non_ascii) {
+				if (save_text_looks_like_utf8_cjk(save->comments[i], clen))
+					utf8_str_ok++;
+				else
+					utf8_str_fail++;
+			}
 			int b = save_text_gbk_bias(save->comments[i]);
 			if (b) {
 				bias += b;
@@ -1741,6 +1801,16 @@ static bool rsave_detect_is_gbk(const struct rsave *save, const char *expected_k
 		}
 	}
 
+	if (utf8_votes > native_votes && utf8_votes >= opp_votes) {
+		if (src_is_utf8_out)
+			*src_is_utf8_out = true;
+		return sys4_text_is_gbk;
+	}
+	if (native_votes == 0 && opp_votes == 0 && utf8_str_ok > 0 && utf8_str_fail == 0) {
+		if (src_is_utf8_out)
+			*src_is_utf8_out = true;
+		return sys4_text_is_gbk;
+	}
 	if (opp_votes > native_votes)
 		return !sys4_text_is_gbk;
 	if (native_votes > opp_votes)
@@ -1757,7 +1827,8 @@ static void load_rsave_heap(struct rsave *save, const char *expected_key)
 	delete_heap();
 	bool need_pad_init = false;
 	bool id_aligned = rsave_check_id_alignment(save);
-	bool src_is_gbk = rsave_detect_is_gbk(save, expected_key);
+	bool src_is_utf8 = false;
+	bool src_is_gbk = rsave_detect_encoding(save, expected_key, &src_is_utf8);
 
 	for (int slot = 0; slot < save->nr_heap_objs; slot++) {
 		enum rsave_heap_tag *tag = save->heap[slot];
@@ -1766,7 +1837,7 @@ static void load_rsave_heap(struct rsave *save, const char *expected_key)
 		switch (*tag) {
 		case RSAVE_GLOBALS:
 		case RSAVE_LOCALS:   need_pad_init |= load_rsave_frame(slot, save->heap[slot], save->version, id_aligned);  break;
-		case RSAVE_STRING:   load_rsave_string(slot, save->heap[slot], save->version, src_is_gbk); break;
+		case RSAVE_STRING:   load_rsave_string(slot, save->heap[slot], save->version, src_is_gbk, src_is_utf8); break;
 		case RSAVE_ARRAY:    load_rsave_array(slot, save->heap[slot], save->version);  break;
 		case RSAVE_STRUCT:   need_pad_init |= load_rsave_struct(slot, save->heap[slot], save->version, id_aligned); break;
 		case RSAVE_DELEGATE: load_rsave_delegate(slot, save->heap[slot], save);        break;
@@ -1853,6 +1924,47 @@ static void load_json_call_stack(cJSON *json)
 	}
 }
 
+/* Inspect the caller's bytecode call site ending at return_address for AIN < v11:
+ *  -1: CALLFUNC (explicitly inherits caller's `this`)
+ *   1: CALLMETHOD / THISCALLMETHOD_NOPARAM / SH_STRUCTREF*_CALLMETHOD_NO_PARAM (explicit receiver)
+ *   0: unknown / other call site
+ */
+static int inspect_rsave_call_site(int32_t caller_fno, int32_t return_address, int32_t callee_fno)
+{
+	if (!ain || !ain->code || ain->version >= 11)
+		return 0;
+	if (caller_fno < 0 || caller_fno >= ain->nr_functions)
+		return 0;
+	if (return_address <= 0 || (size_t)return_address > ain->code_size)
+		return 0;
+	size_t caller_addr = ain->functions[caller_fno].address;
+	size_t ret = (size_t)return_address;
+	if (ret <= caller_addr)
+		return 0;
+
+	if (ret >= caller_addr + 6) {
+		int16_t op6 = get_opcode(ret - 6);
+		int32_t arg = LittleEndian_getDW(ain->code, ret - 4);
+		if (arg == callee_fno) {
+			if (op6 == CALLFUNC)
+				return -1;
+			if (op6 == CALLMETHOD || op6 == THISCALLMETHOD_NOPARAM)
+				return 1;
+		}
+	}
+	if (ret >= caller_addr + 10) {
+		if (get_opcode(ret - 10) == SH_STRUCTREF_CALLMETHOD_NO_PARAM
+				&& LittleEndian_getDW(ain->code, ret - 4) == callee_fno)
+			return 1;
+	}
+	if (ret >= caller_addr + 14) {
+		if (get_opcode(ret - 14) == SH_STRUCTREF2_CALLMETHOD_NO_PARAM
+				&& LittleEndian_getDW(ain->code, ret - 4) == callee_fno)
+			return 1;
+	}
+	return 0;
+}
+
 static void load_rsave_call_stack(struct rsave *save)
 {
 	call_stack_ptr = 0;
@@ -1891,9 +2003,28 @@ static void load_rsave_call_stack(struct rsave *save)
 				VM_ERROR("Failed to load VM image: function '%s' not found", display_sjis0(cfunc));
 			if (ain->functions[fno].crc != rr->crc)
 				VM_ERROR("Failed to load VM image: CRC mismatch for function '%s'", display_sjis0(cfunc));
-			int32_t struct_page = save->call_frames[i].struct_ptr;
-			bool has_struct_page = save->call_frames[i].type != RSAVE_FUNCTION_CALL
-				|| infer_frame_has_struct_page(fno, struct_page);
+			int32_t struct_page = save->call_frames[i].struct_ptr >= 0
+				? save->call_frames[i].struct_ptr : -1;
+			bool is_method_or_lambda = (ain->functions[fno].struct_type >= 0)
+				|| ain->functions[fno].is_lambda;
+			int call_site = (save->version < 14 && struct_page < 0 && call_stack_ptr > 0)
+				? inspect_rsave_call_site(call_stack[call_stack_ptr - 1].fno, return_address, fno)
+				: 0;
+			/* Preserve genuine null-this barriers for struct methods and lambdas while
+			 * stripping legacy xsystem4 misclassifications (RSAVE_METHOD_CALL with
+			 * struct_ptr == -1 on free functions) and preserving CALLFUNC receiver
+			 * inheritance. For RSM < v14, save_call_stack_to_rsave and PC export repair
+			 * cannot emit RSAVE_METHOD_CALL(-1) because Windows Sys42/Sys43 rejects
+			 * negative struct_page_stack entries, so inspect the caller's call site to
+			 * distinguish explicit method calls (null receiver) from CALLFUNC helpers. */
+			bool explicit_null_method = is_method_or_lambda && (
+				(save->call_frames[i].type == RSAVE_METHOD_CALL && call_site != -1)
+				|| (save->version < 14 && call_site == 1));
+			bool has_struct_page = (struct_page >= 0)
+				|| (save->call_frames[i].type == RSAVE_ENTRY_POINT)
+				|| (fno == ain->main)
+				|| (ain->alloc >= 0 && fno == ain->alloc)
+				|| explicit_null_method;
 			call_stack[call_stack_ptr++] = (struct function_call) {
 				.fno             = fno,
 				.call_address    = return_address,
@@ -2188,14 +2319,19 @@ static struct page *load_rsave_image_comments(const char *key, const char *path,
 	}
 	union vm_value dims = { .i = save->nr_comments };
 	struct page *array = alloc_array(1, &dims, AIN_ARRAY_STRING, 0, false);
-	bool src_is_gbk = rsave_detect_is_gbk(save, key);
+	bool src_is_utf8 = false;
+	bool src_is_gbk = rsave_detect_encoding(save, key, &src_is_utf8);
 	for (int i = 0; i < dims.i; i++) {
 		int slot = array->values[i].i;
 		free_string(heap[slot].s);
 		if (!save->comments[i] || !save->comments[i][0]) {
 			heap[slot].s = string_ref(&EMPTY_STRING);
 		} else {
-			heap[slot].s = save_decode_vm_string(save->comments[i], strlen(save->comments[i]), src_is_gbk);
+			size_t clen = strlen(save->comments[i]);
+			if (src_is_utf8 && save_is_strict_utf8(save->comments[i], clen))
+				heap[slot].s = save_decode_utf8_vm_string(save->comments[i], clen);
+			else
+				heap[slot].s = save_decode_vm_string(save->comments[i], clen, src_is_gbk);
 		}
 	}
 	rsave_free(save);
@@ -2270,8 +2406,7 @@ static int write_rsave_image_comments(const char *key, const char *path, struct 
 
 	bool encrypt = !AIN_VERSION_GTE(ain, 6, 0);
 	int compression_level = 1;
-	error = rsave_write(save, fp, encrypt, compression_level);
-	rsave_free(save);
+	error = rsave_write_and_free(save, fp, encrypt, compression_level);
 	if (error != SAVEFILE_SUCCESS) {
 		WARNING("Failed to write save file: %s", savefile_strerror(error));
 		atomic_save_abort(fp, tmp_path);

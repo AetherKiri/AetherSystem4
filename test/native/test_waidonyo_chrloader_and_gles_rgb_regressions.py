@@ -451,7 +451,7 @@ int main(int argc, char **argv)
 	g_chr_opendir_count = 0;
 	char *miss2 = gamedir_path_icase("CHR/9999.chr");
 	assert(miss2 == NULL);
-	assert(g_chr_opendir_count == 1);
+	assert(g_chr_opendir_count == 0);
 
 	// Nested mixed-case directory + filename still resolves cleanly
 	char *case_variant = path_join(gd, "chr/1.CHR");
@@ -459,19 +459,22 @@ int main(int argc, char **argv)
 	free(case_variant);
 	struct stat expected, actual;
 	assert(stat(f1, &expected) == 0);
+	g_chr_opendir_count = 0;
 	char *hit1 = gamedir_path("chr/1.CHR");
 	assert(hit1 != NULL && file_exists(hit1));
 	assert(!case_sensitive || !strcmp(hit1, f1));
 	assert(stat(hit1, &actual) == 0 && actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino);
+	assert(g_chr_opendir_count == 0);
 	free(hit1);
 
 	char *hit2 = gamedir_path_icase("chr/1.CHR");
 	assert(hit2 != NULL && file_exists(hit2));
 	assert(!case_sensitive || !strcmp(hit2, f1));
 	assert(stat(hit2, &actual) == 0 && actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino);
+	assert(g_chr_opendir_count == 0);
 	free(hit2);
 
-	// 2. Test WITH trailing slash on config.game_dir (exact_parents flag still skips duplicate)
+	// 2. Test WITH trailing slash on config.game_dir (normalized dir hits cache; after invalidation scans once, never twice)
 	char gd_slash[1024];
 	snprintf(gd_slash, sizeof(gd_slash), "%s/", gd);
 	config.game_dir = gd_slash;
@@ -479,9 +482,10 @@ int main(int argc, char **argv)
 	g_chr_opendir_count = 0;
 	char *miss3 = gamedir_path("CHR/8888.chr");
 	assert(miss3 != NULL && !file_exists(miss3));
-	assert(g_chr_opendir_count == 1);
+	assert(g_chr_opendir_count == 0);
 	free(miss3);
 
+	gamedir_cache_invalidate();
 	g_chr_opendir_count = 0;
 	char *miss4 = gamedir_path_icase("CHR/8888.chr");
 	assert(miss4 == NULL);
@@ -539,6 +543,8 @@ typedef unsigned char GLubyte;
 #define GL_DEPTH_TEST 0x0B71
 #define GL_CULL_FACE 0x0B44
 #define GL_SCISSOR_TEST 0x0C11
+#define GL_DEPTH_TEST 0x0B71
+#define GL_CULL_FACE 0x0B44
 #define GL_SRC_ALPHA 0x0302
 #define GL_ONE_MINUS_SRC_ALPHA 0x0303
 #define GL_UNSIGNED_BYTE 0x1401
@@ -636,6 +642,7 @@ GLboolean glIsTexture(GLuint tex);
 void glBindTexture(GLenum target, GLuint tex);
 void glActiveTexture(GLenum tex);
 void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w, GLsizei h, GLint border, GLenum format, GLenum type, const void *data);
+void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *data);
 void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei w, GLsizei h, GLint border);
 void glTexParameteri(GLenum target, GLenum pname, GLint param);
 void glGetTexParameteriv(GLenum target, GLenum pname, GLint *params);
@@ -649,11 +656,13 @@ void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, 
 GLenum glCheckFramebufferStatus(GLenum target);
 
 void glGenVertexArrays(GLsizei n, GLuint *arrays);
+void glDeleteVertexArrays(GLsizei n, const GLuint *arrays);
 GLboolean glIsVertexArray(GLuint array);
 void glBindVertexArray(GLuint array);
 void glGenBuffers(GLsizei n, GLuint *buffers);
 void glBindBuffer(GLenum target, GLuint buffer);
 void glBufferData(GLenum target, ptrdiff_t size, const void *data, GLenum usage);
+void glBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, const void *data);
 void glEnableVertexAttribArray(GLuint index);
 void glDisableVertexAttribArray(GLuint index);
 void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer);
@@ -670,6 +679,7 @@ void glDeleteProgram(GLuint program);
 GLboolean glIsProgram(GLuint program);
 void glAttachShader(GLuint program, GLuint shader);
 void glDetachShader(GLuint program, GLuint shader);
+void glBindAttribLocation(GLuint program, GLuint index, const GLchar *name);
 void glLinkProgram(GLuint program);
 void glGetProgramiv(GLuint program, GLenum pname, GLint *params);
 void glGetProgramInfoLog(GLuint program, GLsizei maxLength, GLsizei *length, GLchar *infoLog);
@@ -871,6 +881,9 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w, G
 		}
 	}
 }
+void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *data) {
+	(void)target; (void)level; (void)xoffset; (void)yoffset; (void)w; (void)h; (void)format; (void)type; (void)data;
+}
 void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei w, GLsizei h, GLint border) {
 	(void)target; (void)level; (void)x; (void)y; (void)border;
 	if (g_mode == MOCK_RGB_COPY_FAIL && internalformat == GL_RGB) {
@@ -931,15 +944,13 @@ GLenum glCheckFramebufferStatus(GLenum target) {
 	return GL_FRAMEBUFFER_COMPLETE;
 }
 void glGenVertexArrays(GLsizei n, GLuint *a) { for (GLsizei i = 0; i < n; i++) a[i] = 1; }
+void glDeleteVertexArrays(GLsizei n, const GLuint *a) { (void)n; (void)a; }
 GLboolean glIsVertexArray(GLuint a) { return a ? GL_TRUE : GL_FALSE; }
 void glBindVertexArray(GLuint a) { (void)a; }
 void glGenBuffers(GLsizei n, GLuint *b) { for (GLsizei i = 0; i < n; i++) b[i] = 1; }
 void glBindBuffer(GLenum t, GLuint b) { (void)t; (void)b; }
-void glTexSubImage2D(GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum ty, const void *d)
-{ (void)t; (void)l; (void)x; (void)y; (void)w; (void)h; (void)f; (void)ty; (void)d; }
-void glBufferSubData(GLenum t, ptrdiff_t off, ptrdiff_t s, const void *d)
-{ (void)t; (void)off; (void)s; (void)d; }
 void glBufferData(GLenum t, ptrdiff_t s, const void *d, GLenum u) { (void)t;(void)s;(void)d;(void)u; }
+void glBufferSubData(GLenum t, ptrdiff_t o, ptrdiff_t s, const void *d) { (void)t;(void)o;(void)s;(void)d; }
 void glEnableVertexAttribArray(GLuint i) { (void)i; }
 void glDisableVertexAttribArray(GLuint i) { (void)i; }
 void glVertexAttribPointer(GLuint i, GLint s, GLenum t, GLboolean n, GLsizei st, const void *p) { (void)i;(void)s;(void)t;(void)n;(void)st;(void)p; }
@@ -959,6 +970,7 @@ void glDeleteProgram(GLuint p) { (void)p; }
 GLboolean glIsProgram(GLuint p) { return p ? GL_TRUE : GL_FALSE; }
 void glAttachShader(GLuint p, GLuint s) { (void)p;(void)s; }
 void glDetachShader(GLuint p, GLuint s) { (void)p;(void)s; }
+void glBindAttribLocation(GLuint p, GLuint i, const GLchar *n) { (void)p;(void)i;(void)n; }
 void glLinkProgram(GLuint p) { (void)p; }
 void glGetProgramiv(GLuint p, GLenum pname, GLint *v) { (void)p; *v = (pname == GL_LINK_STATUS) ? GL_TRUE : 0; }
 void glGetProgramInfoLog(GLuint p, GLsizei m, GLsizei *l, GLchar *i) { (void)p;(void)m;(void)l; if (i) i[0] = 0; }

@@ -75,11 +75,13 @@ static int ACXLoader_GetNumofColumn(void)
 
 static bool ACXLoader_GetDataInt(int line, int col, int *ptr)
 {
-	if (!acx)
+	if (!acx || !ptr)
 		return false;
 	if (line < 0 || line >= acx->nr_lines)
 		return false;
 	if (col < 0 || col >= acx->nr_columns)
+		return false;
+	if (acx->column_types[col] != ACX_INT)
 		return false;
 	*ptr = acx_get_int(acx, line, col);
 	return true;
@@ -87,33 +89,45 @@ static bool ACXLoader_GetDataInt(int line, int col, int *ptr)
 
 static bool ACXLoader_GetDataString(int line, int col, struct string **ptr)
 {
-	if (!acx)
+	if (!acx || !ptr)
 		return false;
 	if (line < 0 || line >= acx->nr_lines)
 		return false;
 	if (col < 0 || col >= acx->nr_columns)
 		return false;
+	if (acx->column_types[col] != ACX_STRING)
+		return false;
+	struct string *val = acx_get_string(acx, line, col);
+	if (!val)
+		return false;
 	if (*ptr)
 		free_string(*ptr);
-	*ptr = string_ref(acx_get_string(acx, line, col));
+	*ptr = string_ref(val);
 	return true;
 }
 
 static bool ACXLoader_GetDataStruct(int line, struct page **page)
 {
-	if (!acx)
+	if (!acx || !page || !*page)
 		return false;
 	if (line < 0 || line >= acx->nr_lines)
+		return false;
+	if (acx->nr_columns > (*page)->nr_vars)
 		return false;
 
 	union vm_value *s = (*page)->values;
 	int nr_columns = acx->nr_columns;
 	for (int i = 0; i < nr_columns; i++) {
 		if (acx->column_types[i] == ACX_STRING) {
+			if (!string_index_valid(s[i].i))
+				return false;
+			struct string *val = acx_get_string(acx, line, i);
+			if (!val)
+				return false;
 			if (heap[s[i].i].s) {
 				free_string(heap[s[i].i].s);
 			}
-			heap[s[i].i].s = string_ref(acx_get_string(acx, line, i));
+			heap[s[i].i].s = string_ref(val);
 		} else {
 			s[i].i = acx_get_int(acx, line, i);
 		}
@@ -136,9 +150,11 @@ HLL_WARN_UNIMPLEMENTED(, void, ACXLoaderP2, GetError, int *nError, struct string
 
 static bool ACXLoaderP2_GetDataIntByKey(int key, int col, int *ptr)
 {
-	if (!acx)
+	if (!acx || !ptr || acx->nr_columns <= 0)
 		return false;
 	if (col < 0 || col >= acx->nr_columns)
+		return false;
+	if (acx->column_types[0] != ACX_INT || acx->column_types[col] != ACX_INT)
 		return false;
 	for (int line = 0; line < acx->nr_lines; line++) {
 		if (key == acx_get_int(acx, line, 0)) {
@@ -151,15 +167,20 @@ static bool ACXLoaderP2_GetDataIntByKey(int key, int col, int *ptr)
 
 static bool ACXLoaderP2_GetDataStringByKey(int key, int col, struct string **ptr)
 {
-	if (!acx)
+	if (!acx || !ptr || acx->nr_columns <= 0)
 		return false;
 	if (col < 0 || col >= acx->nr_columns)
 		return false;
+	if (acx->column_types[0] != ACX_INT || acx->column_types[col] != ACX_STRING)
+		return false;
 	for (int line = 0; line < acx->nr_lines; line++) {
 		if (key == acx_get_int(acx, line, 0)) {
+			struct string *val = acx_get_string(acx, line, col);
+			if (!val)
+				return false;
 			if (*ptr)
 				free_string(*ptr);
-			*ptr = string_ref(acx_get_string(acx, line, col));
+			*ptr = string_ref(val);
 			return true;
 		}
 	}

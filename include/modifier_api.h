@@ -2,6 +2,7 @@
 #define SYSTEM4_MODIFIER_API_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +27,10 @@ char *modifier_api_read_local_save_summary(const char *path);
 bool modifier_api_write_local_save_mod(const char *path, const char *mod_json);
 char *modifier_api_read_global_save_summary(const char *global_path, const char *collection_path);
 bool modifier_api_write_global_save_mod(const char *global_path, const char *collection_path, const char *mod_json);
+#ifdef ALICEHUB_WINDOWS
+char *modifier_api_read_rsm_comments(const char *path, const char *encoding);
+bool modifier_api_write_rsm_comments(const char *path, const char *encoding, const char *mod_json);
+#endif
 
 /* Running game ("rance10", "dohnadohna", ...), or "" before a game is identified. */
 const char *modifier_api_current_game(void);
@@ -42,6 +47,9 @@ int modifier_api_read_streamer_mode(const char *config_path);
 bool modifier_api_write_streamer_mode(const char *config_path, bool enabled);
 void modifier_api_set_ctrl_skip(bool enabled);
 bool modifier_api_get_ctrl_skip(void);
+bool modifier_api_is_movie_playing(void);
+uint32_t modifier_api_movie_playback_seq(void);
+bool modifier_api_request_movie_skip(void);
 void modifier_api_restart_game(void);
 void modifier_api_set_ui_scale_game_key(const char *game_key);
 void modifier_api_set_ui_scale(int font_pct, int scrollbar_pct);

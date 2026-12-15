@@ -358,15 +358,18 @@ static char *resolve_path(const char *dir, const char *path, bool nested_icase)
 	return resolved_primary;
 }
 
+static char *resolve_gamedir_path(const char *path, bool *exists_out);
+
 char *gamedir_path(const char *path)
 {
-	return resolve_path(config.game_dir, path, true);
+	return resolve_gamedir_path(path, NULL);
 }
 
 char *gamedir_path_icase(const char *path)
 {
-	char *resolved = gamedir_path(path);
-	if (!file_exists(resolved)) {
+	bool exists = false;
+	char *resolved = resolve_gamedir_path(path, &exists);
+	if (!exists) {
 		free(resolved);
 		return NULL;
 	}
@@ -375,6 +378,9 @@ char *gamedir_path_icase(const char *path)
 
 #define SAVEDIR_CACHE_SLOTS 4
 #define SAVEDIR_CACHE_TTL_MS 250u
+#define GAMEDIR_CACHE_SLOTS 32
+#define GAMEDIR_CACHE_TTL_MS 1000u
+#define DIR_CACHE_MAX_ENTRIES 65536u
 
 struct savedir_cache_entry {
 	char *name;
@@ -398,14 +404,23 @@ struct savedir_cache_slot {
 static struct savedir_cache_slot savedir_cache[SAVEDIR_CACHE_SLOTS];
 static uint64_t savedir_cache_seq = 0;
 
+static struct savedir_cache_slot gamedir_cache[GAMEDIR_CACHE_SLOTS];
+static uint64_t gamedir_cache_seq = 0;
+
 #ifdef _WIN32
 static SRWLOCK savedir_cache_lock = SRWLOCK_INIT;
 static inline void savedir_lock(void) { AcquireSRWLockExclusive(&savedir_cache_lock); }
 static inline void savedir_unlock(void) { ReleaseSRWLockExclusive(&savedir_cache_lock); }
+static SRWLOCK gamedir_cache_lock = SRWLOCK_INIT;
+static inline void gamedir_lock(void) { AcquireSRWLockExclusive(&gamedir_cache_lock); }
+static inline void gamedir_unlock(void) { ReleaseSRWLockExclusive(&gamedir_cache_lock); }
 #else
 static pthread_mutex_t savedir_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static inline void savedir_lock(void) { pthread_mutex_lock(&savedir_cache_lock); }
 static inline void savedir_unlock(void) { pthread_mutex_unlock(&savedir_cache_lock); }
+static pthread_mutex_t gamedir_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline void gamedir_lock(void) { pthread_mutex_lock(&gamedir_cache_lock); }
+static inline void gamedir_unlock(void) { pthread_mutex_unlock(&gamedir_cache_lock); }
 #endif
 
 static uint64_t savedir_monotonic_ms(void)
@@ -491,6 +506,17 @@ static void savedir_slot_populate(struct savedir_cache_slot *slot, const char *p
 		if (!strcmp(d_name, ".") || !strcmp(d_name, "..")) {
 			free(d_name);
 			continue;
+		}
+		if (slot->nr_entries >= DIR_CACHE_MAX_ENTRIES) {
+			free(d_name);
+			closedir_utf8(d);
+			for (size_t i = 0; i < slot->nr_entries; i++)
+				free(slot->entries[i].name);
+			free(slot->entries);
+			slot->entries = NULL;
+			slot->nr_entries = 0;
+			slot->dir_unreadable = true;
+			return;
 		}
 		if (slot->nr_entries == cap) {
 			size_t ncap = cap ? cap * 2 : 64;
@@ -665,6 +691,369 @@ static bool savedir_cache_lookup(const char *resolved, char **matched_out, bool 
 void savedir_cache_invalidate(void)
 {
 	file_note_fs_mutation();
+}
+
+static char *dir_cache_normalize_dir(const char *dir)
+{
+	if (!dir || !dir[0])
+		return xstrdup(".");
+	size_t len = strlen(dir);
+	while (len > 1 && dir[len - 1] == '/'
+#ifdef _WIN32
+			&& !(len == 3 && isalpha((unsigned char)dir[0]) && dir[1] == ':')
+#elif defined(__SWITCH__)
+			&& !(len >= 2 && dir[len - 2] == ':')
+#endif
+			) {
+		len--;
+	}
+	char *out = xmalloc(len + 1);
+	memcpy(out, dir, len);
+	out[len] = '\0';
+	return out;
+}
+
+static struct savedir_cache_slot *dir_cache_get_slot(struct savedir_cache_slot *slots,
+		int nr_slots, uint64_t *seq_counter, uint64_t ttl_ms,
+		const char *parent_dir, uint64_t cur_gen, uint64_t now_ms)
+{
+	struct savedir_cache_slot *slot = NULL;
+	for (int i = 0; i < nr_slots; i++) {
+		if (slots[i].dir_path && !strcmp(slots[i].dir_path, parent_dir)) {
+			slot = &slots[i];
+			break;
+		}
+	}
+
+	bool valid = false;
+	if (slot && slot->mutation_gen == cur_gen) {
+		if (now_ms > 0 && now_ms >= slot->last_validated_ms
+				&& (now_ms - slot->last_validated_ms) < ttl_ms) {
+			valid = true;
+		} else {
+			ustat st;
+			int rc = stat_utf8(parent_dir, &st);
+			if (slot->dir_missing) {
+				valid = (rc != 0 || !S_ISDIR(st.st_mode));
+			} else if (slot->dir_unreadable) {
+				valid = (rc == 0 && S_ISDIR(st.st_mode)
+						&& slot->dir_stat.st_mode == st.st_mode
+						&& savedir_stat_eq(&slot->dir_stat, &st));
+			} else {
+				valid = (rc == 0 && S_ISDIR(st.st_mode) && savedir_stat_eq(&slot->dir_stat, &st));
+			}
+			if (valid)
+				slot->last_validated_ms = now_ms;
+		}
+	}
+
+	if (!valid) {
+		if (!slot) {
+			slot = &slots[0];
+			for (int i = 0; i < nr_slots; i++) {
+				if (!slots[i].dir_path) {
+					slot = &slots[i];
+					break;
+				}
+				if (slots[i].last_used_seq < slot->last_used_seq)
+					slot = &slots[i];
+			}
+		}
+		savedir_slot_populate(slot, parent_dir, cur_gen, now_ms);
+	}
+
+	slot->last_used_seq = ++(*seq_counter);
+	return slot;
+}
+
+static const char *dir_slot_find_name(const struct savedir_cache_slot *slot,
+		const char *base_name, bool allow_mojibake)
+{
+	if (slot->dir_missing || slot->nr_entries == 0 || !slot->buckets)
+		return NULL;
+
+	uint32_t h = savedir_hash_ascii_icase(base_name);
+	size_t mask = slot->bucket_cap - 1;
+	size_t idx = h & mask;
+	const char *exact = NULL;
+	const char *icase = NULL;
+	while (slot->buckets[idx] != -1) {
+		struct savedir_cache_entry *e = &slot->entries[slot->buckets[idx]];
+		if (e->hash_icase == h) {
+			if (!strcmp(e->name, base_name)) {
+				exact = e->name;
+				break;
+			}
+			if (!icase && !strcasecmp(e->name, base_name))
+				icase = e->name;
+		}
+		idx = (idx + 1) & mask;
+	}
+	if (exact)
+		return exact;
+	if (icase)
+		return icase;
+
+	if (!allow_mojibake || !path_component_has_non_ascii(base_name))
+		return NULL;
+
+	char *target_repaired = cjk_repair_sjis_as_gbk_utf8(base_name);
+	const char *targets[2] = { base_name, target_repaired };
+	const char *found = NULL;
+	for (size_t i = 0; i < slot->nr_entries; i++) {
+		const char *d_name = slot->entries[i].name;
+		char *entry_repaired = cjk_repair_sjis_as_gbk_utf8(d_name);
+		const char *candidates[2] = { d_name, entry_repaired };
+		bool moj_exact = false;
+		bool moj_icase = false;
+		for (int ti = 0; ti < 2 && !moj_exact; ti++) {
+			if (!targets[ti])
+				continue;
+			for (int ci = 0; ci < 2; ci++) {
+				if (!candidates[ci])
+					continue;
+				if (!strcmp(candidates[ci], targets[ti])) {
+					moj_exact = true;
+					break;
+				}
+				if (!moj_icase && !strcasecmp(candidates[ci], targets[ti]))
+					moj_icase = true;
+			}
+		}
+		free(entry_repaired);
+		if (moj_exact) {
+			found = d_name;
+			break;
+		}
+		if (!found && moj_icase)
+			found = d_name;
+	}
+	free(target_repaired);
+	return found;
+}
+
+static bool gamedir_cache_find_in_dir(const char *parent_dir, const char *component,
+		char **matched_name_out, bool *unreadable_out)
+{
+	*matched_name_out = NULL;
+	*unreadable_out = false;
+
+	gamedir_lock();
+	uint64_t cur_gen = file_mutation_gen();
+	uint64_t now_ms = savedir_monotonic_ms();
+	struct savedir_cache_slot *slot = dir_cache_get_slot(
+		gamedir_cache, GAMEDIR_CACHE_SLOTS, &gamedir_cache_seq, GAMEDIR_CACHE_TTL_MS,
+		parent_dir, cur_gen, now_ms);
+	if (slot->dir_unreadable) {
+		*unreadable_out = true;
+		gamedir_unlock();
+		return false;
+	}
+	const char *found = dir_slot_find_name(slot, component, true);
+	if (found)
+		*matched_name_out = xstrdup(found);
+	gamedir_unlock();
+	return found != NULL;
+}
+
+static bool gamedir_cache_is_dir(const char *dir_path, bool *unreadable_out)
+{
+	*unreadable_out = false;
+	gamedir_lock();
+	uint64_t cur_gen = file_mutation_gen();
+	uint64_t now_ms = savedir_monotonic_ms();
+	struct savedir_cache_slot *slot = dir_cache_get_slot(
+		gamedir_cache, GAMEDIR_CACHE_SLOTS, &gamedir_cache_seq, GAMEDIR_CACHE_TTL_MS,
+		dir_path, cur_gen, now_ms);
+	bool ok = !slot->dir_missing;
+	if (slot->dir_unreadable)
+		*unreadable_out = true;
+	gamedir_unlock();
+	return ok;
+}
+
+static bool gamedir_resolve_relative_cached(const char *base_dir, const char *utf_rel,
+		char **out_path, bool *exists_out)
+{
+	*out_path = NULL;
+	*exists_out = false;
+	if (!base_dir || !base_dir[0] || !utf_rel || is_absolute_path(utf_rel))
+		return false;
+
+	char *resolved = dir_cache_normalize_dir(base_dir);
+	size_t rel_len = strlen(utf_rel);
+	bool trailing_slash = rel_len > 0 && utf_rel[rel_len - 1] == '/';
+	const char *p = utf_rel;
+	bool saw_component = false;
+
+	while (*p) {
+		while (*p == '/')
+			p++;
+		if (!*p)
+			break;
+		const char *slash = strchr(p, '/');
+		size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+		if (clen == 1 && p[0] == '.') {
+			p = slash ? slash + 1 : p + clen;
+			continue;
+		}
+		if (clen == 2 && p[0] == '.' && p[1] == '.') {
+			free(resolved);
+			return false;
+		}
+		char *comp = xmalloc(clen + 1);
+		memcpy(comp, p, clen);
+		comp[clen] = '\0';
+
+		char *matched = NULL;
+		bool unreadable = false;
+		bool found = gamedir_cache_find_in_dir(resolved, comp, &matched, &unreadable);
+		free(comp);
+		if (unreadable) {
+			free(matched);
+			free(resolved);
+			return false;
+		}
+		if (!found) {
+			free(resolved);
+			return true; // cached negative result
+		}
+		char *next = path_join(resolved, matched);
+		free(matched);
+		free(resolved);
+		resolved = next;
+		saw_component = true;
+		p = slash ? slash + 1 : p + clen;
+	}
+
+	if (!saw_component) {
+		bool unreadable = false;
+		bool ok = gamedir_cache_is_dir(resolved, &unreadable);
+		if (unreadable)
+			ok = is_directory(resolved);
+		if (ok) {
+			if (trailing_slash) {
+				char *with_sep = path_join(resolved, "");
+				free(resolved);
+				resolved = with_sep;
+			}
+			*out_path = resolved;
+			*exists_out = true;
+		} else {
+			free(resolved);
+		}
+		return true;
+	}
+
+	if (trailing_slash) {
+		bool unreadable = false;
+		bool ok = gamedir_cache_is_dir(resolved, &unreadable);
+		if (unreadable)
+			ok = is_directory(resolved);
+		if (!ok) {
+			free(resolved);
+			return true; // cached negative result
+		}
+		char *with_sep = path_join(resolved, "");
+		free(resolved);
+		resolved = with_sep;
+	}
+
+	if (!file_exists(resolved)) {
+		free(resolved);
+		return true; // dangling symlink or vanished target
+	}
+
+	*out_path = resolved;
+	*exists_out = true;
+	return true;
+}
+
+static char *resolve_gamedir_path(const char *path, bool *exists_out)
+{
+	if (exists_out)
+		*exists_out = false;
+	const char *dir = config.game_dir;
+	if (!dir || !dir[0]) {
+		char *p = resolve_path(dir ? dir : ".", path, true);
+		if (exists_out)
+			*exists_out = p && file_exists(p);
+		return p;
+	}
+
+	const char *target = path ? path : "";
+	const char *stripped_rel = NULL;
+	if (strip_cjk_dir_prefix(dir, target, &stripped_rel))
+		target = stripped_rel;
+
+	char *utf_primary = unix_path_with(target, false);
+	char *matched = NULL;
+	bool exists = false;
+	if (!gamedir_resolve_relative_cached(dir, utf_primary, &matched, &exists)) {
+		free(utf_primary);
+		char *p = resolve_path(dir, path, true);
+		if (exists_out)
+			*exists_out = p && file_exists(p);
+		return p;
+	}
+
+	if (exists && matched) {
+		free(utf_primary);
+		if (exists_out)
+			*exists_out = true;
+		return matched;
+	}
+	free(matched);
+
+	if (sys4_text_is_gbk) {
+		char *utf_legacy = unix_path_with(target, true);
+		if (strcmp(utf_legacy, utf_primary) != 0) {
+			char *legacy_matched = NULL;
+			bool legacy_exists = false;
+			if (gamedir_resolve_relative_cached(dir, utf_legacy, &legacy_matched, &legacy_exists)) {
+				if (legacy_exists && legacy_matched) {
+					free(utf_legacy);
+					free(utf_primary);
+					if (exists_out)
+						*exists_out = true;
+					return legacy_matched;
+				}
+				free(legacy_matched);
+			} else {
+				char *resolved_legacy = join_dir_and_rel(dir, utf_legacy);
+				if (file_exists(resolved_legacy)) {
+					free(utf_legacy);
+					free(utf_primary);
+					if (exists_out)
+						*exists_out = true;
+					return resolved_legacy;
+				}
+				char *icase_legacy = find_path_icase(resolved_legacy, dir, utf_legacy, true);
+				free(resolved_legacy);
+				if (icase_legacy) {
+					free(utf_legacy);
+					free(utf_primary);
+					if (exists_out)
+						*exists_out = true;
+					return icase_legacy;
+				}
+			}
+		}
+		free(utf_legacy);
+	}
+
+	char *resolved_primary = join_dir_and_rel(dir, utf_primary);
+	free(utf_primary);
+	return resolved_primary;
+}
+
+void gamedir_cache_invalidate(void)
+{
+	file_note_fs_mutation();
+	gamedir_lock();
+	for (int i = 0; i < GAMEDIR_CACHE_SLOTS; i++)
+		savedir_slot_reset(&gamedir_cache[i]);
+	gamedir_unlock();
 }
 
 static bool savedir_strip_memory_prefix(const char *path, const char **rest_out)

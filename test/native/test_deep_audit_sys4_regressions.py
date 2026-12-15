@@ -962,6 +962,9 @@ int main(void) {{
         null_handle_fn = extract_function("src/vm.c", "ain_type_is_null_handle")
         dg_ret_width_fn = extract_function("src/vm.c", "delegate_return_width")
         dg_slot_valid_fn = extract_function("src/vm.c", "delegate_slot_valid")
+        vm_source = (ROOT / "src/vm.c").read_text(encoding="utf-8")
+        resumed_frame = vm_source[vm_source.index("struct resumed_dg_frame {"):]
+        resumed_frame = resumed_frame[:resumed_frame.index("};") + 2]
         dg_on_remove_fn = extract_function("src/vm.c", "vm_delegate_on_remove")
         dg_push_fn = extract_function("src/vm.c", "dg_call_stack_push")
         dg_sync_fn = extract_function("src/vm.c", "dg_call_sync_page")
@@ -1022,9 +1025,6 @@ struct string {{ int ref; int size; char text[64]; }};
 enum vm_pointer_type {{ VM_PAGE, VM_STRING }};
 struct vm_pointer {{ int ref; uint32_t seq; enum vm_pointer_type type; union {{ struct page *page; struct string *s; }}; }};
 struct function_call {{ int32_t fno; uint32_t return_address; int32_t page_slot; int32_t struct_page; }};
-struct resumed_dg_frame {{ bool verified, has_native_cursor; int32_t dg_sp, cursor; }};
-static struct resumed_dg_frame *resumed_dg_stack = NULL;
-static int resumed_dg_stack_ptr = 0;
 struct dg_call_frame {{ int dg_slot; int cursor; int end; int32_t call_depth; int32_t dg_sp; }};
 
 static struct ain *ain;
@@ -1039,6 +1039,9 @@ static size_t instr_ptr = 0;
 static bool dg_callbegin_pending = false;
 static struct dg_call_frame *dg_call_stack = NULL;
 static int dg_call_stack_ptr = 0, dg_call_stack_cap = 0;
+{resumed_frame}
+static struct resumed_dg_frame *resumed_dg_stack = NULL;
+static int resumed_dg_stack_ptr = 0;
 static unsigned int invalid_var_warn_count = 0;
 #define INVALID_VAR_WARN_LIMIT 64
 #define WARNING(...) do {{}} while (0)
@@ -1260,6 +1263,7 @@ struct page {{
     union {{ int index; enum ain_data_type a_type; }};
     struct {{ int struct_type; int rank; struct ain_type element_type; }} array;
     int nr_vars;
+    int capacity;
     union vm_value values[];
 }};
 struct vm_pointer {{ int ref; struct page *page; }};
@@ -1278,7 +1282,7 @@ static void heap_unref(int s) {{ assert(page_index_valid(s)); heap[s].ref--; if 
 static int heap_alloc_slot(enum vm_pointer_type t) {{ (void)t; for (int i = 1; i < 64; i++) if (!heap[i].ref) {{ heap[i].ref = 1; return i; }} abort(); }}
 static struct page *alloc_page(enum page_type t, int idx, int n) {{
     struct page *p = calloc(1, sizeof(*p) + sizeof(union vm_value) * (size_t)(n ? n : 1));
-    p->type = t; p->index = idx; p->nr_vars = n; return p;
+    p->type = t; p->index = idx; p->nr_vars = p->capacity = n; return p;
 }}
 static void free_page(struct page *p) {{ free(p); }}
 static void delete_page_vars(struct page *p) {{ (void)p; }}

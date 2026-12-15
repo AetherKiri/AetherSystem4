@@ -298,6 +298,11 @@ static int MsgSkip_GetState(void)
 	return state;
 }
 
+bool msgskip_is_active(void)
+{
+	return enabled && state != 0;
+}
+
 HLL_WARN_UNIMPLEMENTED( , void, MsgSkip, UseFlag, int use);
 HLL_WARN_UNIMPLEMENTED(0, int,  MsgSkip, GetNumofMsg, void);
 HLL_WARN_UNIMPLEMENTED(0, int,  MsgSkip, GetNumofFlag, void);

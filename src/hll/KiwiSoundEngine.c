@@ -32,9 +32,7 @@ static bool KiwiSoundEngine_Sound_PrepareFromFile(int ch, struct string *filenam
 {
 	if (!filename || !filename->size)
 		return false;
-	char *path = gamedir_path_icase(filename->text);
-	if (!path)
-		path = gamedir_path(filename->text);
+	char *path = gamedir_path(filename->text);
 	int r = wav_prepare_from_file(ch, path);
 	free(path);
 	return !!r;

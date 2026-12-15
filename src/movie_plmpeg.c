@@ -910,7 +910,7 @@ void movie_free(struct movie_context *mc)
 	if (mc->plm)
 		plm_destroy(mc->plm);
 	gfx_unregister_reset_callback(movie_mc_on_gl_reset, mc);
-	if (mc->textures[0] && glIsTexture(mc->textures[0]))
+	if (mc->textures[0] && SDL_GL_GetCurrentContext() && glIsTexture(mc->textures[0]))
 		glDeleteTextures(3, mc->textures);
 	if (mc->decoder_mutex)
 		SDL_DestroyMutex(mc->decoder_mutex);

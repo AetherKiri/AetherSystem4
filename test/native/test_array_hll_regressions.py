@@ -13,6 +13,9 @@ from test_vm_reign_regressions import extract_function
 
 ROOT = Path(__file__).resolve().parents[2]
 
+V12 = (ROOT / "src/vm_v12.c").read_text()
+DTOR_CACHE = V12[V12.index("static const struct ain *s_dtor_cache_ain"):V12.index("static bool type_may_run_destructor")]
+
 FIXTURE = r'''
 #include <assert.h>
 #include <limits.h>
@@ -37,6 +40,7 @@ static int warnings;
 
 _Noreturn void _vm_error(const char *fmt, ...) { (void)fmt; abort(); }
 void sys_warning(const char *fmt, ...) { (void)fmt; warnings++; }
+void *_xrealloc(void *p, size_t n, const char *f) { (void)f; return realloc(p, n); }
 void *_xmalloc(size_t n, const char *f) { (void)f; return malloc(n); }
 void *_xcalloc(size_t n, size_t s, const char *f) { (void)f; return calloc(n, s); }
 union vm_value stack_pop(void) { assert(stack_ptr > 0); return stack[--stack_ptr]; }
@@ -48,7 +52,7 @@ void heap_ref(int i) { if (i >= 0) { assert(page_index_valid(i)); heap[i].ref++;
 void heap_unref(int i) { if (i >= 0) { assert(page_index_valid(i)); heap[i].ref--; } }
 struct page *alloc_page(enum page_type t, int index, int n) {
     struct page *p = calloc(1, sizeof(*p) + n * sizeof(union vm_value));
-    p->type = t; p->index = index; p->nr_vars = n; return p;
+    p->type = t; p->index = index; p->nr_vars = p->capacity = n; return p;
 }
 void free_page(struct page *p) { free(p); }
 int32_t heap_alloc_page(struct page *p) { (void)p; abort(); }
@@ -148,7 +152,7 @@ int main(void) {
 
 class ArrayHllRegressionTests(unittest.TestCase):
     def test_scalar_reference_arguments(self):
-        source = FIXTURE
+        source = FIXTURE + DTOR_CACHE
         for path, names in [
             ("src/page.c", ["ain_type_slot_width", "elem_value_copy", "elem_value_fini", "array_type"]),
             ("src/vm_v12.c", ["type_stride", "element_type", "v12_array_length",
@@ -250,6 +254,7 @@ void _sys_warning(const char *fmt, ...) { (void)fmt; }
 bool vm_string_equal_gbk(const struct string *a, const struct string *b) {
     return strcmp(a->text, b->text) == 0;
 }
+void vm_delegate_on_remove(struct page *p, int index) { (void)p; (void)index; }
 void vm_v12_init(void) {}
 void vm_v12_fini(void) {}
 struct page *v12_array_new(const struct ain_type *elem_type, int count, bool prealloc) {
@@ -261,26 +266,10 @@ struct page *v12_array_new(const struct ain_type *elem_type, int count, bool pre
 #include "page.c"
 
 // Include Array.Add / Array.Insert move path helpers directly from vm_v12.c
-static struct ain_type element_type(struct page *p) { return p->array.element_type; }
-static int type_stride(const struct ain_type *t) { return ain_type_slot_width(t); }
-int v12_array_length(struct page *p) { return p->nr_vars / type_stride(&p->array.element_type); }
-static void resize_array_mode(int slot, int count, bool prealloc) {
-    struct page *p = heap_get_page(slot);
-    struct ain_type t = element_type(p);
-    int w = type_stride(&t), old = v12_array_length(p);
-    struct page *np = alloc_page(ARRAY_PAGE, AIN_ARRAY, count * w);
-    np->array = p->array;
-    int keep = old < count ? old : count;
-    if (keep > 0)
-        memcpy(np->values, p->values, (size_t)(keep * w) * sizeof(*p->values));
-    for (int i = keep; i < count; i++)
-        variable_init_typed(&np->values[i * w], &t, prealloc, false);
-    free_page(p);
-    heap_set_page(slot, np);
-}
-""" + "\n".join(
+""" + DTOR_CACHE + "\n".join(
             extract_function("src/vm_v12.c", name)
             for name in (
+                "type_stride", "element_type", "v12_array_length", "resize_array_mode",
                 "array_arg_is_owned_value_temp",
                 "type_may_run_destructor",
                 "can_move_array_value_temp",
@@ -431,8 +420,9 @@ int main(void) {
     struct page *cdp = delegate_append_captured(heap[cached_dg].page, temp_owner, 99, temp_env);
     heap_set_page(cached_dg, cdp);
     heap_unref(temp_env);   // now only cached_dg holds temp_env
-    heap_unref(temp_owner); // entry becomes dead
     int before_dtor = env_dtor_calls;
+    heap_unref(temp_owner); // heap_unref prunes this owner's reverse index immediately.
+    assert(env_dtor_calls == before_dtor + 1);
     int trigger = vm_copy_page(cached);
     assert(env_dtor_calls == before_dtor + 1);
     heap_unref(trigger);

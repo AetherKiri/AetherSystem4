@@ -28,14 +28,19 @@
 #include <math.h>
 #include <limits.h>
 #include <stdatomic.h>
+#include <signal.h>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
-#include <signal.h>
 #if !defined(__SWITCH__) && !defined(XSYSTEM4_EMBEDDED)
 #define HAVE_POSIX_CRASH_HANDLER
-#if defined(__linux__)
+#if defined(__linux__) || defined(ALICEHUB_MACOS)
+#ifdef ALICEHUB_MACOS
+#include <sys/ucontext.h>
+#include <mach/arm/thread_status.h>
+#else
 #include <ucontext.h>
+#endif
 #endif
 #include <dlfcn.h>
 #include <unwind.h>
@@ -43,6 +48,8 @@
 #endif
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <jni.h>
+#include "render_test.h"
 #endif
 #if defined(__ANDROID__) || defined(ALICEHUB_IOS)
 #include <pthread.h>
@@ -66,6 +73,7 @@
 #include "system4.h"
 #include "system4/ain.h"
 #include "system4/file.h"
+#include "system4/hashtable.h"
 #include "system4/ini.h"
 #include "system4/instructions.h"
 #include "system4/little_endian.h"
@@ -121,6 +129,101 @@ static int android_clean_return(int code)
 	mixer_set_app_backgrounded(true);
 	gfx_android_fini();
 	return code;
+}
+
+// One SDL invocation per process. Keep samples on the render thread and cross
+// JNI only once, before SDLMain automatically finishes the calling Activity.
+static jint render_samples[4096]; // 15 seconds at the highest cap (120 FPS) plus headroom
+static unsigned render_sample_count;
+
+static void record_render_sample(int64_t us)
+{
+	if (render_sample_count < SDL_arraysize(render_samples))
+		render_samples[render_sample_count++] = (jint)us;
+}
+
+static int android_render_test(const char *resolution, const char *load)
+{
+	int height = !strcmp(resolution, "720") ? 720 : !strcmp(resolution, "1080") ? 1080 :
+		!strcmp(resolution, "1440") ? 1440 : 0;
+	int sprites = !strcmp(load, "24") ? 24 : !strcmp(load, "96") ? 96 :
+		!strcmp(load, "384") ? 384 : 0;
+	if (!height || !sprites)
+		return 1;
+	JNIEnv *env = SDL_AndroidGetJNIEnv();
+	jobject activity = SDL_AndroidGetActivity();
+	if (!env || !activity)
+		return 1;
+	jclass cls = (*env)->GetObjectClass(env, activity);
+	jmethodID done = (*env)->GetMethodID(env, cls, "onRenderTestComplete", "([I)V");
+	if (!done || render_test_run(height, sprites, record_render_sample) != 0 ||
+	    !render_sample_count || render_sample_count == SDL_arraysize(render_samples))
+		return 1;
+	jintArray times = (*env)->NewIntArray(env, render_sample_count);
+	if (!times)
+		return 1;
+	(*env)->SetIntArrayRegion(env, times, 0, render_sample_count, render_samples);
+	(*env)->CallVoidMethod(env, activity, done, times);
+	return 0;
+}
+
+static SDL_LogOutputFunction android_prev_sdl_log_fn = NULL;
+static void *android_prev_sdl_log_ud = NULL;
+static bool android_sdl_log_hooked = false;
+
+static const char *android_sdl_prio_str(SDL_LogPriority prio)
+{
+	switch (prio) {
+	case SDL_LOG_PRIORITY_VERBOSE:  return "VERBOSE";
+	case SDL_LOG_PRIORITY_DEBUG:    return "DEBUG";
+	case SDL_LOG_PRIORITY_INFO:     return "INFO";
+	case SDL_LOG_PRIORITY_WARN:     return "WARN";
+	case SDL_LOG_PRIORITY_ERROR:    return "ERROR";
+	case SDL_LOG_PRIORITY_CRITICAL: return "FATAL";
+	default:                        return "INFO";
+	}
+}
+
+static void android_sdl_log_cb(void *userdata, int category, SDL_LogPriority priority, const char *message)
+{
+	(void)userdata;
+	if (android_prev_sdl_log_fn)
+		android_prev_sdl_log_fn(android_prev_sdl_log_ud, category, priority, message);
+	if (message && *message)
+		sys_full_log_write("SDL2", android_sdl_prio_str(priority), message);
+}
+
+static void android_init_dev_logging(int argc, char **argv)
+{
+	const char *full_log = getenv("ALICEHUB_FULL_LOG_PATH");
+	const char *sdl_verbose = getenv("ALICEHUB_SDL_VERBOSE");
+	const char *verbose = getenv("ALICEHUB_VERBOSE_LOG");
+	const char *level_env = getenv("ALICEHUB_ENGINE_LOG_LEVEL");
+	int engine_lv = (level_env && *level_env) ? atoi(level_env) : 0;
+	if ((sdl_verbose && !strcmp(sdl_verbose, "1")) || engine_lv >= 5) {
+		SDL_LogSetAllPriority(SDL_LOG_PRIORITY_VERBOSE);
+	} else if (engine_lv == 4) {
+		SDL_LogSetAllPriority(SDL_LOG_PRIORITY_DEBUG);
+	} else if (engine_lv == 3 || (verbose && !strcmp(verbose, "1"))) {
+		SDL_LogSetAllPriority(SDL_LOG_PRIORITY_INFO);
+	} else if (engine_lv == 2) {
+		SDL_LogSetAllPriority(SDL_LOG_PRIORITY_WARN);
+	} else if (engine_lv == 1) {
+		SDL_LogSetAllPriority(SDL_LOG_PRIORITY_ERROR);
+	}
+	if (full_log && *full_log) {
+		if (!android_sdl_log_hooked) {
+			SDL_LogGetOutputFunction(&android_prev_sdl_log_fn, &android_prev_sdl_log_ud);
+			SDL_LogSetOutputFunction(android_sdl_log_cb, NULL);
+			android_sdl_log_hooked = true;
+		}
+		char banner[512];
+		snprintf(banner, sizeof(banner),
+			"=== xsystem4 session start (version=%s pid=%d argc=%d arg_last=%s) ===",
+			XSYSTEM4_VERSION, (int)getpid(), argc,
+			(argc > 0 && argv[argc - 1]) ? argv[argc - 1] : "");
+		sys_full_log_write("xsystem4", "INFO", banner);
+	}
 }
 #endif
 
@@ -269,6 +372,9 @@ static bool file_text_is_utf8(const char *path)
 }
 
 // e.g. the BokiBoki release of Tsumamigui 3 (and its Simplified repack) stores all text as UTF-8.
+#ifdef __GNUC__
+__attribute__((unused))
+#endif
 static bool ain_text_is_utf8(const char *path)
 {
 	int err;
@@ -664,6 +770,155 @@ static void config_init(void)
 }
 
 static char *resolved_ain_path = NULL;
+static struct ain *preloaded_ain = NULL;
+static char *preloaded_ain_path = NULL;
+
+static void clear_preloaded_ain(void)
+{
+	if (preloaded_ain) {
+		ain_free(preloaded_ain);
+		preloaded_ain = NULL;
+	}
+	free(preloaded_ain_path);
+	preloaded_ain_path = NULL;
+}
+
+static bool bytes_have_non_ascii(const char *s, size_t len)
+{
+	for (size_t i = 0; i < len; i++) {
+		if ((uint8_t)s[i] >= 0x80)
+			return true;
+	}
+	return false;
+}
+
+static void convert_ain_cstr(char **slot)
+{
+	if (!slot || !*slot)
+		return;
+	size_t len = strlen(*slot);
+	if (!bytes_have_non_ascii(*slot, len))
+		return;
+	char *conv = sys4_source_strdup(*slot);
+	free(*slot);
+	*slot = conv;
+}
+
+static void convert_ain_vm_string(struct string **slot)
+{
+	if (!slot || !*slot || !(*slot)->size)
+		return;
+	struct string *old = *slot;
+	if (!bytes_have_non_ascii(old->text, (size_t)old->size))
+		return;
+	bool cow = old->cow;
+	char *conv = sys4_source_strdup(old->text);
+	struct string *s = cstr_to_string(conv);
+	s->cow = cow;
+	free(conv);
+	free_string(old);
+	*slot = s;
+}
+
+static void convert_ain_variables(struct ain_variable *vars, int count,
+		struct ain_initval *initvals, int nr_initvals)
+{
+	if (!vars || count <= 0)
+		return;
+	for (int i = 0; i < count; i++) {
+		convert_ain_cstr(&vars[i].name);
+		convert_ain_cstr(&vars[i].name2);
+		if (vars[i].has_initval && vars[i].type.data == AIN_STRING && vars[i].initval.s) {
+			char *old_ptr = vars[i].initval.s;
+			convert_ain_cstr(&vars[i].initval.s);
+			if (initvals && vars[i].initval.s != old_ptr) {
+				for (int j = 0; j < nr_initvals; j++) {
+					if (initvals[j].data_type == AIN_STRING &&
+					    initvals[j].global_index == i &&
+					    initvals[j].string_value == old_ptr) {
+						initvals[j].string_value = vars[i].initval.s;
+					}
+				}
+			}
+		}
+	}
+}
+
+static void convert_ain_function_types(struct ain_function_type *types, int count)
+{
+	if (!types || count <= 0)
+		return;
+	for (int i = 0; i < count; i++) {
+		convert_ain_cstr(&types[i].name);
+		convert_ain_variables(types[i].variables, types[i].nr_variables, NULL, 0);
+	}
+}
+
+static void ain_convert_source_utf8_in_place(struct ain *a)
+{
+	if (!a || !sys4_source_is_utf8)
+		return;
+	for (int i = 0; i < a->nr_functions; i++) {
+		convert_ain_cstr(&a->functions[i].name);
+		convert_ain_variables(a->functions[i].vars, a->functions[i].nr_vars, NULL, 0);
+	}
+	convert_ain_variables(a->globals, a->nr_globals, a->global_initvals, a->nr_initvals);
+	for (int i = 0; i < a->nr_structures; i++) {
+		convert_ain_cstr(&a->structures[i].name);
+		convert_ain_variables(a->structures[i].members, a->structures[i].nr_members, NULL, 0);
+		convert_ain_function_types(a->structures[i].iface_methods, a->structures[i].nr_iface_methods);
+	}
+	for (int i = 0; i < a->nr_messages; i++)
+		convert_ain_vm_string(&a->messages[i]);
+	for (int i = 0; i < a->nr_libraries; i++) {
+		convert_ain_cstr(&a->libraries[i].name);
+		for (int j = 0; j < a->libraries[i].nr_functions; j++) {
+			struct ain_hll_function *fn = &a->libraries[i].functions[j];
+			convert_ain_cstr(&fn->name);
+			for (int k = 0; k < fn->nr_arguments; k++)
+				convert_ain_cstr(&fn->arguments[k].name);
+		}
+	}
+	for (int i = 0; i < a->nr_scenario_labels; i++)
+		convert_ain_cstr(&a->scenario_labels[i].name);
+	for (int i = 0; i < a->nr_strings; i++)
+		convert_ain_vm_string(&a->strings[i]);
+	for (int i = 0; i < a->nr_filenames; i++)
+		convert_ain_cstr(&a->filenames[i]);
+	convert_ain_function_types(a->function_types, a->nr_function_types);
+	convert_ain_function_types(a->delegates, a->nr_delegates);
+	for (int i = 0; i < a->nr_global_groups; i++)
+		convert_ain_cstr(&a->global_group_names[i]);
+	for (int i = 0; i < a->nr_enums; i++) {
+		convert_ain_cstr(&a->enums[i].name);
+		for (int j = 0; j < a->enums[i].nr_values; j++)
+			convert_ain_vm_string(&a->enums[i].values[j].symbol);
+	}
+	ain_index_functions(a);
+	ain_index_structures(a);
+	if (a->_string_ht) {
+		ht_free(a->_string_ht);
+		a->_string_ht = NULL;
+	}
+}
+
+static bool ain_preload_text_is_utf8(const char *path)
+{
+	if (!path)
+		return false;
+	clear_preloaded_ain();
+	int err = AIN_SUCCESS;
+	bool prev = sys4_source_is_utf8;
+	sys4_set_source_utf8(false);
+	struct ain *raw = ain_open(path, &err);
+	sys4_set_source_utf8(prev);
+	if (!raw)
+		return false;
+	bool utf8 = ain_content_is_utf8(raw);
+	preloaded_ain = raw;
+	preloaded_ain_path = xstrdup(path);
+	return utf8;
+}
 
 static char *resolve_configured_ain_path(const char *native_ain_path)
 {
@@ -695,11 +950,12 @@ static bool should_enable_utf8_for_ain(const char *ain_path)
 		return true;
 	if (config.text_encoding != TEXT_ENCODING_AUTO)
 		return false;
-	return ain_path ? ain_text_is_utf8(ain_path) : false;
+	return ain_path ? ain_preload_text_is_utf8(ain_path) : false;
 }
 
 static bool config_init_with_ini(const char *ini_path)
 {
+	clear_preloaded_ain();
 	free(resolved_ain_path);
 	resolved_ain_path = NULL;
 	free(config.ain_basename_utf8);
@@ -809,6 +1065,7 @@ static bool config_init_with_dir(const char *dir)
 
 static void config_init_with_ain(const char *ain_path)
 {
+	clear_preloaded_ain();
 	free(resolved_ain_path);
 	resolved_ain_path = NULL;
 	set_utf8_release(should_enable_utf8_for_ain(ain_path));
@@ -879,6 +1136,11 @@ static void usage(void)
 	puts("        --save-folder    Override save folder location");
 	puts("        --save-format    Specify the resume save file format. rsm (default) or json");
 	puts("        --encoding       Override script text encoding: auto (default), sjis, gbk, or utf8");
+	puts("        --fullscreen     Start in fullscreen mode");
+#ifdef ALICEHUB_WINDOWS
+	puts("       xsystem4 --check-opengl");
+	puts("       xsystem4 --render-benchmark[=quick|standard|high] [--benchmark-out <path>]");
+#endif
 #ifdef DEBUGGER_ENABLED
 	puts("        --nodebug        Disable debugger");
 	puts("        --debug          Start in debugger");
@@ -912,6 +1174,7 @@ enum {
 	LOPT_MSGSKIP_DELAY,
 	LOPT_SAVE_FOLDER,
 	LOPT_SAVE_FORMAT,
+	LOPT_FULLSCREEN,
 #ifdef DEBUGGER_ENABLED
 	LOPT_NODEBUG,
 	LOPT_DEBUG,
@@ -1172,7 +1435,19 @@ static void write_crash_report(const char *kind, const char *msg, int sig,
 #if defined(__linux__)
 		ucontext_t *uc = (ucontext_t *)ucontext_ptr;
 		if (uc) {
-#if defined(__aarch64__)
+#if defined(ALICEHUB_MACOS) && defined(__aarch64__)
+			if (uc->uc_mcontext) {
+				cbuf_puts(crash_report_buf, cap, &off, "Registers   : PC=0x");
+				cbuf_put_hex(crash_report_buf, cap, &off, arm_thread_state64_get_pc(uc->uc_mcontext->__ss), 16);
+				cbuf_puts(crash_report_buf, cap, &off, " LR=0x");
+				cbuf_put_hex(crash_report_buf, cap, &off, arm_thread_state64_get_lr(uc->uc_mcontext->__ss), 16);
+				cbuf_puts(crash_report_buf, cap, &off, " SP=0x");
+				cbuf_put_hex(crash_report_buf, cap, &off, arm_thread_state64_get_sp(uc->uc_mcontext->__ss), 16);
+				cbuf_puts(crash_report_buf, cap, &off, " FP=0x");
+				cbuf_put_hex(crash_report_buf, cap, &off, arm_thread_state64_get_fp(uc->uc_mcontext->__ss), 16);
+				cbuf_puts(crash_report_buf, cap, &off, "\n");
+			}
+#elif defined(__aarch64__)
 			cbuf_puts(crash_report_buf, cap, &off, "Registers   : PC=0x");
 			cbuf_put_hex(crash_report_buf, cap, &off, (uint64_t)uc->uc_mcontext.pc, 16);
 			cbuf_puts(crash_report_buf, cap, &off, " LR=0x");
@@ -1417,7 +1692,7 @@ static void error_handler(const char *msg)
 	vm_format_stack_trace(dialog_msg + off, sizeof(dialog_msg) - off, false);
 	const char *no_box = getenv("XSYSTEM4_NO_ERROR_BOX");
 	bool show_box = !no_box || !*no_box || !strcmp(no_box, "0");
-#if !defined(__ANDROID__) && !defined(_WIN32) && !defined(ALICEHUB_IOS)
+#if !defined(__ANDROID__) && !defined(_WIN32) && !defined(ALICEHUB_IOS) && !defined(ALICEHUB_MACOS)
 	if (show_box) {
 		const char *disp = getenv("DISPLAY");
 		const char *wayland = getenv("WAYLAND_DISPLAY");
@@ -1561,11 +1836,22 @@ static struct ain *open_game_ain(const char *path, int *error)
 {
 	if (config.text_encoding != TEXT_ENCODING_AUTO)
 		set_utf8_release(config.text_encoding == TEXT_ENCODING_UTF8);
+	// The INI probe may already have parsed the raw script. Transfer ownership
+	// once, using the final encoding selected by the launcher or user config.
+	if (preloaded_ain && preloaded_ain_path && !strcmp(preloaded_ain_path, path)) {
+		struct ain *script = preloaded_ain;
+		preloaded_ain = NULL;
+		clear_preloaded_ain();
+		if (sys4_source_is_utf8)
+			ain_convert_source_utf8_in_place(script);
+		return script;
+	}
+	clear_preloaded_ain();
 	struct ain *script = ain_open(path, error);
-	if (script && config.text_encoding == TEXT_ENCODING_AUTO && !sys4_source_is_utf8 && ain_content_is_utf8(script)) {
-		ain_free(script);
+	if (script && config.text_encoding == TEXT_ENCODING_AUTO &&
+			!sys4_source_is_utf8 && ain_content_is_utf8(script)) {
 		set_utf8_release(true);
-		script = ain_open(path, error);
+		ain_convert_source_utf8_in_place(script);
 	}
 	return script;
 }
@@ -1595,12 +1881,66 @@ static void configure_game_text(struct ain *ain)
 		set_msgskip_delay(ain, config.msgskip_delay);
 }
 
+#if defined(ALICEHUB_MACOS) || defined(ALICEHUB_WINDOWS)
+#include "modifier_api.h"
+#include "savedata.h"
+/* Offline tools reuse engine serializers without initializing a game or SDL. */
+static int offline_tool(int argc, char **argv)
+{
+    char *json = NULL;
+    if (argc == 4 && !strcmp(argv[2], "read-local")) json = modifier_api_read_local_save_summary(argv[3]);
+    else if (argc == 5 && !strcmp(argv[2], "read-global")) json = modifier_api_read_global_save_summary(argv[3], argv[4]);
+    else if (argc == 5 && !strcmp(argv[2], "write-local")) return modifier_api_write_local_save_mod(argv[3], argv[4]) ? 0 : 1;
+    else if (argc == 6 && !strcmp(argv[2], "write-global")) return modifier_api_write_global_save_mod(argv[3], argv[4], argv[5]) ? 0 : 1;
+    else if (argc == 4 && !strcmp(argv[2], "has-state")) return savedata_file_has_xsystem4_only_state(argv[3]) ? 0 : 1;
+    else if (argc == 6 && !strcmp(argv[2], "export-pc")) return savedata_export_pc_file_with_ain(argv[3], argv[4], *argv[5] ? argv[5] : NULL) ? 0 : 1;
+#ifdef ALICEHUB_WINDOWS
+    else if (argc == 5 && !strcmp(argv[2], "read-rsm")) json = modifier_api_read_rsm_comments(argv[3], argv[4]);
+    else if (argc == 6 && !strcmp(argv[2], "write-rsm")) return modifier_api_write_rsm_comments(argv[3], argv[4], argv[5]) ? 0 : 1;
+#endif
+    if (!json) return 1;
+    puts(json); free(json); return 0;
+}
+#endif
+
 #if defined(ALICEHUB_IOS) || defined(__SWITCH__)
 static int run_xsystem4(int argc, char *argv[])
 #else
 int main(int argc, char *argv[])
 #endif
 {
+#ifdef ALICEHUB_WINDOWS
+	if (argc == 2 && !strcmp(argv[1], "--check-opengl"))
+		return gfx_check_opengl();
+	if (argc > 1 && (!strcmp(argv[1], "--render-benchmark") || !strncmp(argv[1], "--render-benchmark=", 19))) {
+		const char *preset = argv[1][18] == '=' ? argv[1] + 19 : "quick";
+		if (argc != 2 && (argc != 4 || strcmp(argv[2], "--benchmark-out")))
+			return 2;
+		return gfx_run_render_benchmark(preset, argc == 4 ? argv[3] : NULL);
+	}
+#endif
+#ifdef ALICEHUB_WINDOWS
+    if (argc > 1 && !strcmp(argv[1], "--offline-tool")) return argc > 2 ? offline_tool(argc, argv) : 1;
+#endif
+#ifdef ALICEHUB_MACOS
+    if (argc > 2 && !strcmp(argv[1], "--mac-tool")) return offline_tool(argc, argv);
+    const char *mac_gamepad = getenv("ALICEHUB_GAMEPAD_JSON");
+    if (mac_gamepad) input_set_gamepad_config_json(mac_gamepad);
+    const char *mac_ctrl = getenv("ALICEHUB_LONG_PRESS_CTRL");
+    input_set_long_press_ctrl(mac_ctrl && !strcmp(mac_ctrl, "1"));
+#endif
+#ifdef ALICEHUB_WINDOWS
+    if (argc == 3 && !strcmp(argv[1], "--identify-save")) {
+        int version;
+        bool encrypted;
+        const char *kind = savedata_identify_save_file(argv[2], &version, &encrypted);
+        if (version)
+            printf("%s %d %s\n", kind, version, encrypted ? "encrypted" : "plain");
+        else
+            puts(kind);
+        return 0;
+    }
+#endif
 #ifdef __ANDROID__
 	static bool sdl_main_entered = false;
 	if (sdl_main_entered) {
@@ -1608,6 +1948,7 @@ int main(int argc, char *argv[])
 		return 0;
 	}
 	sdl_main_entered = true;
+	android_init_dev_logging(argc, argv);
 #endif
 #ifdef __SWITCH__
 	sys_error_handler = switch_startup_error;
@@ -1633,6 +1974,8 @@ int main(int argc, char *argv[])
 	if (sigsetjmp(android_exit_jmp, 0) != 0)
 		return android_clean_return(android_exit_code);
 	android_exit_jmp_active = 1;
+	if (argc == 4 && !strcmp(argv[1], "--render-test"))
+		return android_clean_return(android_render_test(argv[2], argv[3]));
 #endif
 
 	const char *encoding_option = NULL;
@@ -1665,6 +2008,7 @@ int main(int argc, char *argv[])
 			{ "msgskip-delay", required_argument, 0, LOPT_MSGSKIP_DELAY },
 			{ "save-folder",   required_argument, 0, LOPT_SAVE_FOLDER },
 			{ "save-format",   required_argument, 0, LOPT_SAVE_FORMAT },
+			{ "fullscreen",    no_argument,       0, LOPT_FULLSCREEN },
 #ifdef DEBUGGER_ENABLED
 			{ "nodebug",       no_argument,       0, LOPT_NODEBUG },
 			{ "debug",         no_argument,       0, LOPT_DEBUG },
@@ -1742,6 +2086,9 @@ int main(int argc, char *argv[])
 				WARNING("Invalid value for --save-format option: \"%s\"", optarg);
 			}
 			break;
+		case LOPT_FULLSCREEN:
+			config.fullscreen = true;
+			break;
 #ifdef DEBUGGER_ENABLED
 		case LOPT_NODEBUG:
 			dbg_enabled = false;
@@ -1788,6 +2135,7 @@ int main(int argc, char *argv[])
 	ainfile = resolve_configured_ain_path(native_ain_path);
 #if defined(__SWITCH__) || defined(ALICEHUB_LINUX)
 	if (!ainfile || access(ainfile, R_OK) != 0) {
+		clear_preloaded_ain();
 		free(ainfile);
 		ERROR("Cannot read the AIN named by the game configuration");
 	}
@@ -1892,6 +2240,8 @@ int alicehub_switch_engine_main(int argc, char *argv[])
 	optind = 0;
 	if (!setjmp(switch_startup)) {
 		int result = run_xsystem4(argc, argv);
+		mixer_flush_state(true);
+		clear_preloaded_ain();
 		savedir_cleanup_memory_saves();
 		sys_error_handler = NULL;
 		sys_exit_handler = NULL;
@@ -1899,6 +2249,8 @@ int alicehub_switch_engine_main(int argc, char *argv[])
 		set_utf8_release(false);
 		return result;
 	}
+	mixer_flush_state(true);
+	clear_preloaded_ain();
 	savedir_cleanup_memory_saves();
 	sys_error_handler = NULL;
 	sys_exit_handler = NULL;
@@ -1929,6 +2281,7 @@ int xsystem4_main(int argc, char **argv)
 	input_end_session();
 	gfx_fini();
 	asset_manager_fini();
+	clear_preloaded_ain();
 	if (ios_program) {
 		ain_free(ios_program);
 		ios_program = NULL;

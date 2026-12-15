@@ -32,6 +32,7 @@
 #include "system4/rou.h"
 #include "system4/tga.h"
 #include "system4/webp.h"
+#include "system4/string.h"
 
 static cg_base_loader_by_name_fn cg_base_loader_by_name = NULL;
 static cg_base_loader_by_id_fn cg_base_loader_by_id = NULL;
@@ -59,6 +60,26 @@ bool cg_has_base_loader_by_id(void)
 struct cg *cg_load_base_by_name(struct archive *src_ar, const char *name)
 {
 	return (cg_base_loader_by_name && name) ? cg_base_loader_by_name(src_ar, name) : NULL;
+}
+
+// Embedded names in DCF and WebP use the source archive's encoding.
+struct cg *cg_load_base_by_name_bytes(struct archive *ar, const char *name, size_t len)
+{
+	struct string *tmp = (ar && ar->conv ? ar->conv : make_string)(name, len);
+	struct cg *cg = NULL;
+	if (cg_has_base_loader_by_name()) {
+		cg = cg_load_base_by_name(ar, tmp->text);
+	} else if (ar) {
+		char *basename = archive_basename(tmp->text);
+		struct archive_data *data = archive_get_by_basename(ar, basename);
+		free(basename);
+		if (data) {
+			cg = cg_load_data(data);
+			archive_free_data(data);
+		}
+	}
+	free_string(tmp);
+	return cg;
 }
 
 struct cg *cg_load_base_by_id(struct archive *src_ar, int id)

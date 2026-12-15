@@ -43,6 +43,9 @@
 #ifdef ALICEHUB_IOS
 #include "EnginePlatform.h"
 #endif
+#ifdef _WIN32
+#include "manual_win32.h"
+#endif
 
 static int SystemService_GetMixerName(int n, struct string **name)
 {
@@ -92,6 +95,8 @@ static const char *game_version_text(void)
 		return "8938gohds983ogh1223fg086qirkcvn36";
 	if (game_haharanman)
 		return "bmjr78365hd5ghd2337fh2jf";
+	if (game_okusama_healing_touch)
+		return "fea6gb546arj74io6usdfh6104";
 	if (game_okusama)
 		return "0000004fn0000d6e000097tn9000";
 	if (game_night_remaster)
@@ -612,13 +617,14 @@ static void SystemService_OpenPlayingManual(void) {
 	}
 
 #ifdef _WIN32
-	const char *prefix = "file:///";
-	char *path_component = real_path;
+	wchar_t *path = utf8_to_wchar(real_path);
+	if (!open_manual_win32(path)) {
+		WARNING("Failed to open manual at '%s'", real_path);
+	}
+	free(path);
 #else
 	const char *prefix = "file://";
 	char *path_component = percent_encode(real_path);
-	free(real_path);
-#endif
 	char *url = xmalloc(strlen(prefix) + strlen(path_component) + 1);
 	strcpy(url, prefix);
 	strcat(url, path_component);
@@ -629,6 +635,8 @@ static void SystemService_OpenPlayingManual(void) {
 
 	free(url);
 	free(path_component);
+#endif
+	free(real_path);
 #endif
 }
 #endif

@@ -299,7 +299,9 @@ static bool ain_sa_analyze_frame(const struct ain *a, int fno, uint32_t pause_ip
 			break;
 		}
 		if (nr_ins >= cap) {
-			if (cap >= 262144) {
+			/* Giant generated ADV dispatchers (e.g. Rance 03 / Evenicle
+			 * CADVCallFunction@SYS_ADV_CallFunction) exceed 262,144 instructions. */
+			if (cap >= 4194304) {
 				decode_ok = false;
 				break;
 			}

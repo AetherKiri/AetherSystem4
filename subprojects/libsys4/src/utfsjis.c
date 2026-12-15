@@ -1134,6 +1134,132 @@ int sjis_index(const char *_src, int index)
 	return src[i] ? i : -1;
 }
 
+#if defined(__ANDROID__) || defined(_WIN32)
+/*
+ * Dynamic 2-byte Unicode side-table for in-place AI translation injection.
+ *
+ * When a Japanese Shift-JIS game receives translated Simplified Chinese / Korean /
+ * non-SJIS Unicode characters, each unrepresentable codepoint is mapped into an
+ * unused 2-byte high-bit PUA slot (lead in 0xEB..0xF9 / 0xFD..0xFE, trail in
+ * 0x80..0xFC for SJIS; lead in 0xAA..0xAF, trail in 0xA1..0xFE for GBK).
+ * Every VM string op (SJIS_2BYTE, S_LENGTH, S_GETPART, PartsEngine) treats these
+ * bytes as standard 2-byte full-width characters, while cjk_char2unicode_impl
+ * recovers the exact Unicode codepoint for FreeType rendering.
+ */
+#define DYN_SJIS_TRAILS 125u
+#define DYN_SJIS_SLOTS (17u * DYN_SJIS_TRAILS)
+#define DYN_GBK_TRAILS 94u
+/* Reserve the leading 16 codes (0xAAA1..0xAAB0) so dynamic Unicode slots never
+ * collide with static gbk_extras[] (0xAAA1..0xAAA4). */
+#define DYN_GBK_RESERVED 16u
+#define DYN_GBK_SLOTS (6u * DYN_GBK_TRAILS - DYN_GBK_RESERVED)
+
+static int dyn_unicode_active = 0;
+#ifdef _WIN32
+static SRWLOCK dyn_unicode_lock = SRWLOCK_INIT;
+#define dyn_lock() AcquireSRWLockExclusive(&dyn_unicode_lock)
+#define dyn_unlock() ReleaseSRWLockExclusive(&dyn_unicode_lock)
+#else
+static pthread_mutex_t dyn_unicode_lock = PTHREAD_MUTEX_INITIALIZER;
+#define dyn_lock() pthread_mutex_lock(&dyn_unicode_lock)
+#define dyn_unlock() pthread_mutex_unlock(&dyn_unicode_lock)
+#endif
+static uint32_t dyn_sjis_u[DYN_SJIS_SLOTS];
+static uint32_t dyn_sjis_clock[DYN_SJIS_SLOTS];
+static uint32_t dyn_gbk_u[DYN_GBK_SLOTS];
+static uint32_t dyn_gbk_clock[DYN_GBK_SLOTS];
+static uint32_t dyn_lru_tick = 0;
+
+static int dyn_slot_index(uint8_t b1, uint8_t b2, bool gbk)
+{
+	if (gbk) {
+		if (b1 >= 0xaa && b1 <= 0xaf && b2 >= 0xa1 && b2 <= 0xfe) {
+			unsigned raw = (unsigned)(b1 - 0xaa) * DYN_GBK_TRAILS + (unsigned)(b2 - 0xa1);
+			if (raw < DYN_GBK_RESERVED)
+				return -1;
+			return (int)(raw - DYN_GBK_RESERVED);
+		}
+		return -1;
+	}
+	if (b2 < 0x80 || b2 > 0xfc)
+		return -1;
+	if (b1 >= 0xeb && b1 <= 0xf9)
+		return (int)((b1 - 0xeb) * DYN_SJIS_TRAILS + (b2 - 0x80));
+	if (b1 >= 0xfd && b1 <= 0xfe)
+		return (int)((15u + (b1 - 0xfd)) * DYN_SJIS_TRAILS + (b2 - 0x80));
+	return -1;
+}
+
+static uint16_t dyn_slot_to_bytes(int slot, bool gbk)
+{
+	if (gbk) {
+		int raw = slot + (int)DYN_GBK_RESERVED;
+		uint8_t b1 = (uint8_t)(0xaa + (raw / (int)DYN_GBK_TRAILS));
+		uint8_t b2 = (uint8_t)(0xa1 + (raw % (int)DYN_GBK_TRAILS));
+		return (uint16_t)((b1 << 8) | b2);
+	}
+	int lead_idx = slot / (int)DYN_SJIS_TRAILS;
+	uint8_t b1 = (lead_idx < 15) ? (uint8_t)(0xeb + lead_idx) : (uint8_t)(0xfd + (lead_idx - 15));
+	uint8_t b2 = (uint8_t)(0x80 + (slot % (int)DYN_SJIS_TRAILS));
+	return (uint16_t)((b1 << 8) | b2);
+}
+
+static uint32_t dyn_unicode_lookup(uint8_t b1, uint8_t b2, bool gbk)
+{
+	int idx = dyn_slot_index(b1, b2, gbk);
+	if (idx < 0)
+		return 0;
+	return gbk
+		? __atomic_load_n(&dyn_gbk_u[idx], __ATOMIC_ACQUIRE)
+		: __atomic_load_n(&dyn_sjis_u[idx], __ATOMIC_ACQUIRE);
+}
+
+static uint16_t dyn_unicode_alloc(uint32_t u, bool gbk)
+{
+	uint32_t *table = gbk ? dyn_gbk_u : dyn_sjis_u;
+	uint32_t *clocks = gbk ? dyn_gbk_clock : dyn_sjis_clock;
+	size_t cap = gbk ? DYN_GBK_SLOTS : DYN_SJIS_SLOTS;
+
+	dyn_lock();
+	uint32_t tick = ++dyn_lru_tick;
+	int empty_idx = -1;
+	int oldest_idx = 0;
+	uint32_t oldest_tick = UINT32_MAX;
+	for (size_t i = 0; i < cap; i++) {
+		if (table[i] == u) {
+			clocks[i] = tick;
+			dyn_unlock();
+			return dyn_slot_to_bytes((int)i, gbk);
+		}
+		if (table[i] == 0) {
+			if (empty_idx < 0)
+				empty_idx = (int)i;
+		} else if (clocks[i] < oldest_tick) {
+			oldest_tick = clocks[i];
+			oldest_idx = (int)i;
+		}
+	}
+	int chosen = (empty_idx >= 0) ? empty_idx : oldest_idx;
+	__atomic_store_n(&table[chosen], u, __ATOMIC_RELEASE);
+	clocks[chosen] = tick;
+	__atomic_store_n(&dyn_unicode_active, 1, __ATOMIC_RELEASE);
+	dyn_unlock();
+	return dyn_slot_to_bytes(chosen, gbk);
+}
+
+void sys4_dyn_unicode_reset(void)
+{
+	dyn_lock();
+	memset(dyn_sjis_u, 0, sizeof(dyn_sjis_u));
+	memset(dyn_sjis_clock, 0, sizeof(dyn_sjis_clock));
+	memset(dyn_gbk_u, 0, sizeof(dyn_gbk_u));
+	memset(dyn_gbk_clock, 0, sizeof(dyn_gbk_clock));
+	dyn_lru_tick = 0;
+	__atomic_store_n(&dyn_unicode_active, 0, __ATOMIC_RELEASE);
+	dyn_unlock();
+}
+#endif
+
 static char *cjk_char2unicode_impl(const char *_src, int *dst, bool gbk, bool use_mai)
 {
 	const uint8_t *src = (const uint8_t*)_src;
@@ -1141,6 +1267,15 @@ static char *cjk_char2unicode_impl(const char *_src, int *dst, bool gbk, bool us
 		*dst = *src;
 		return (char*)src + 1;
 	}
+#if defined(__ANDROID__) || defined(_WIN32)
+	if (__atomic_load_n(&dyn_unicode_active, __ATOMIC_RELAXED) && src[1] != '\0') {
+		uint32_t dyn_u = dyn_unicode_lookup(src[0], src[1], (!use_mai && gbk));
+		if (dyn_u) {
+			*dst = (int)dyn_u;
+			return (char*)src + 2;
+		}
+	}
+#endif
 	if (!use_mai && gbk) {
 		if (*src == 0x80) { *dst = 0x20ac; return (char*)src + 1; }
 		if (*src >= 0x81 && *src <= 0xfe && src[1] >= 0x40 && src[1] <= 0xfe) {
@@ -2370,6 +2505,72 @@ static char *utf2cjk_impl(const char *_src, size_t len, bool gbk, bool use_mai) 
 char *utf2cjk(const char *_src, size_t len, bool gbk) {
 	return utf2cjk_impl(_src, len, gbk, false);
 }
+
+#if defined(__ANDROID__) || defined(_WIN32)
+char *sys4_utf8_to_vm_inject(const char *_src, size_t len)
+{
+	if (!_src)
+		return NULL;
+	const uint8_t *src = (const uint8_t *)_src;
+	if (!len)
+		len = strlen(_src);
+	const uint8_t *end = src + len;
+	uint8_t *dst = xmalloc(len * 2 + 1);
+	uint8_t *dstp = dst;
+	const bool gbk = sys4_text_is_gbk;
+	const bool use_mai = sys4_mai_active;
+
+	while (src < end && *src) {
+		if (*src <= 0x7f) {
+			uint8_t ch = *src++;
+			if (ch == '\r')
+				continue;
+			if (ch == '\n')
+				ch = ' ';
+			*dstp++ = ch;
+			continue;
+		}
+		uint32_t u = 0;
+		if ((*src & 0xe0) == 0xc0 && src + 1 < end && (src[1] & 0xc0) == 0x80) {
+			u = ((uint32_t)(src[0] & 0x1f) << 6) | (uint32_t)(src[1] & 0x3f);
+			src += 2;
+		} else if ((*src & 0xf0) == 0xe0 && src + 2 < end &&
+				(src[1] & 0xc0) == 0x80 && (src[2] & 0xc0) == 0x80) {
+			u = ((uint32_t)(src[0] & 0x0f) << 12) |
+				((uint32_t)(src[1] & 0x3f) << 6) |
+				(uint32_t)(src[2] & 0x3f);
+			src += 3;
+		} else if ((*src & 0xf8) == 0xf0 && src + 3 < end &&
+				(src[1] & 0xc0) == 0x80 && (src[2] & 0xc0) == 0x80 && (src[3] & 0xc0) == 0x80) {
+			u = ((uint32_t)(src[0] & 0x07) << 18) |
+				((uint32_t)(src[1] & 0x3f) << 12) |
+				((uint32_t)(src[2] & 0x3f) << 6) |
+				(uint32_t)(src[3] & 0x3f);
+			src += 4;
+		} else {
+			src++;
+			while (src < end && (*src & 0xc0) == 0x80)
+				src++;
+			*dstp++ = '?';
+			continue;
+		}
+
+		int c = (u <= 0xffff) ? cjk_encode_codepoint_impl((int)u, gbk, use_mai) : 0;
+		if (c > 0xff) {
+			*dstp++ = (uint8_t)(c >> 8);
+			*dstp++ = (uint8_t)(c & 0xff);
+		} else if (c > 0) {
+			*dstp++ = (uint8_t)(c & 0xff);
+		} else {
+			uint16_t slot = dyn_unicode_alloc(u, (!use_mai && gbk));
+			*dstp++ = (uint8_t)(slot >> 8);
+			*dstp++ = (uint8_t)(slot & 0xff);
+		}
+	}
+	*dstp = '\0';
+	return (char *)dst;
+}
+#endif
 
 static bool bytes_are_valid_utf8_non_ascii(const uint8_t *s, size_t len)
 {

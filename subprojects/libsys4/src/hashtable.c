@@ -193,3 +193,27 @@ struct ht_slot *ht_put_int(struct hash_table *ht, int key, void *dflt)
 	ht->buckets[k]->slots[i].value = dflt;
 	return &ht->buckets[k]->slots[i];
 }
+
+void ht_remove_int(struct hash_table *ht, int key)
+{
+	if (!ht)
+		return;
+	unsigned int k = int_hash(key) & (ht->nr_buckets - 1);
+	struct ht_bucket *b = ht->buckets[k];
+	if (!b)
+		return;
+	for (size_t i = 0; i < b->nr_slots; i++) {
+		if (b->slots[i].ikey == key) {
+			b->nr_slots--;
+			if (b->nr_slots == 0) {
+				free(b);
+				ht->buckets[k] = NULL;
+			} else {
+				if (i < b->nr_slots)
+					b->slots[i] = b->slots[b->nr_slots];
+				ht->buckets[k] = xrealloc(b, sizeof(struct ht_bucket) + sizeof(struct ht_slot) * b->nr_slots);
+			}
+			return;
+		}
+	}
+}

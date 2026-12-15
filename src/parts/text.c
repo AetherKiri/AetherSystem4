@@ -156,7 +156,7 @@ struct parts_glyph_cache_entry {
 	Texture t;
 	Texture t_edge;
 	Point pad;
-	int advance;
+	float advance;
 	int height;
 	int refcount;
 	int prev_lru;
@@ -393,7 +393,7 @@ static const char *parts_text_append_display_char(struct parts_text *t, const ch
 			ch->t = e->t;
 			ch->t_edge = e->t_edge;
 			ch->pad = e->pad;
-			ch->advance = e->advance;
+			ch->advance = t->use_float_coordinates ? e->advance : ceilf(e->advance);
 			ch->cache_idx = idx;
 			line->width += ch->advance;
 			line->height = max(line->height, e->height);
@@ -448,7 +448,7 @@ static const char *parts_text_append_display_char(struct parts_text *t, const ch
 			gfx_render_text_edge_only(&e->t_edge, (float)pad_x, pad_y, glyph_bytes, &eff_ts);
 		}
 		gfx_init_texture_rgba(&e->t, tex_w, tex_h, (SDL_Color){0,0,0,0});
-		e->advance = ceilf(gfx_render_text_core_only(&e->t, (float)pad_x, pad_y, glyph_bytes, &eff_ts));
+		e->advance = gfx_render_text_core_only(&e->t, (float)pad_x, pad_y, glyph_bytes, &eff_ts);
 		e->pad = pad;
 		e->height = height;
 		e->key = key;
@@ -461,7 +461,7 @@ static const char *parts_text_append_display_char(struct parts_text *t, const ch
 		ch->t = e->t;
 		ch->t_edge = e->t_edge;
 		ch->pad = pad;
-		ch->advance = e->advance;
+		ch->advance = t->use_float_coordinates ? e->advance : ceilf(e->advance);
 		ch->cache_idx = slot;
 	} else {
 		memset(&ch->t_edge, 0, sizeof(ch->t_edge));
@@ -470,7 +470,9 @@ static const char *parts_text_append_display_char(struct parts_text *t, const ch
 			gfx_render_text_edge_only(&ch->t_edge, (float)pad_x, pad_y, glyph_bytes, &eff_ts);
 		}
 		gfx_init_texture_rgba(&ch->t, tex_w, tex_h, (SDL_Color){0,0,0,0});
-		ch->advance = ceilf(gfx_render_text_core_only(&ch->t, (float)pad_x, pad_y, glyph_bytes, &eff_ts));
+		ch->advance = gfx_render_text_core_only(&ch->t, (float)pad_x, pad_y, glyph_bytes, &eff_ts);
+		if (!t->use_float_coordinates)
+			ch->advance = ceilf(ch->advance);
 		ch->pad = pad;
 		ch->cache_idx = -1;
 	}
@@ -811,18 +813,75 @@ bool PE_SetPartsFontEdgeWeight(int parts_no, float edge_weight, int state)
 	return true;
 }
 
-bool PE_SetTextCharSpace(int parts_no, int char_space, int state)
+static bool set_text_spacing(int parts_no, float char_space, int state)
 {
-	if (!parts_state_valid(--state))
+	if (!parts_state_valid(--state) || !isfinite(char_space))
 		return false;
 
 	struct parts *parts = parts_get(parts_no);
 	struct parts_text *text = parts_get_text(parts, state);
-	if (text->ts.font_spacing == char_space)
-		return true;
-	text->ts.font_spacing = char_space;
-	parts_text_rerender(parts, text);
+	if (text->ts.font_spacing != char_space) {
+		text->ts.font_spacing = char_space;
+		parts_text_rerender(parts, text);
+	}
 	return true;
+}
+
+bool PE_SetTextCharSpace(int parts_no, int char_space, int state)
+{
+	return set_text_spacing(parts_no, char_space, state);
+}
+
+void PE_SetTextCharSpaceFloat(int parts_no, float char_space, int state)
+{
+	set_text_spacing(parts_no, char_space, state);
+}
+
+static void set_text_scale_x(int parts_no, float scale, int state, bool space)
+{
+	if (!parts_state_valid(--state) || !isfinite(scale) || scale < 0 || scale > 32)
+		return;
+	struct parts *parts = parts_get(parts_no);
+	struct parts_text *text = parts_get_text(parts, state);
+	float *dst = space ? &text->ts.space_scale_x : &text->ts.scale_x;
+	if (*dst != scale) {
+		*dst = scale;
+		parts_text_rerender(parts, text);
+	}
+}
+
+void PE_SetTextScaleX(int parts_no, float scale, int state)
+{
+	set_text_scale_x(parts_no, scale, state, false);
+}
+
+void PE_SetTextSpaceScaleX(int parts_no, float scale, int state)
+{
+	set_text_scale_x(parts_no, scale, state, true);
+}
+
+void PE_SetTextXOffset(int parts_no, float offset, int state)
+{
+	if (!parts_state_valid(--state) || !isfinite(offset))
+		return;
+	struct parts *parts = parts_get(parts_no);
+	struct parts_text *text = parts_get_text(parts, state);
+	if (text->x_offset != offset) {
+		text->x_offset = offset;
+		parts_dirty(parts);
+	}
+}
+
+void PE_SetTextUseFloatCoordinates(int parts_no, bool enable, int state)
+{
+	if (!parts_state_valid(--state))
+		return;
+	struct parts *parts = parts_get(parts_no);
+	struct parts_text *text = parts_get_text(parts, state);
+	if (text->use_float_coordinates != enable) {
+		text->use_float_coordinates = enable;
+		parts_text_rerender(parts, text);
+	}
 }
 
 bool PE_SetTextLineSpace(int parts_no, int line_space, int state)

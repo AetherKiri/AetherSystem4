@@ -49,6 +49,10 @@
 #include "vm/page.h"
 #include "vm/v12.h"
 #include "xsystem4.h"
+#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
+#include "hub/runtime_menu.h"
+#include "hub/runtime_menu_engines.h"
+#endif
 #include "ain_stack_analysis.inc"
 
 static inline int32_t lint_clamp(int64_t n)
@@ -1294,8 +1298,12 @@ static void delegate_call(int dg_no, int return_address)
 			i += w - 1;
 		}
 
-		set_struct_page(obj);
-		heap[slot].page->local.struct_ptr = obj;
+		/* Match native Windows Sys42/Sys43 DG_CALL: free-function targets (obj < 0)
+		 * dispatch as a plain function call without pushing onto struct_page_stack. */
+		if (obj >= 0) {
+			set_struct_page(obj);
+			heap[slot].page->local.struct_ptr = obj;
+		}
 	} else {
 		if (frame) {
 			dg_call_stack_ptr--;
@@ -1486,8 +1494,27 @@ void vm_system_call(int code)
 		char *utf = cjk_dialog_text_to_utf8(str->text, str->size);
 #ifdef XSYSTEM4_EMBEDDED
 		xsystem4_host_message_box("xsystem4", utf, 0);
+#elif defined(__SWITCH__)
+		if (switch_menu4_info_dialog("xsystem4", utf, "OK")) {
+			input_reset_after_runtime_menu();
+			if (!switch_menu_lifecycle_pending())
+				gfx_swap();
+		} else {
+			WARNING("Error displaying Switch message overlay: %s", utf);
+		}
 #else
-		SDL_ShowSimpleMessageBox(0, "xsystem4", utf, NULL);
+		if (SDL_ShowSimpleMessageBox(0, "xsystem4", utf, NULL) != 0) {
+#ifdef ALICEHUB_RUNTIME_MENU
+			if (switch_menu4_info_dialog("xsystem4", utf, "OK")) {
+				input_reset_after_runtime_menu();
+				if (!switch_menu_lifecycle_pending())
+					gfx_swap();
+			} else
+#endif
+			{
+				WARNING("Error displaying message box: %s", utf);
+			}
+		}
 #endif
 		free(utf);
 		// XXX: caller S_POPs
@@ -1500,6 +1527,17 @@ void vm_system_call(int code)
 
 #ifdef XSYSTEM4_EMBEDDED
 		result = xsystem4_host_message_box("xsystem4", utf, 1);
+#elif defined(__SWITCH__)
+		bool confirmed = false;
+		if (switch_menu4_confirm_dialog("xsystem4", utf, "OK", "Cancel", &confirmed)) {
+			result = confirmed ? 1 : 0;
+			input_reset_after_runtime_menu();
+			if (!switch_menu_lifecycle_pending())
+				gfx_swap();
+		} else {
+			WARNING("Error displaying Switch confirmation overlay");
+			result = 0;
+		}
 #else
 		const SDL_MessageBoxData mbox = {
 			SDL_MESSAGEBOX_INFORMATION,
@@ -1511,7 +1549,18 @@ void vm_system_call(int code)
 			NULL
 		};
 		if (SDL_ShowMessageBox(&mbox, &result)) {
-			WARNING("Error displaying message box");
+#ifdef ALICEHUB_RUNTIME_MENU
+			bool confirmed = false;
+			if (switch_menu4_confirm_dialog("xsystem4", utf, "OK", "Cancel", &confirmed)) {
+				result = confirmed ? 1 : 0;
+				input_reset_after_runtime_menu();
+				if (!switch_menu_lifecycle_pending())
+					gfx_swap();
+			} else
+#endif
+			{
+				WARNING("Error displaying message box");
+			}
 		}
 #endif
 		free(utf);
@@ -2070,13 +2119,46 @@ static enum opcode execute_instruction(enum opcode opcode)
 			VM_ERROR("Invalid message index: %d", get_argument(0));
 		if (config.echo)
 			echo_message(get_argument(0));
-		if (ain->msgf < 0)
+#if defined(__ANDROID__) || defined(_WIN32)
+		struct string *injected_msg = NULL;
+		if (unlikely(text_inject_is_enabled())) {
+			int msg_idx = get_argument(0);
+			struct string *msg_str = ain->messages[msg_idx];
+			if (msg_str && msg_str->size > 0) {
+#ifdef __ANDROID__
+				// Start non-blocking lookahead BEFORE waiting on the current line so
+				// line 0 and upcoming lines translate in parallel on cold scenes.
+				text_inject_prefetch_vm_strings(ain->messages, msg_idx + 1, ain->nr_messages);
+#endif
+				injected_msg = text_inject_translate_vm_string(msg_str->text, (size_t)msg_str->size);
+			}
+		} else if (unlikely(text_capture_is_enabled())) {
+			struct string *msg_str = ain->messages[get_argument(0)];
+			if (msg_str && msg_str->size > 0)
+				text_capture_push_vm_string(msg_str->text, (size_t)msg_str->size);
+		}
+#endif
+		if (ain->msgf < 0) {
+#if defined(__ANDROID__) || defined(_WIN32)
+			if (injected_msg)
+				free_string(injected_msg);
+#endif
 			break;
-		if (ain->msgf >= ain->nr_functions || !ain->functions[ain->msgf].address)
+		}
+		if (ain->msgf >= ain->nr_functions || !ain->functions[ain->msgf].address) {
+#if defined(__ANDROID__) || defined(_WIN32)
+			if (injected_msg)
+				free_string(injected_msg);
+#endif
 			VM_ERROR("Invalid message handler: %d", ain->msgf);
+		}
 		stack_push(get_argument(0));
 		stack_push(ain->nr_messages);
+#if defined(__ANDROID__) || defined(_WIN32)
+		stack_push_string(injected_msg ? injected_msg : string_ref(ain->messages[get_argument(0)]));
+#else
 		stack_push_string(string_ref(ain->messages[get_argument(0)]));
+#endif
 		function_call(ain->msgf, instr_ptr + instruction_width(_MSG));
 		break;
 	}

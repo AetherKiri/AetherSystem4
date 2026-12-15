@@ -1023,6 +1023,7 @@ int main(void) {{
 
     def test_ios_freetype_glyph_fallback_on_load_error(self):
         fn_for_char = extract_function("src/font_freetype.c", "ft_font_for_char")
+        fn_display_code = extract_function("src/font_freetype.c", "ft_display_code")
         fn_get_glyph = extract_function("src/font_freetype.c", "ft_font_get_glyph")
         fn_kerning = extract_function("src/font_freetype.c", "ft_font_size_char_kerning")
         harness = r"""
@@ -1104,8 +1105,12 @@ static FT_Error FT_Get_Kerning(FT_Face face, FT_UInt l, FT_UInt r, unsigned mode
 
 static FT_UInt FT_Get_Char_Index(FT_Face face, uint32_t code)
 {
+    if (code == 0x2764)
+        return face->id == 3 ? 88 : 0;
+    if (code == 0x2665)
+        return face->id == 2 ? 77 : 0;
     if (face->id == 1) {
-        // Primary (PingFang HVF): reports non-zero cmap index for all tested codepoints.
+        // Primary (PingFang HVF): reports non-zero cmap index for other codepoints.
         return 42;
     }
     // Fallback (HanaMinA): has 0x6218, 'A', and 0x9998; lacks 0x9999.
@@ -1137,7 +1142,7 @@ static FT_Error FT_Load_Char(FT_Face face, uint32_t code, int flags)
         face->glyph->advance.x = 12 * 64; // > cell_w (8) + 0.5 -> triggers non-square retry
         return 0;
     }
-    if (code == 0x6218) {
+    if (code == 0x6218 || code == 0x2665) {
         face->glyph->bitmap.width = 2;
         face->glyph->bitmap.rows = 2;
         face->glyph->bitmap.pitch = 2;
@@ -1175,7 +1180,7 @@ static Rectangle init_glyph_texture(Texture *dst, FT_Bitmap *glyph, int left, in
     last_rendered_from_fallback = 1;
     return (Rectangle){4, 4, 16, 24};
 }
-""" + fn_for_char + "\n" + fn_get_glyph + "\n" + fn_kerning + r"""
+""" + fn_for_char + "\n" + fn_display_code + "\n" + fn_get_glyph + "\n" + fn_kerning + r"""
 
 int main(void)
 {
@@ -1220,6 +1225,15 @@ int main(void)
     float adv_miss = ft_font_size_char_kerning(&fsize, 0x9999, 0x6218);
     assert(primary_adv_calls == 2 && fallback_adv_calls == 1);
     assert(kerning_calls == 0 && adv_miss == 0.0f);
+
+    // 7. Use the same substitute for drawing and measurement, only if needed.
+    assert(ft_display_code(&primary, 0x2764) == 0x2665);
+    assert(ft_font_get_glyph(&fsize, &g, 0x2764, FONT_WEIGHT_NORMAL));
+    assert(ft_font_size_char_kerning(&fsize, 0x2764, 'A') == 16.0f);
+    fallback_face.id = 3;
+    assert(ft_display_code(&primary, 0x2764) == 0x2764);
+    primary.fallback = NULL;
+    assert(ft_display_code(&primary, 0x2764) == 0x2764);
 
     return 0;
 }

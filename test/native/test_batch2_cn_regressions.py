@@ -108,6 +108,25 @@ _Noreturn void _vm_error(const char *fmt, ...) {{ abort(); }}
 {fn_scnlist}
 
 int main(void) {{
+    // The translated Pure Love Route script checks substrings of the
+    // English executable's version text before opening its title screen.
+    struct ain *pure = ain_new(14, 0);
+    ain_add_function(pure, "AdvGauge@UpdatePregnancy");
+    ain_add_struct(pure, "CharaStatusList");
+    ain_add_global(pure, "g_resources");
+    ain_add_string(pure, "b544iofea");
+    config.game_name = strdup("translated");
+    apply_game_specific_hacks(pure);
+    assert(game_okusama && game_okusama_healing_touch);
+    struct string *version = SystemService_GetGameVersionByText();
+    const char *text = version->text;
+    assert(strlen(text) > 16 && text[16] == text[3]);
+    assert(!strncmp(text + 5, "b54", 3) && !strncmp(text + 13, "4io", 3));
+    assert(!strncmp(text, "fea", 3));
+    free_string(version);
+    ain_free(pure);
+    free(config.game_name);
+
     // 1. Okusama CN: v14 + AdvGauge@UpdatePregnancy + "4fnd6e97tn9"
     struct ain *oku = ain_new(14, 0);
     ain_add_function(oku, "AdvGauge@UpdatePregnancy");
@@ -117,7 +136,7 @@ int main(void) {{
     config.view_height = 600;
     sys4_set_text_gbk(false);
     apply_game_specific_hacks(oku);
-    assert(game_okusama == true);
+    assert(game_okusama && !game_okusama_healing_touch);
     assert(game_evenicle2 == false && game_haharanman == false);
     assert(config.view_width == 1280 && config.view_height == 720);
     struct string *v = SystemService_GetGameVersionByText();

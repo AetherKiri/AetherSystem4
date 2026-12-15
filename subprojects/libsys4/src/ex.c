@@ -1478,6 +1478,8 @@ static bool ex_table_ensure_row_hash(struct ex_table *t, int col, enum ex_value_
 	uint32_t mask = cap - 1u;
 	uint32_t *slots = xcalloc(cap, sizeof(uint32_t));
 	for (uint32_t row = 0; row < t->nr_rows; row++) {
+		if (t->rows[row][col].type != type)
+			continue;
 		uint32_t h;
 		if (type == EX_INT) {
 			h = ex_hash_int(t->rows[row][col].i);
@@ -1535,7 +1537,7 @@ int ex_row_at_int_key(struct ex_table *t, int key)
 		uint32_t pos = ex_hash_int(key) & mask;
 		while (t->row_hash_slots[pos]) {
 			uint32_t row = t->row_hash_slots[pos] - 1u;
-			if (t->rows[row][col].i == key)
+			if (t->rows[row][col].type == EX_INT && t->rows[row][col].i == key)
 				return (int)row;
 			pos = (pos + 1u) & mask;
 		}
@@ -1543,7 +1545,7 @@ int ex_row_at_int_key(struct ex_table *t, int key)
 	}
 
 	for (unsigned row = 0; row < t->nr_rows; row++) {
-		if (t->rows[row][col].i == key) {
+		if (t->rows[row][col].type == EX_INT && t->rows[row][col].i == key) {
 			return row;
 		}
 	}
@@ -1564,13 +1566,17 @@ int ex_row_at_string_key(struct ex_table *t, const char *key)
 		uint32_t pos = ex_hash_name(key, len) & mask;
 		while (t->row_hash_slots[pos]) {
 			uint32_t row = t->row_hash_slots[pos] - 1u;
-			struct string *s = t->rows[row][col].s;
-			if (s && (size_t)s->size == len && !memcmp(s->text, key, len))
-				return (int)row;
+			if (t->rows[row][col].type == EX_STRING) {
+				struct string *s = t->rows[row][col].s;
+				if (s && (size_t)s->size == len && !memcmp(s->text, key, len))
+					return (int)row;
+			}
 			pos = (pos + 1u) & mask;
 		}
 	} else {
 		for (unsigned row = 0; row < t->nr_rows; row++) {
+			if (t->rows[row][col].type != EX_STRING)
+				continue;
 			struct string *s = t->rows[row][col].s;
 			if (s && (size_t)s->size == len && !memcmp(s->text, key, len)) {
 				return row;
@@ -1580,6 +1586,8 @@ int ex_row_at_string_key(struct ex_table *t, const char *key)
 	if (sys4_text_is_gbk) {
 		if (ex_bytes_has_non_ascii(key, len)) {
 			for (unsigned row = 0; row < t->nr_rows; row++) {
+				if (t->rows[row][col].type != EX_STRING)
+					continue;
 				struct string *cell = t->rows[row][col].s;
 				if (cell && ex_cjk_equals_n(cell->text, cell->size, key, len))
 					return row;

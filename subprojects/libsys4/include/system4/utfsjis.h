@@ -70,6 +70,10 @@ extern char* mai_sjis_char2unicode(const char *src, int *dst);
 extern char* mai_sjis2utf(const char *src, size_t len);
 extern char* mai_cjk2utf_strict(const char *src, bool *valid_out);
 extern char* mai_utf2sjis(const char *src, size_t len);
+#if defined(__ANDROID__) || defined(_WIN32)
+extern char* sys4_utf8_to_vm_inject(const char *utf8, size_t len);
+extern void  sys4_dyn_unicode_reset(void);
+#endif
 /* Optional XOR-0x49 UI/EX text dictionary (e.g. NightRemasterDict.dat) */
 extern bool  sys4_load_text_dict_mem(const void *data, size_t size);
 extern bool  sys4_load_text_dict(const char *path);

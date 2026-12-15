@@ -31,13 +31,21 @@
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #ifdef __ANDROID__
+#include <SDL.h>
 #include <jni.h>
+#include <pthread.h>
+#include "input.h"
 #endif
 #if defined(ALICEHUB_IOS) || defined(XSYSTEM4_EMBEDDED)
 #include "sact.h"
 #endif
 #include "vm.h"
 #include "xsystem4.h"
+#ifdef _WIN32
+#include <SDL.h>
+#include "input.h"
+#include "windows/game_translation.h"
+#endif
 
 /*
  * NOTE: There are two different text rendering APIs: SACT2 and DrawGraph.
@@ -118,6 +126,11 @@ static struct font *load_font(enum font_face type)
 #ifdef __ANDROID__
 		"/system/fonts/NotoSansCJK-Regular.ttc",
 		"/system/fonts/NotoSansSC-Regular.otf",
+		"/system/fonts/NotoSansSC-VF.ttf",
+		"/system/fonts/NotoSansHans-Regular.otf",
+		"/system/fonts/SourceHanSansCN-Regular.otf",
+		"/system/fonts/MiSans-Regular.ttf",
+		"/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
 		"/system/fonts/DroidSansFallback.ttf",
 #else
 		"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -145,6 +158,11 @@ static struct font *load_font(enum font_face type)
 
 	struct font *font;
 	bool use_sc_fonts = sys4_text_is_gbk || sys4_has_mai_word_table();
+#ifdef __ANDROID__
+	const char *ai_inject_env = getenv("XSYSTEM4_AI_INJECT_FONTS");
+	if (ai_inject_env && strcmp(ai_inject_env, "1") == 0)
+		use_sc_fonts = true;
+#endif
 	user_font_loaded[type] = false;
 	// user specified font
 	if (config.font_paths[type] && (font = ft_font_load(config.font_paths[type]))) {
@@ -174,6 +192,10 @@ static struct font *load_font(enum font_face type)
 			fallback = load_bundled_font(local_font_paths[type]);
 		if (fallback)
 			ft_font_set_fallback(font, fallback);
+#elif defined(ALICEHUB_WINDOWS)
+		const char *env_fallback = getenv("XSYSTEM4_FONT_FALLBACK");
+		if (env_fallback && *env_fallback && strcmp(env_fallback, config.font_paths[type]) != 0)
+			ft_font_set_fallback(font, ft_font_load(env_fallback));
 #endif
 		return font;
 	}
@@ -222,6 +244,23 @@ static struct font *load_font(enum font_face type)
 	}
 	// installed / relocatable / local default font
 	if ((font = load_bundled_font(local_font_paths[type]))) {
+#ifdef __ANDROID__
+		struct font *fallback = NULL;
+		if (type == FONT_MINCHO) {
+			for (size_t i = 0; i < sizeof(gbk_mincho_paths) / sizeof(gbk_mincho_paths[0]); i++) {
+				if ((fallback = ft_font_load(gbk_mincho_paths[i])))
+					break;
+			}
+		}
+		if (!fallback) {
+			for (size_t i = 0; i < sizeof(gbk_gothic_paths) / sizeof(gbk_gothic_paths[0]); i++) {
+				if ((fallback = ft_font_load(gbk_gothic_paths[i])))
+					break;
+			}
+		}
+		if (fallback)
+			ft_font_set_fallback(font, fallback);
+#endif
 #ifdef ALICEHUB_LINUX
 		const char *env_fallback = getenv("XSYSTEM4_FONT_FALLBACK");
 		if (env_fallback && *env_fallback)
@@ -257,8 +296,17 @@ static bool fnl_uses_ttf_substitute(void)
 {
 	// Only bypass a usable .fnl bitmap library when a user-picked Gothic TTF
 	// actually loaded (get_font() routes .fnl face >= 256 to font_ttf[FONT_GOTHIC]).
+#if defined(__ANDROID__) || defined(_WIN32)
+	if (text_inject_is_enabled())
+		return true;
+#endif
+#ifdef __ANDROID__
+	const char *ai_inject_env = getenv("XSYSTEM4_AI_INJECT_FONTS");
+	if (ai_inject_env && strcmp(ai_inject_env, "1") == 0)
+		return true;
+#endif
 	return sys4_text_is_gbk || sys4_has_mai_word_table() || !config.fnl_path
-		|| user_font_loaded[FONT_GOTHIC];
+		|| (user_font_loaded[FONT_GOTHIC] && !config.prefer_fnl_metrics);
 }
 
 static void set_fnl_substitute_scales(const float *scales, unsigned count)
@@ -449,11 +497,12 @@ static struct font *get_font(unsigned face)
 {
 	if (face > 255) {
 		if (sys4_text_is_gbk || sys4_has_mai_word_table())
-			return font_ttf[0];
+			return font_ttf[FONT_GOTHIC];
 		face -= 256;
 		if (face >= MAX_FNL_FONTS || !font_fnl[face]) {
-			WARNING("Invalid fnl face: %u", face);
-			return font_ttf[0];
+			if (!fnl_uses_ttf_substitute())
+				WARNING("Invalid fnl face: %u", face);
+			return font_ttf[FONT_GOTHIC];
 		}
 		return font_fnl[face];
 	}
@@ -473,16 +522,28 @@ struct font_size *gfx_font_get_size(unsigned face, float size)
 
 static struct font_size *text_style_font_size(struct text_style *ts)
 {
+#if defined(__ANDROID__) || defined(_WIN32)
+	if (ts->font_size && text_inject_is_enabled() &&
+			ts->font_size->font && ts->font_size->font->charmap == CHARMAP_SJIS) {
+		if (fnl_substitute_count == 0)
+			init_fnl_substitute_scale();
+		ts->font_size = NULL;
+	}
+#endif
 	if (ts->font_size)
 		return ts->font_size;
 	return ts->font_size = gfx_font_get_size(ts->face, ts->size);
 }
 
+#ifndef MAX_CACHED_GLYPHS_PER_SIZE
 #ifdef __SWITCH__
 #define MAX_CACHED_GLYPHS_PER_SIZE 1024
 #else
 #define MAX_CACHED_GLYPHS_PER_SIZE 4096
 #endif
+#endif
+
+static uint64_t glyph_lru_clock = 0;
 
 struct glyph_cache_tracker {
 	struct font_size *fs;
@@ -520,24 +581,95 @@ static void free_cached_glyph(void *val)
 	free(g);
 }
 
+struct glyph_evict_entry {
+	int key;
+	struct glyph *g;
+	uint64_t last_used;
+};
+
+struct glyph_evict_list {
+	struct glyph_evict_entry *items;
+	size_t count;
+	size_t cap;
+};
+
+static void collect_glyph_slot(struct ht_slot *slot, void *data)
+{
+	if (!slot || !slot->value)
+		return;
+	struct glyph_evict_list *list = data;
+	if (list->count == list->cap) {
+		size_t ncap = list->cap ? list->cap * 2 : 256;
+		list->items = xrealloc(list->items, ncap * sizeof(*list->items));
+		list->cap = ncap;
+	}
+	struct glyph *g = slot->value;
+	list->items[list->count++] = (struct glyph_evict_entry){
+		.key = slot->ikey,
+		.g = g,
+		.last_used = g->last_used,
+	};
+}
+
+static int compare_glyph_evict_entry(const void *a, const void *b)
+{
+	const struct glyph_evict_entry *ga = a;
+	const struct glyph_evict_entry *gb = b;
+	if (ga->last_used < gb->last_used)
+		return -1;
+	if (ga->last_used > gb->last_used)
+		return 1;
+	if (ga->key < gb->key)
+		return -1;
+	if (ga->key > gb->key)
+		return 1;
+	return 0;
+}
+
+static void evict_oldest_glyphs(struct font_size *size, unsigned *cached_count)
+{
+	struct glyph_evict_list list = {0};
+	ht_foreach(size->glyph_table, collect_glyph_slot, &list);
+	if (list.count == 0) {
+		*cached_count = 0;
+		free(list.items);
+		return;
+	}
+	qsort(list.items, list.count, sizeof(*list.items), compare_glyph_evict_entry);
+	size_t nr_evict = list.count / 4;
+	if (nr_evict == 0)
+		nr_evict = 1;
+	for (size_t i = 0; i < nr_evict; i++)
+		free_cached_glyph(list.items[i].g);
+
+	struct hash_table *new_table = ht_create(MAX_CACHED_GLYPHS_PER_SIZE);
+	for (size_t i = nr_evict; i < list.count; i++) {
+		struct ht_slot *s = ht_put_int(new_table, list.items[i].key, NULL);
+		s->value = list.items[i].g;
+	}
+	ht_free_int(size->glyph_table);
+	size->glyph_table = new_table;
+	*cached_count = (unsigned)(list.count - nr_evict);
+	free(list.items);
+}
+
 static struct glyph *font_get_glyph(struct font_size *size, uint32_t code, enum font_weight weight)
 {
 	if (!size)
 		return NULL;
 	if (!size->glyph_table)
-		size->glyph_table = ht_create(4096);
+		size->glyph_table = ht_create(MAX_CACHED_GLYPHS_PER_SIZE);
 	unsigned *cached_count = get_glyph_cache_count(size);
 	// return cached glyph if available
 	struct ht_slot *slot = ht_put_int(size->glyph_table, code, NULL);
 	if (slot->value)
 		gfx_remap_texture(&((struct glyph*)slot->value)->t[weight]);
-	if (slot->value && ((struct glyph*)slot->value)->t[weight].handle)
+	if (slot->value && ((struct glyph*)slot->value)->t[weight].handle) {
+		((struct glyph*)slot->value)->last_used = ++glyph_lru_clock;
 		return slot->value;
+	}
 	if (!slot->value && *cached_count >= MAX_CACHED_GLYPHS_PER_SIZE) {
-		ht_foreach_value(size->glyph_table, free_cached_glyph);
-		ht_free_int(size->glyph_table);
-		size->glyph_table = ht_create(4096);
-		*cached_count = 0;
+		evict_oldest_glyphs(size, cached_count);
 		slot = ht_put_int(size->glyph_table, code, NULL);
 	}
 	// alloc if necessary
@@ -548,6 +680,7 @@ static struct glyph *font_get_glyph(struct font_size *size, uint32_t code, enum 
 	// render glyph
 	if (!size->font->get_glyph(size, slot->value, code, weight))
 		return NULL;
+	((struct glyph*)slot->value)->last_used = ++glyph_lru_clock;
 	return slot->value;
 }
 
@@ -904,6 +1037,7 @@ void gfx_font_fini(void)
 	free(glyph_cache_trackers);
 	glyph_cache_trackers = NULL;
 	nr_glyph_cache_trackers = cap_glyph_cache_trackers = 0;
+	glyph_lru_clock = 0;
 	memset(fnl_substitute_scales, 0, sizeof(fnl_substitute_scales));
 	fnl_substitute_count = 0;
 	gfx_text_advance_edges = false;
@@ -1081,7 +1215,503 @@ int gfx_user_font_status(void)
 	return __atomic_load_n(&user_font_failed, __ATOMIC_ACQUIRE) ? 3 : 2;
 }
 
+#ifdef _WIN32
+bool text_capture_is_enabled(void)
+{
+	return alicehub_translation_mode() == 'S';
+}
+
+void text_capture_push_vm_string(const char *raw, size_t len)
+{
+	char *utf8 = mai_sjis2utf(raw, len);
+	alicehub_translation_request('S', utf8, NULL);
+	free(utf8);
+}
+
+bool text_inject_is_enabled(void)
+{
+	return alicehub_translation_mode() == 'I';
+}
+
+static bool pump_translation_events(void)
+{
+	SDL_PumpEvents();
+	return !SDL_HasEvent(SDL_QUIT);
+}
+
+struct string *text_inject_translate_vm_string(const char *raw, size_t len)
+{
+	char *utf8 = mai_sjis2utf(raw, len);
+	char *translated = alicehub_translation_request(
+		key_is_down(VK_CONTROL) || msgskip_is_active() ? 'C' : 'I', utf8, pump_translation_events);
+	free(utf8);
+	if (!translated)
+		return NULL;
+	char *encoded = sys4_utf8_to_vm_inject(translated, strlen(translated));
+	free(translated);
+	struct string *result = encoded && *encoded ? make_string(encoded, strlen(encoded)) : NULL;
+	free(encoded);
+	return result;
+}
+#endif
+
 #ifdef __ANDROID__
+#define TEXT_CAPTURE_RING_CAP 64
+#define TEXT_CAPTURE_ENTRY_MAX 4096
+
+struct text_capture_entry {
+	int64_t seq;
+	char kind;
+	char *text;
+	size_t len;
+};
+
+static int text_capture_enabled = 0;
+static int text_inject_enabled = 0;
+static int text_prefetch_enabled = 0;
+static JavaVM *text_inject_jvm = NULL;
+static jclass text_inject_bridge_cls = NULL;
+static jmethodID text_inject_mid = NULL;
+static jmethodID text_inject_begin_mid = NULL;
+static jmethodID text_inject_poll_mid = NULL;
+static jmethodID text_inject_prefetch_mid = NULL;
+static pthread_mutex_t text_inject_jni_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t text_capture_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct text_capture_entry text_capture_ring[TEXT_CAPTURE_RING_CAP];
+static int text_capture_head = 0;
+static int text_capture_count = 0;
+static int64_t text_capture_seq = 0;
+
+bool text_capture_is_enabled(void)
+{
+	return __atomic_load_n(&text_capture_enabled, __ATOMIC_RELAXED) != 0;
+}
+
+bool text_inject_is_enabled(void)
+{
+	return __atomic_load_n(&text_inject_enabled, __ATOMIC_RELAXED) != 0;
+}
+
+static struct string *text_inject_decode_jbytearray(JNIEnv *env, jbyteArray out_arr)
+{
+	if (!out_arr)
+		return NULL;
+	jsize out_len = (*env)->GetArrayLength(env, out_arr);
+	if (out_len <= 0)
+		return NULL;
+	char *out_utf = (char *)malloc((size_t)out_len + 1);
+	if (!out_utf)
+		return NULL;
+	(*env)->GetByteArrayRegion(env, out_arr, 0, out_len, (jbyte *)out_utf);
+	out_utf[out_len] = '\0';
+	struct string *result = NULL;
+	char *encoded = sys4_utf8_to_vm_inject(out_utf, (size_t)out_len);
+	if (encoded && encoded[0] != '\0') {
+		result = make_string(encoded, strlen(encoded));
+	}
+	free(encoded);
+	free(out_utf);
+	return result;
+}
+
+struct string *text_inject_translate_vm_string(const char *raw, size_t len)
+{
+	if (!raw || len == 0 || !text_inject_is_enabled())
+		return NULL;
+
+	JavaVM *jvm = NULL;
+	jclass cls = NULL;
+	jmethodID begin_mid = NULL;
+	jmethodID poll_mid = NULL;
+	jmethodID sync_mid = NULL;
+	pthread_mutex_lock(&text_inject_jni_lock);
+	jvm = text_inject_jvm;
+	cls = text_inject_bridge_cls;
+	begin_mid = text_inject_begin_mid;
+	poll_mid = text_inject_poll_mid;
+	sync_mid = text_inject_mid;
+	pthread_mutex_unlock(&text_inject_jni_lock);
+	if (!jvm || !cls || (!begin_mid && !sync_mid))
+		return NULL;
+
+	char *utf = mai_sjis2utf(raw, len);
+	if (!utf)
+		return NULL;
+	size_t utf_len = strlen(utf);
+	if (utf_len == 0) {
+		free(utf);
+		return NULL;
+	}
+
+	JNIEnv *env = NULL;
+	bool attached = false;
+	jint env_rc = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6);
+	if (env_rc == JNI_EDETACHED) {
+		if ((*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK || !env) {
+			free(utf);
+			return NULL;
+		}
+		attached = true;
+	} else if (env_rc != JNI_OK || !env) {
+		free(utf);
+		return NULL;
+	}
+
+	struct string *result = NULL;
+	jbyteArray in_arr = (*env)->NewByteArray(env, (jsize)utf_len);
+	if (in_arr) {
+		(*env)->SetByteArrayRegion(env, in_arr, 0, (jsize)utf_len, (const jbyte *)utf);
+		jboolean cache_only = (input_get_touch_ctrl_skip() || key_is_down(VK_CONTROL) || msgskip_is_active()) ? JNI_TRUE : JNI_FALSE;
+		if (begin_mid && poll_mid) {
+			jbyteArray out_arr = (jbyteArray)(*env)->CallStaticObjectMethod(env, cls, begin_mid, in_arr, cache_only);
+			bool pending = false;
+			if ((*env)->ExceptionCheck(env)) {
+				(*env)->ExceptionClear(env);
+			} else if (out_arr) {
+				if ((*env)->GetArrayLength(env, out_arr) > 0) {
+					result = text_inject_decode_jbytearray(env, out_arr);
+				} else {
+					pending = true;
+				}
+			}
+			if (out_arr)
+				(*env)->DeleteLocalRef(env, out_arr);
+
+			if (pending && !cache_only) {
+				Uint32 start_ticks = SDL_GetTicks();
+				bool waited_significantly = false;
+				while (text_inject_is_enabled() &&
+				       !input_get_touch_ctrl_skip() &&
+				       !key_is_down(VK_CONTROL) &&
+				       !msgskip_is_active() &&
+				       (Uint32)(SDL_GetTicks() - start_ticks) < 65000U) {
+					SDL_PumpEvents();
+					SDL_Delay(6);
+					if ((Uint32)(SDL_GetTicks() - start_ticks) >= 20U)
+						waited_significantly = true;
+					jbyteArray poll_arr = (jbyteArray)(*env)->CallStaticObjectMethod(env, cls, poll_mid, in_arr);
+					bool still_running = false;
+					if ((*env)->ExceptionCheck(env)) {
+						(*env)->ExceptionClear(env);
+					} else if (poll_arr) {
+						if ((*env)->GetArrayLength(env, poll_arr) > 0) {
+							result = text_inject_decode_jbytearray(env, poll_arr);
+						} else {
+							still_running = true;
+						}
+					}
+					if (poll_arr)
+						(*env)->DeleteLocalRef(env, poll_arr);
+					if (result || !still_running)
+						break;
+				}
+				if (waited_significantly) {
+					input_drain_stale_taps_after_wait();
+				}
+			}
+		} else if (sync_mid) {
+			jbyteArray out_arr = (jbyteArray)(*env)->CallStaticObjectMethod(env, cls, sync_mid, in_arr, cache_only);
+			if ((*env)->ExceptionCheck(env)) {
+				(*env)->ExceptionClear(env);
+			} else if (out_arr) {
+				result = text_inject_decode_jbytearray(env, out_arr);
+			}
+			if (out_arr)
+				(*env)->DeleteLocalRef(env, out_arr);
+		}
+		(*env)->DeleteLocalRef(env, in_arr);
+	}
+
+	if (attached)
+		(*jvm)->DetachCurrentThread(jvm);
+	free(utf);
+	return result;
+}
+
+static struct string **text_inject_last_prefetch_msgs = NULL;
+static int text_inject_last_prefetch_start = -1;
+static Uint32 text_inject_last_prefetch_ticks = 0;
+
+void text_inject_prefetch_vm_strings(struct string **msgs, int start_idx, int nr_messages)
+{
+	if (!msgs || start_idx < 0 || start_idx >= nr_messages ||
+	    !__atomic_load_n(&text_prefetch_enabled, __ATOMIC_RELAXED))
+		return;
+	if (input_get_touch_ctrl_skip() || key_is_down(VK_CONTROL) || msgskip_is_active())
+		return;
+
+	// Deduplicate only exact same start_idx within 3s; Kotlin manages sliding-window
+	// watermarks and coalescing so no lookahead window is ever silently dropped.
+	Uint32 now_ticks = SDL_GetTicks();
+	if (msgs == text_inject_last_prefetch_msgs &&
+	    start_idx == text_inject_last_prefetch_start &&
+	    (Uint32)(now_ticks - text_inject_last_prefetch_ticks) < 3000U) {
+		return;
+	}
+
+	JavaVM *jvm = NULL;
+	jclass cls = NULL;
+	jmethodID mid = NULL;
+	pthread_mutex_lock(&text_inject_jni_lock);
+	jvm = text_inject_jvm;
+	cls = text_inject_bridge_cls;
+	mid = text_inject_prefetch_mid;
+	pthread_mutex_unlock(&text_inject_jni_lock);
+	if (!jvm || !cls || !mid)
+		return;
+
+	enum { MAX_PREFETCH = 32 };
+	char *utfs[MAX_PREFETCH];
+	size_t lens[MAX_PREFETCH];
+	int count = 0;
+	size_t total = 0;
+	for (int i = start_idx; i < nr_messages && i < start_idx + 64 && count < MAX_PREFETCH; i++) {
+		struct string *s = msgs[i];
+		if (!s || s->size <= 0)
+			continue;
+		char *u = mai_sjis2utf(s->text, (size_t)s->size);
+		if (!u)
+			continue;
+		size_t ulen = strlen(u);
+		if (ulen == 0 || ulen > 1500) {
+			free(u);
+			continue;
+		}
+		utfs[count] = u;
+		lens[count] = ulen;
+		total += ulen + (count > 0 ? 1 : 0);
+		count++;
+	}
+	if (count == 0 || total == 0) {
+		for (int i = 0; i < count; i++)
+			free(utfs[i]);
+		return;
+	}
+
+	text_inject_last_prefetch_msgs = msgs;
+	text_inject_last_prefetch_start = start_idx;
+	text_inject_last_prefetch_ticks = now_ticks;
+
+	char *payload = (char *)malloc(total);
+	if (!payload) {
+		for (int i = 0; i < count; i++)
+			free(utfs[i]);
+		return;
+	}
+	size_t off = 0;
+	for (int i = 0; i < count; i++) {
+		if (i > 0)
+			payload[off++] = (char)0x1e;
+		memcpy(payload + off, utfs[i], lens[i]);
+		off += lens[i];
+		free(utfs[i]);
+	}
+
+	JNIEnv *env = NULL;
+	bool attached = false;
+	jint env_rc = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6);
+	if (env_rc == JNI_EDETACHED) {
+		if ((*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK || !env) {
+			free(payload);
+			return;
+		}
+		attached = true;
+	} else if (env_rc != JNI_OK || !env) {
+		free(payload);
+		return;
+	}
+
+	jbyteArray in_arr = (*env)->NewByteArray(env, (jsize)off);
+	if (in_arr) {
+		(*env)->SetByteArrayRegion(env, in_arr, 0, (jsize)off, (const jbyte *)payload);
+		(*env)->CallStaticVoidMethod(env, cls, mid, in_arr, JNI_FALSE);
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionClear(env);
+		}
+		(*env)->DeleteLocalRef(env, in_arr);
+	}
+
+	if (attached)
+		(*jvm)->DetachCurrentThread(jvm);
+	free(payload);
+}
+
+static void text_capture_store_utf8(char kind, const char *utf, size_t utf_len)
+{
+	if (!utf || utf_len == 0)
+		return;
+	while (utf_len > 0 && ((unsigned char)utf[0] <= 0x20)) {
+		utf++;
+		utf_len--;
+	}
+	while (utf_len > 0 && ((unsigned char)utf[utf_len - 1] <= 0x20)) {
+		utf_len--;
+	}
+	if (utf_len == 0)
+		return;
+	if (utf_len > TEXT_CAPTURE_ENTRY_MAX) {
+		utf_len = TEXT_CAPTURE_ENTRY_MAX;
+		while (utf_len > 0 && (((unsigned char)utf[utf_len] & 0xC0) == 0x80))
+			utf_len--;
+	}
+	if (utf_len == 0)
+		return;
+
+	char *copy = (char *)malloc(utf_len + 1);
+	if (!copy)
+		return;
+	for (size_t i = 0; i < utf_len; i++) {
+		unsigned char ch = (unsigned char)utf[i];
+		copy[i] = (ch == 0x1e || ch == 0x00) ? ' ' : (char)ch;
+	}
+	copy[utf_len] = '\0';
+
+	pthread_mutex_lock(&text_capture_lock);
+	int slot = (text_capture_head + text_capture_count) % TEXT_CAPTURE_RING_CAP;
+	if (text_capture_count == TEXT_CAPTURE_RING_CAP) {
+		free(text_capture_ring[text_capture_head].text);
+		text_capture_ring[text_capture_head].text = NULL;
+		text_capture_head = (text_capture_head + 1) % TEXT_CAPTURE_RING_CAP;
+	} else {
+		text_capture_count++;
+	}
+	text_capture_seq++;
+	text_capture_ring[slot].seq = text_capture_seq;
+	text_capture_ring[slot].kind = kind;
+	text_capture_ring[slot].text = copy;
+	text_capture_ring[slot].len = utf_len;
+	pthread_mutex_unlock(&text_capture_lock);
+}
+
+void text_capture_push_vm_string(const char *raw, size_t len)
+{
+	if (!raw || len == 0 || !text_capture_is_enabled())
+		return;
+	char *utf = mai_sjis2utf(raw, len);
+	if (!utf)
+		return;
+	text_capture_store_utf8('L', utf, strlen(utf));
+	free(utf);
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_kichikuou_xsystem4_AiTranslateBridge_nativeSetTextCaptureEnabled(
+		JNIEnv *env, jclass clazz, jboolean enabled)
+{
+	(void)env;
+	(void)clazz;
+	__atomic_store_n(&text_capture_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_kichikuou_xsystem4_AiTranslateBridge_nativeSetInjectEnabled(
+		JNIEnv *env, jclass clazz, jboolean enabled, jboolean prefetch_enabled)
+{
+	pthread_mutex_lock(&text_inject_jni_lock);
+	if (!text_inject_jvm) {
+		(*env)->GetJavaVM(env, &text_inject_jvm);
+	}
+	if (!text_inject_bridge_cls && clazz) {
+		text_inject_bridge_cls = (jclass)(*env)->NewGlobalRef(env, clazz);
+	}
+	if (!text_inject_mid && text_inject_bridge_cls) {
+		text_inject_mid = (*env)->GetStaticMethodID(env, text_inject_bridge_cls, "translateForInject", "([BZ)[B");
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionClear(env);
+			text_inject_mid = NULL;
+		}
+	}
+	if (!text_inject_begin_mid && text_inject_bridge_cls) {
+		text_inject_begin_mid = (*env)->GetStaticMethodID(env, text_inject_bridge_cls, "beginTranslateForInject", "([BZ)[B");
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionClear(env);
+			text_inject_begin_mid = NULL;
+		}
+	}
+	if (!text_inject_poll_mid && text_inject_bridge_cls) {
+		text_inject_poll_mid = (*env)->GetStaticMethodID(env, text_inject_bridge_cls, "pollTranslateForInject", "([B)[B");
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionClear(env);
+			text_inject_poll_mid = NULL;
+		}
+	}
+	if (!text_inject_prefetch_mid && text_inject_bridge_cls) {
+		text_inject_prefetch_mid = (*env)->GetStaticMethodID(env, text_inject_bridge_cls, "prefetchBatchForInject", "([BZ)V");
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionClear(env);
+			text_inject_prefetch_mid = NULL;
+		}
+	}
+	pthread_mutex_unlock(&text_inject_jni_lock);
+	text_inject_last_prefetch_msgs = NULL;
+	text_inject_last_prefetch_start = -1;
+	__atomic_store_n(&text_prefetch_enabled, prefetch_enabled == JNI_TRUE, __ATOMIC_RELEASE);
+	__atomic_store_n(&text_inject_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_github_kichikuou_xsystem4_AiTranslateBridge_nativePollCapturedText(
+		JNIEnv *env, jclass clazz, jlong afterSeq)
+{
+	(void)clazz;
+	pthread_mutex_lock(&text_capture_lock);
+	if (text_capture_count == 0 || text_capture_seq <= (int64_t)afterSeq) {
+		pthread_mutex_unlock(&text_capture_lock);
+		return NULL;
+	}
+
+	char header[32];
+	int hlen = snprintf(header, sizeof(header), "%lld\n", (long long)text_capture_seq);
+	if (hlen < 0)
+		hlen = 0;
+
+	size_t total = (size_t)hlen;
+	int matched = 0;
+	for (int i = 0; i < text_capture_count; i++) {
+		int idx = (text_capture_head + i) % TEXT_CAPTURE_RING_CAP;
+		if (text_capture_ring[idx].seq > (int64_t)afterSeq && text_capture_ring[idx].text) {
+			if (matched > 0)
+				total += 1;
+			total += 2 + text_capture_ring[idx].len;
+			matched++;
+		}
+	}
+	if (matched == 0) {
+		pthread_mutex_unlock(&text_capture_lock);
+		return NULL;
+	}
+
+	uint8_t *buf = (uint8_t *)malloc(total);
+	if (!buf) {
+		pthread_mutex_unlock(&text_capture_lock);
+		return NULL;
+	}
+	size_t pos = 0;
+	memcpy(buf + pos, header, (size_t)hlen);
+	pos += (size_t)hlen;
+	int emitted = 0;
+	for (int i = 0; i < text_capture_count; i++) {
+		int idx = (text_capture_head + i) % TEXT_CAPTURE_RING_CAP;
+		if (text_capture_ring[idx].seq > (int64_t)afterSeq && text_capture_ring[idx].text) {
+			if (emitted > 0)
+				buf[pos++] = 0x1e;
+			buf[pos++] = (uint8_t)text_capture_ring[idx].kind;
+			buf[pos++] = '\t';
+			memcpy(buf + pos, text_capture_ring[idx].text, text_capture_ring[idx].len);
+			pos += text_capture_ring[idx].len;
+			emitted++;
+		}
+	}
+	pthread_mutex_unlock(&text_capture_lock);
+
+	jbyteArray arr = (*env)->NewByteArray(env, (jsize)pos);
+	if (arr) {
+		(*env)->SetByteArrayRegion(env, arr, 0, (jsize)pos, (const jbyte *)buf);
+	}
+	free(buf);
+	return arr;
+}
+
 JNIEXPORT jint JNICALL
 Java_io_github_kichikuou_xsystem4_FontStatusBridge_nativeGetFontStatus(JNIEnv *env, jclass clazz)
 {

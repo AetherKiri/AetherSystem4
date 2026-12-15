@@ -197,7 +197,9 @@ struct fnl *fnl_open(const char *path)
 		fnl->fonts[i].fnl = fnl;
 		fnl_read_font(&r, &fnl->fonts[i]);
 	}
-	if (buffer_remaining(&r) != 0)
+	// Some FNA writers include the header in index_size. In that case the
+	// index ends at that absolute offset, immediately before the glyph data.
+	if (buffer_remaining(&r) != 0 && buffer_remaining(&r) != sizeof(header))
 		WARNING("Buffer not empty after reading fonts: %zu bytes left", buffer_remaining(&r));
 	free(index_buf);
 	return fnl;

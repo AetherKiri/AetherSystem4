@@ -451,9 +451,7 @@ int sact_SP_SetCGFromFile(int sp_no, struct string *filename)
 	if (!filename) return 0;
 	struct sact_sprite *sp = sact_get_sprite(sp_no);
 	if (!sp) return 0;
-	char *path = gamedir_path_icase(filename->text);
-	if (!path)
-		path = gamedir_path(filename->text);
+	char *path = gamedir_path(filename->text);
 	int r = sprite_set_cg_from_file(sp, path);
 	free(path);
 	return r;
@@ -1031,9 +1029,7 @@ static int sact_Sound_PrepareFromFile(int ch, struct string *filename)
 {
 	if (!filename || !filename->size)
 		return 0;
-	char *path = gamedir_path_icase(filename->text);
-	if (!path)
-		path = gamedir_path(filename->text);
+	char *path = gamedir_path(filename->text);
 	int r = wav_prepare_from_file(ch, path);
 	free(path);
 	return r;

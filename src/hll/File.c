@@ -146,13 +146,9 @@ static void write_page(struct page *page)
 
 static char *file_resolve_path(const char *sjis_path, bool for_write)
 {
+	(void)for_write;
 	if (!config.game_dir)
 		return unix_path(sjis_path);
-	if (!for_write) {
-		char *path = gamedir_path_icase(sjis_path);
-		if (path)
-			return path;
-	}
 	return gamedir_path(sjis_path);
 }
 

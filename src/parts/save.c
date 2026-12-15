@@ -31,7 +31,7 @@
 #include "sprite.h"
 #include "../hll/iarray.h"
 
-#define CURRENT_SAVE_VERSION 37
+#define CURRENT_SAVE_VERSION 39
 #define MIN_SINGLE_PART_SAVE_VERSION 32
 
 static struct parts_context *back_scene;
@@ -97,6 +97,8 @@ static void save_parts_text(struct iarray_writer *w, struct parts_text *text)
 {
 	iarray_write(w, text->line_space);
 	iarray_write_text_style(w, &text->ts);
+	iarray_write(w, text->use_float_coordinates);
+	iarray_write_float(w, text->x_offset);
 	iarray_write(w, text->nr_lines);
 	for (unsigned i = 0; i < text->nr_lines; i++) {
 		struct string *s = parts_text_line_get(&text->lines[i]);
@@ -106,12 +108,14 @@ static void save_parts_text(struct iarray_writer *w, struct parts_text *text)
 }
 
 static void load_parts_text(struct iarray_reader *r, struct parts *parts,
-		struct parts_text *text)
+		struct parts_text *text, int version)
 {
 	// FIXME: this won't accurately restore the text state if the text style
 	//        varies per-character
 	text->line_space = iarray_read(r);
 	iarray_read_text_style(r, &text->ts);
+	text->use_float_coordinates = version >= 39 && iarray_read(r);
+	text->x_offset = version >= 39 ? iarray_read_float(r) : 0;
 
 	text->nr_lines = 0;
 	text->lines = NULL;
@@ -1142,7 +1146,7 @@ static void load_parts_state(struct iarray_reader *r, struct parts *parts,
 		load_parts_cg(r, parts, &state->cg);
 		break;
 	case PARTS_TEXT:
-		load_parts_text(r, parts, &state->text);
+		load_parts_text(r, parts, &state->text, version);
 		break;
 	case PARTS_ANIMATION:
 		load_parts_animation(r, parts, &state->anim);
@@ -1308,6 +1312,7 @@ static void save_message_window(struct iarray_writer *w, struct parts *parts, st
 	iarray_write_text_style(w, &m->label.text.ruby_ts);
 	iarray_write(w, m->label.text.ruby_char_space);
 	iarray_write(w, m->ruby_line_space);
+	iarray_write(w, m->disable_wrapping);
 	save_parts_state(w, parts, &m->key_wait);
 }
 
@@ -1353,6 +1358,7 @@ static void load_message_window(struct iarray_reader *r, struct parts *parts, in
 		m->label.text.ruby_char_space = iarray_read(r);
 		m->ruby_line_space = iarray_read(r);
 	}
+	m->disable_wrapping = version >= 39 && iarray_read(r);
 	parts_message_window_rebuild_text(parts);
 	load_parts_state(r, parts, &m->key_wait, version, fonts);
 	// Sys43 resumes a loaded message fully visible, without its wait marker.
@@ -1788,7 +1794,7 @@ bool PE_LoadParts(int parts_no, struct page **buffer)
 	struct numeral_font_map fonts[PARTS_SAVED_FONTS];
 	if (!load_part_fonts(&r, version, fonts))
 		return false;
-	parts_release(parts_no);
+	parts_release_keep_activity(parts_no);
 	load_parts(&r, version, parts_no, fonts);
 	struct parts *parts = parts_get(parts_no);
 	free_string(parts->comment);
@@ -1905,6 +1911,42 @@ static bool parts_engine_save(struct page **buffer, bool save_hidden, bool backs
 	if (!backscene) {
 		parts_activities_save(&w);
 		parts_input_save_state(&w);
+		bool is_motion = false;
+		int motion_t = 0, motion_end_t = 0;
+		const struct parts_motion_list *global_motions = NULL;
+		const struct sound_motion_list *sound_motions = NULL;
+		if (!parts_current->background && parts_motion_save_snapshot_fn) {
+			parts_motion_save_snapshot_fn(&is_motion, &motion_t, &motion_end_t,
+					&global_motions, &sound_motions);
+		}
+		iarray_write(&w, is_motion ? 1 : 0);
+		iarray_write(&w, is_motion ? motion_t : 0);
+		iarray_write(&w, motion_end_t);
+		unsigned g_count_pos = iarray_writer_pos(&w);
+		iarray_write(&w, 0);
+		unsigned g_count = 0;
+		if (global_motions) {
+			struct parts_motion *gm;
+			TAILQ_FOREACH(gm, global_motions, entry) {
+				save_parts_motion(&w, gm);
+				g_count++;
+			}
+		}
+		iarray_write_at(&w, g_count_pos, g_count);
+		unsigned s_count_pos = iarray_writer_pos(&w);
+		iarray_write(&w, 0);
+		unsigned s_count = 0;
+		if (sound_motions) {
+			const struct sound_motion *sm;
+			TAILQ_FOREACH(sm, sound_motions, entry) {
+				iarray_write(&w, sm->begin_time);
+				iarray_write(&w, sm->sound_no);
+				iarray_write_string_or_null(&w, sm->sound_name);
+				iarray_write(&w, sm->played ? 1 : 0);
+				s_count++;
+			}
+		}
+		iarray_write_at(&w, s_count_pos, s_count);
 	}
 
 	if (*buffer) {
@@ -2011,6 +2053,42 @@ bool PE_Load(struct page **buffer)
 			if (iarray_read(&r)) {
 				parts_activities_load(&r);
 				parts_input_load_state(&r, version);
+				if (version >= 38) {
+					bool is_motion = iarray_read(&r) != 0;
+					int motion_t = iarray_read(&r);
+					int motion_end_t = iarray_read(&r);
+					parts_motion_restore_state(is_motion, motion_t, motion_end_t);
+					int nr_global = iarray_read(&r);
+					if (nr_global > 0 && !r.error) {
+						for (int i = 0; i < nr_global && !r.error; i++) {
+							struct parts_motion *gm = load_parts_motion(&r, version);
+							if (parts_motion_add_global_fn) {
+								parts_motion_add_global_fn(gm);
+							} else {
+								if (gm->cg_name)
+									free_string(gm->cg_name);
+								free(gm);
+							}
+						}
+					}
+					int nr_sounds = iarray_read(&r);
+					if (nr_sounds > 0 && !r.error) {
+						for (int i = 0; i < nr_sounds && !r.error; i++) {
+							int begin_time = iarray_read(&r);
+							int sound_no = iarray_read(&r);
+							struct string *sound_name = iarray_read_string_or_null(&r);
+							bool played = iarray_read(&r) != 0;
+							if (!r.error && !played && !(is_motion && motion_t > 0 && begin_time <= motion_t)) {
+								if (sound_name && sound_name->size > 0)
+									PE_AddMotionSound_name(sound_name, begin_time);
+								else if (sound_no > 0)
+									PE_AddMotionSound(sound_no, begin_time);
+							}
+							if (sound_name)
+								free_string(sound_name);
+						}
+					}
+				}
 			}
 		} else {
 			parts_activities_reconcile_legacy();

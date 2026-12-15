@@ -83,6 +83,12 @@ static void dungeon_context_on_gl_reset(void *user)
 	int h = ctx->texture.h;
 	if (!gfx_remap_texture(&ctx->texture) && w > 0 && h > 0)
 		gfx_init_texture_rgba(&ctx->texture, w, h, (SDL_Color){0, 0, 0, 255});
+	ctx->fbo = 0;
+	ctx->fbo_color_tex = 0;
+	ctx->fbo_depth_rb = 0;
+	ctx->fbo_w = 0;
+	ctx->fbo_h = 0;
+	ctx->fbo_complete = false;
 	ctx->depth_buffer = 0;
 	if (w > 0 && h > 0)
 		init_depth_buffer(ctx, w, h);
@@ -148,8 +154,19 @@ static void dungeon_context_free(struct draw_plugin *plugin)
 	if (ctx->renderer)
 		dungeon_renderer_free(ctx->renderer);
 
+	if (ctx->fbo)
+		glDeleteFramebuffers(1, &ctx->fbo);
+	ctx->fbo = 0;
+	ctx->fbo_color_tex = 0;
+	ctx->fbo_depth_rb = 0;
+	ctx->fbo_w = 0;
+	ctx->fbo_h = 0;
+	ctx->fbo_complete = false;
+
 	gfx_delete_texture(&ctx->texture);
-	glDeleteRenderbuffers(1, &ctx->depth_buffer);
+	if (ctx->depth_buffer)
+		glDeleteRenderbuffers(1, &ctx->depth_buffer);
+	ctx->depth_buffer = 0;
 	if (ctx->map)
 		dungeon_map_free(ctx->map);
 
@@ -205,6 +222,19 @@ static GLuint *load_event_textures(int *nr_textures_out)
 	*nr_textures_out = alk->nr_files;
 	archive_free(&alk->ar);
 	return textures;
+}
+
+static uint8_t *read_file_icase(const char *path, size_t *len_out)
+{
+	uint8_t *data = file_read(path, len_out);
+	if (data)
+		return data;
+	char *icase = path_get_icase(path);
+	if (!icase)
+		return NULL;
+	data = file_read(icase, len_out);
+	free(icase);
+	return data;
 }
 
 static char *dungeon_data_path(void)
@@ -307,14 +337,14 @@ bool dungeon_load(struct dungeon_context *ctx, int num)
 		}
 
 		strcpy(path + strlen(path) - 3, "dtx");
-		uint8_t *dtx = file_read(path, &len);
+		uint8_t *dtx = read_file_icase(path, &len);
 		if (dtx) {
 			ctx->dtx = dtx_parse(dtx, len);
 			free(dtx);
 		}
 
 		strcpy(path + strlen(path) - 3, "tes");
-		uint8_t *tes = file_read(path, &len);
+		uint8_t *tes = read_file_icase(path, &len);
 		if (tes) {
 			ctx->tes = tes_parse(tes, len);
 			free(tes);
@@ -354,36 +384,51 @@ bool dungeon_load(struct dungeon_context *ctx, int num)
 
 	dungeon_map_init(ctx);
 
-	ctx->loaded = true;
+	ctx->loaded = ctx->dgn && ctx->dtx && ctx->renderer;
 	return true;
+}
+
+void dungeon_set_dgn(struct dungeon_context *ctx, struct dgn *dgn)
+{
+	if (!ctx) {
+		if (dgn)
+			dgn_free(dgn);
+		return;
+	}
+	if (ctx->dgn && ctx->dgn != dgn)
+		dgn_free(ctx->dgn);
+	ctx->dgn = dgn;
+	if (ctx->dgn) {
+		dungeon_map_init(ctx);
+		if (ctx->dtx && !ctx->renderer)
+			ctx->renderer = dungeon_renderer_create(ctx->version, 0, ctx->dtx, NULL, 0, NULL);
+	}
+	ctx->loaded = ctx->dgn && ctx->dtx && ctx->renderer;
 }
 
 bool dungeon_load_dungeon(struct dungeon_context *ctx, const char *filename, int num)
 {
+	if (!ctx || !filename)
+		return false;
 	char *path = gamedir_path(filename);
 	size_t len;
-	uint8_t *dgn = file_read(path, &len);
-	if (!dgn) {
+	uint8_t *dgn_data = file_read(path, &len);
+	if (!dgn_data) {
 		WARNING("Cannot load %s", path);
 		free(path);
 		return false;
 	}
 	free(path);
-	if (ctx->dgn)
-		dgn_free(ctx->dgn);
-	ctx->dgn = dgn_parse(dgn, len, ctx->version == DRAW_FIELD);
-	free(dgn);
-	if (!ctx->dgn)
-		return false;
-
-	dungeon_map_init(ctx);
-
-	ctx->loaded = ctx->dgn && ctx->dtx;
-	return true;
+	struct dgn *dgn = dgn_parse(dgn_data, len, ctx->version == DRAW_FIELD);
+	free(dgn_data);
+	dungeon_set_dgn(ctx, dgn);
+	return ctx->dgn != NULL;
 }
 
 bool dungeon_load_texture(struct dungeon_context *ctx, const char *filename)
 {
+	if (!ctx || !filename)
+		return false;
 	// load .dtx
 	char *path = gamedir_path(filename);
 	size_t dtx_len;
@@ -398,6 +443,11 @@ bool dungeon_load_texture(struct dungeon_context *ctx, const char *filename)
 	ctx->dtx = dtx_parse(dtx, dtx_len);
 	free(dtx);
 	if (!ctx->dtx) {
+		if (ctx->renderer) {
+			dungeon_renderer_free(ctx->renderer);
+			ctx->renderer = NULL;
+		}
+		ctx->loaded = false;
 		free(path);
 		return false;
 	}
@@ -410,7 +460,7 @@ bool dungeon_load_texture(struct dungeon_context *ctx, const char *filename)
 	if (path_len > 4 && path[path_len - 4] == '.') {
 		strcpy(path + path_len - 4, ".tes");  // .dtx -> .tes
 		size_t tes_len;
-		uint8_t *tes = file_read(path, &tes_len);
+		uint8_t *tes = read_file_icase(path, &tes_len);
 		if (tes) {
 			ctx->tes = tes_parse(tes, tes_len);
 			free(tes);
@@ -422,7 +472,7 @@ bool dungeon_load_texture(struct dungeon_context *ctx, const char *filename)
 		dungeon_renderer_free(ctx->renderer);
 	ctx->renderer = dungeon_renderer_create(ctx->version, 0, ctx->dtx, NULL, 0, NULL);
 
-	ctx->loaded = ctx->dgn && ctx->dtx;
+	ctx->loaded = ctx->dgn && ctx->dtx && ctx->renderer;
 	return true;
 }
 
@@ -489,6 +539,71 @@ static void model_view_matrix(struct dungeon_context *ctx, mat4 mv_out)
 	}
 }
 
+static void dungeon_invalidate_depth(void)
+{
+	static const GLenum depth_attachment = GL_DEPTH_ATTACHMENT;
+#ifdef USE_GLES
+	glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &depth_attachment);
+#elif defined(GL_VERSION_4_3) || defined(GL_ARB_invalidate_subdata)
+	if (glInvalidateFramebuffer)
+		glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &depth_attachment);
+#else
+	(void)depth_attachment;
+#endif
+}
+
+static bool dungeon_bind_fbo(struct dungeon_context *ctx)
+{
+	gfx_remap_texture(&ctx->texture);
+	if (ctx->texture.w <= 0 || ctx->texture.h <= 0 || !ctx->texture.handle || !ctx->depth_buffer)
+		return false;
+
+	if (ctx->fbo && ctx->fbo_complete &&
+	    ctx->fbo_color_tex == ctx->texture.handle &&
+	    ctx->fbo_depth_rb == ctx->depth_buffer &&
+	    ctx->fbo_w == ctx->texture.w &&
+	    ctx->fbo_h == ctx->texture.h) {
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ctx->fbo);
+		glViewport(0, 0, ctx->texture.w, ctx->texture.h);
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+		ctx->texture.opaque = false;
+		return true;
+	}
+
+	if (ctx->fbo_w > 0 && (ctx->fbo_w != ctx->texture.w || ctx->fbo_h != ctx->texture.h)) {
+		glBindRenderbuffer(GL_RENDERBUFFER, ctx->depth_buffer);
+		glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, ctx->texture.w, ctx->texture.h);
+		glBindRenderbuffer(GL_RENDERBUFFER, 0);
+	}
+
+	if (!ctx->fbo)
+		glGenFramebuffers(1, &ctx->fbo);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ctx->fbo);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ctx->texture.handle, 0);
+	glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, ctx->depth_buffer);
+	GLenum fb_status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+	if (fb_status != GL_FRAMEBUFFER_COMPLETE) {
+		WARNING("DrawDungeon: incomplete framebuffer (0x%x); skipping frame", fb_status);
+		ctx->fbo_color_tex = 0;
+		ctx->fbo_depth_rb = 0;
+		ctx->fbo_w = 0;
+		ctx->fbo_h = 0;
+		ctx->fbo_complete = false;
+		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+		glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+		return false;
+	}
+	ctx->fbo_color_tex = ctx->texture.handle;
+	ctx->fbo_depth_rb = ctx->depth_buffer;
+	ctx->fbo_w = ctx->texture.w;
+	ctx->fbo_h = ctx->texture.h;
+	ctx->fbo_complete = true;
+	ctx->texture.opaque = false;
+	glViewport(0, 0, ctx->texture.w, ctx->texture.h);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	return true;
+}
+
 static void dungeon_render(struct sact_sprite *sp)
 {
 	struct dungeon_context *ctx = (struct dungeon_context *)sp->plugin;
@@ -497,13 +612,20 @@ static void dungeon_render(struct sact_sprite *sp)
 	if (ctx->texture.w <= 0 || ctx->texture.h <= 0 || !ctx->texture.handle || !ctx->depth_buffer)
 		return;
 
-	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, &ctx->texture, 0, 0, ctx->texture.w, ctx->texture.h);
-	glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, ctx->depth_buffer);
-	GLenum fb_status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
-	if (fb_status != GL_FRAMEBUFFER_COMPLETE) {
-		WARNING("DrawDungeon: incomplete framebuffer (0x%x); skipping frame", fb_status);
-		glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
-		gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+	/* Pre-initialize visible character sprite textures before binding the dungeon FBO,
+	 * because lazy sprite_get_texture() calls gfx_reset_framebuffer() and clobbers FBO state. */
+	if (ctx->characters) {
+		for (int i = 0; i < DRAWFIELD_NR_CHARACTERS; i++) {
+			if (!ctx->characters[i].show || ctx->characters[i].sprite <= 0)
+				continue;
+			struct sact_sprite *csp = sact_try_get_sprite(ctx->characters[i].sprite);
+			if (csp)
+				sprite_get_texture(csp);
+		}
+	}
+
+	if (!dungeon_bind_fbo(ctx)) {
+		gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, 0);
 		return;
 	}
 
@@ -534,8 +656,8 @@ static void dungeon_render(struct sact_sprite *sp)
 
 	glDisable(GL_DEPTH_TEST);
 	glDisable(GL_CULL_FACE);
-	glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
-	gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+	dungeon_invalidate_depth();
+	gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, 0);
 
 	dungeon_renderer_run_post_processing(ctx->renderer, &ctx->texture, sprite_get_texture(sp));
 	sprite_dirty(sp);

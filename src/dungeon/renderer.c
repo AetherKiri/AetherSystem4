@@ -15,6 +15,7 @@
  */
 
 #include <errno.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <cglm/cglm.h>
@@ -458,6 +459,8 @@ static void dungeon_renderer_load_shader(struct dungeon_renderer *r)
 	r->uv_offset = glGetUniformLocation(r->shader.program, "uv_offset");
 	r->uv_scale = glGetUniformLocation(r->shader.program, "uv_scale");
 	glUseProgram(r->shader.program);
+	glUniform1i(r->shader.texture, COLOR_TEXTURE_UNIT);
+	glUniform1i(r->light_texture, LIGHT_TEXTURE_UNIT);
 	glUniform1i(r->use_fog, r->version != DRAW_FIELD);
 	glUniform2f(r->uv_offset, 0.0f, 0.0f);
 	glUniform2f(r->uv_scale, 1.0f, 1.0f);
@@ -616,37 +619,113 @@ void dungeon_renderer_free(struct dungeon_renderer *r)
 	free(r);
 }
 
-static void set_lightmap_texture(struct dungeon_renderer *r, int texture_index)
+struct dungeon_render_state {
+	GLuint bound_vao;
+	GLuint bound_color_tex;
+	GLuint bound_light_tex;
+	GLenum active_tex_unit;
+	int use_lightmap;
+};
+
+struct frustum_plane {
+	float a, b, c, d;
+	bool valid;
+};
+
+static void extract_frustum_planes(mat4 vp, struct frustum_plane planes[6])
 {
-	struct material *material = (r->enable_lightmap && texture_index >= 0)
-		? get_material(r, DTX_LIGHTMAP, texture_index) : NULL;
-	glUniform1i(r->use_lightmap, !!material);
-	if (material) {
-		glActiveTexture(GL_TEXTURE0 + LIGHT_TEXTURE_UNIT);
-		glBindTexture(GL_TEXTURE_2D, material->texture);
-		glUniform1i(r->light_texture, LIGHT_TEXTURE_UNIT);
+	float r0[4] = { vp[0][0], vp[1][0], vp[2][0], vp[3][0] };
+	float r1[4] = { vp[0][1], vp[1][1], vp[2][1], vp[3][1] };
+	float r2[4] = { vp[0][2], vp[1][2], vp[2][2], vp[3][2] };
+	float r3[4] = { vp[0][3], vp[1][3], vp[2][3], vp[3][3] };
+
+	float raw[6][4] = {
+		{ r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3] },
+		{ r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3] },
+		{ r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3] },
+		{ r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3] },
+		{ r3[0] + r2[0], r3[1] + r2[1], r3[2] + r2[2], r3[3] + r2[3] },
+		{ r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3] },
+	};
+
+	for (int i = 0; i < 6; i++) {
+		float len = sqrtf(raw[i][0] * raw[i][0] + raw[i][1] * raw[i][1] + raw[i][2] * raw[i][2]);
+		if (len > 1e-6f) {
+			float inv = 1.0f / len;
+			planes[i].a = raw[i][0] * inv;
+			planes[i].b = raw[i][1] * inv;
+			planes[i].c = raw[i][2] * inv;
+			planes[i].d = raw[i][3] * inv;
+			planes[i].valid = true;
+		} else {
+			planes[i] = (struct frustum_plane){0};
+		}
 	}
 }
 
-static void draw(struct dungeon_renderer *r, struct geometry *geometry, GLuint texture, mat4 transform)
+static bool cell_in_frustum(const struct frustum_plane planes[6], const struct dgn_cell *cell, float radius)
 {
-	glUseProgram(r->shader.program);
-	glUniformMatrix4fv(r->local_transform, 1, GL_FALSE, transform[0]);
-
-	glActiveTexture(GL_TEXTURE0 + COLOR_TEXTURE_UNIT);
-	glBindTexture(GL_TEXTURE_2D, texture);
-	glUniform1i(r->shader.texture, COLOR_TEXTURE_UNIT);
-
-	glBindVertexArray(geometry->vao);
-	glDrawArrays(geometry->mode, 0, geometry->nr_vertices);
-	glBindVertexArray(0);
-	glBindTexture(GL_TEXTURE_2D, 0);
+	// Polyobjs can carry arbitrary per-cell offsets/scales; keep them conservatively visible.
+	if (cell->polyobj_index >= 0)
+		return true;
+	float x = 2.0f * cell->x;
+	float y = 2.0f * cell->y;
+	float z = -2.0f * cell->z;
+	for (int i = 0; i < 6; i++) {
+		if (!planes[i].valid)
+			continue;
+		float dist = planes[i].a * x + planes[i].b * y + planes[i].c * z + planes[i].d;
+		if (dist < -radius)
+			return false;
+	}
+	return true;
 }
 
-static void draw_door(struct dungeon_renderer *r, GLuint texture, float angle, mat4 transform, float dx, float dz)
+static void set_lightmap_texture(struct dungeon_renderer *r, struct dungeon_render_state *state, int texture_index)
+{
+	struct material *material = (r->enable_lightmap && texture_index >= 0)
+		? get_material(r, DTX_LIGHTMAP, texture_index) : NULL;
+	int want = material ? 1 : 0;
+	if (want != state->use_lightmap) {
+		glUniform1i(r->use_lightmap, want);
+		state->use_lightmap = want;
+	}
+	if (material && material->texture != state->bound_light_tex) {
+		if (state->active_tex_unit != GL_TEXTURE0 + LIGHT_TEXTURE_UNIT) {
+			glActiveTexture(GL_TEXTURE0 + LIGHT_TEXTURE_UNIT);
+			state->active_tex_unit = GL_TEXTURE0 + LIGHT_TEXTURE_UNIT;
+		}
+		glBindTexture(GL_TEXTURE_2D, material->texture);
+		state->bound_light_tex = material->texture;
+	}
+}
+
+static void draw(struct dungeon_renderer *r, struct dungeon_render_state *state,
+		struct geometry *geometry, GLuint texture, mat4 transform)
+{
+	glUniformMatrix4fv(r->local_transform, 1, GL_FALSE, transform[0]);
+
+	if (texture != state->bound_color_tex) {
+		if (state->active_tex_unit != GL_TEXTURE0 + COLOR_TEXTURE_UNIT) {
+			glActiveTexture(GL_TEXTURE0 + COLOR_TEXTURE_UNIT);
+			state->active_tex_unit = GL_TEXTURE0 + COLOR_TEXTURE_UNIT;
+		}
+		glBindTexture(GL_TEXTURE_2D, texture);
+		state->bound_color_tex = texture;
+	}
+
+	if (geometry->vao != state->bound_vao) {
+		glBindVertexArray(geometry->vao);
+		state->bound_vao = geometry->vao;
+	}
+	glDrawArrays(geometry->mode, 0, geometry->nr_vertices);
+}
+
+static void draw_door(struct dungeon_renderer *r, struct dungeon_render_state *state,
+		GLuint texture, float angle, mat4 transform, float dx, float dz)
 {
 	if (angle == 0.0) {
-		draw(r, r->wall_geometry, texture, transform);
+		draw(r, state, r->wall_geometry, texture, transform);
 		return;
 	}
 	mat4 m;
@@ -654,16 +733,17 @@ static void draw_door(struct dungeon_renderer *r, GLuint texture, float angle, m
 	m[3][0] += dx;
 	m[3][2] += dz;
 	glm_rotate_y(m, glm_rad(angle), m);
-	draw(r, r->door_left_geometry, texture, m);
+	draw(r, state, r->door_left_geometry, texture, m);
 
 	glm_mat4_copy(transform, m);
 	m[3][0] -= dx;
 	m[3][2] -= dz;
 	glm_rotate_y(m, -glm_rad(angle), m);
-	draw(r, r->door_right_geometry, texture, m);
+	draw(r, state, r->door_right_geometry, texture, m);
 }
 
-static void draw_floor_marker(struct dungeon_renderer *r, const struct marker_info *info, float x, float y, float z, uint32_t t)
+static void draw_floor_marker(struct dungeon_renderer *r, struct dungeon_render_state *state,
+		const struct marker_info *info, float x, float y, float z, uint32_t t)
 {
 	if (!r->event_textures || info->floor_marker < 0 || info->floor_marker >= r->nr_event_textures)
 		return;
@@ -681,12 +761,13 @@ static void draw_floor_marker(struct dungeon_renderer *r, const struct marker_in
 	glDepthFunc(GL_LEQUAL);
 	glEnable(GL_POLYGON_OFFSET_FILL);
 	glPolygonOffset(-1.0, -2.0);
-	draw(r, r->wall_geometry, r->event_textures[info->floor_marker], trans);
+	draw(r, state, r->wall_geometry, r->event_textures[info->floor_marker], trans);
 	glDisable(GL_POLYGON_OFFSET_FILL);
 	glDepthFunc(GL_LESS);
 }
 
-static void draw_floating_marker(struct dungeon_renderer *r, const struct marker_info *info, float x, float y, float z, int blend_rate, uint32_t t, mat4 view_mat)
+static void draw_floating_marker(struct dungeon_renderer *r, struct dungeon_render_state *state,
+		const struct marker_info *info, float x, float y, float z, int blend_rate, uint32_t t, mat4 view_mat)
 {
 	int texture = info->texture_index;
 	mat4 m = MAT4(
@@ -710,11 +791,12 @@ static void draw_floating_marker(struct dungeon_renderer *r, const struct marker
 		return;
 
 	glUniform1f(r->alpha_mod, blend_rate / 255.0);
-	draw(r, r->floating_marker_geometry, r->event_textures[texture], m);
+	draw(r, state, r->floating_marker_geometry, r->event_textures[texture], m);
 	glUniform1f(r->alpha_mod, 1.0);
 }
 
-static void draw_object3d(struct dungeon_renderer *r, struct object3d *o3d, bool render_opaque, vec3 pos, float scale, float rotation_y)
+static void draw_object3d(struct dungeon_renderer *r, struct dungeon_render_state *state,
+		struct object3d *o3d, bool render_opaque, vec3 pos, float scale, float rotation_y)
 {
 	mat4 m;
 	glm_translate_make(m, pos);
@@ -728,7 +810,7 @@ static void draw_object3d(struct dungeon_renderer *r, struct object3d *o3d, bool
 		struct material *material = &r->polyobj_materials[mesh->material];
 		if (!material->texture || material->opaque != render_opaque)
 			continue;
-		draw(r, mesh->geometry, material->texture, m);
+		draw(r, state, mesh->geometry, material->texture, m);
 	}
 }
 
@@ -745,7 +827,8 @@ static void stairs_matrix(mat4 dst, float x, float y, float z, int orientation)
 	dst[2][2] =  cos[ori];
 }
 
-static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool render_opaque, mat4 view_transform)
+static void draw_cell(struct dungeon_renderer *r, struct dungeon_render_state *state,
+		struct dgn_cell *cell, bool render_opaque, mat4 view_transform)
 {
 	float x =  2.0 * cell->x;
 	float y =  2.0 * cell->y;
@@ -759,9 +842,9 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 				0,  0,  1,  y-1,
 				0, -1,  0,  z,
 				0,  0,  0,  1);
-			set_lightmap_texture(r, cell->lightmap_floor);
-			draw(r, r->wall_geometry, material->texture, m);
-			set_lightmap_texture(r, -1);
+			set_lightmap_texture(r, state, cell->lightmap_floor);
+			draw(r, state, r->wall_geometry, material->texture, m);
+			set_lightmap_texture(r, state, -1);
 		}
 	}
 	if (cell->ceiling >= 0 && r->draw_obj_flags & (1 << DRAW_CEILING)) {
@@ -776,16 +859,16 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 				glm_mat4_pick3t(view_transform, r_bill);
 				glm_mat4_ins3(r_bill, m);
 				glm_scale_uni(m, 1.7f);
-				draw(r, r->wall_geometry, material->texture, m);
+				draw(r, state, r->wall_geometry, material->texture, m);
 			} else {
 				mat4 m = MAT4(
 					-1,  0,  0,  x,
 					 0,  0, -1,  y+1,
 					 0, -1,  0,  z,
 					 0,  0,  0,  1);
-				set_lightmap_texture(r, cell->lightmap_ceiling);
-				draw(r, r->wall_geometry, material->texture, m);
-				set_lightmap_texture(r, -1);
+				set_lightmap_texture(r, state, cell->lightmap_ceiling);
+				draw(r, state, r->wall_geometry, material->texture, m);
+				set_lightmap_texture(r, state, -1);
 			}
 		}
 	}
@@ -797,9 +880,9 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 				 0,  1,  0,  y,
 				 0,  0,  1,  z-1,
 				 0,  0,  0,  1);
-			set_lightmap_texture(r, cell->lightmap_north);
-			draw(r, r->wall_geometry, material->texture, m);
-			set_lightmap_texture(r, -1);
+			set_lightmap_texture(r, state, cell->lightmap_north);
+			draw(r, state, r->wall_geometry, material->texture, m);
+			set_lightmap_texture(r, state, -1);
 		}
 	}
 	if (cell->south_wall >= 0 && r->draw_obj_flags & (1 << DRAW_WALL)) {
@@ -810,9 +893,9 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 				 0,  1,  0,  y,
 				 0,  0, -1,  z+1,
 				 0,  0,  0,  1);
-			set_lightmap_texture(r, cell->lightmap_south);
-			draw(r, r->wall_geometry, material->texture, m);
-			set_lightmap_texture(r, -1);
+			set_lightmap_texture(r, state, cell->lightmap_south);
+			draw(r, state, r->wall_geometry, material->texture, m);
+			set_lightmap_texture(r, state, -1);
 		}
 	}
 	if (cell->east_wall >= 0 && r->draw_obj_flags & (1 << DRAW_WALL)) {
@@ -823,9 +906,9 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 				 0,  1,  0,  y,
 				 1,  0,  0,  z,
 				 0,  0,  0,  1);
-			set_lightmap_texture(r, cell->lightmap_east);
-			draw(r, r->wall_geometry, material->texture, m);
-			set_lightmap_texture(r, -1);
+			set_lightmap_texture(r, state, cell->lightmap_east);
+			draw(r, state, r->wall_geometry, material->texture, m);
+			set_lightmap_texture(r, state, -1);
 		}
 	}
 	if (cell->west_wall >= 0 && r->draw_obj_flags & (1 << DRAW_WALL)) {
@@ -836,9 +919,9 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 				 0,  1,  0,  y,
 				-1,  0,  0,  z,
 				 0,  0,  0,  1);
-			set_lightmap_texture(r, cell->lightmap_west);
-			draw(r, r->wall_geometry, material->texture, m);
-			set_lightmap_texture(r, -1);
+			set_lightmap_texture(r, state, cell->lightmap_west);
+			draw(r, state, r->wall_geometry, material->texture, m);
+			set_lightmap_texture(r, state, -1);
 		}
 	}
 	if (cell->north_door >= 0 && r->draw_obj_flags & (1 << DRAW_DOOR)) {
@@ -849,7 +932,7 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 				 0,  1,  0,  y,
 				 0,  0,  1,  z-1,
 				 0,  0,  0,  1);
-			draw_door(r, material->texture, cell->north_door_angle, m, -1, 0);
+			draw_door(r, state, material->texture, cell->north_door_angle, m, -1, 0);
 		}
 	}
 	if (cell->south_door >= 0 && r->draw_obj_flags & (1 << DRAW_DOOR)) {
@@ -860,7 +943,7 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 				 0,  1,  0,  y,
 				 0,  0, -1,  z+1,
 				 0,  0,  0,  1);
-			draw_door(r, material->texture, cell->south_door_angle, m, 1, 0);
+			draw_door(r, state, material->texture, cell->south_door_angle, m, 1, 0);
 		}
 	}
 	if (cell->east_door >= 0 && r->draw_obj_flags & (1 << DRAW_DOOR)) {
@@ -871,7 +954,7 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 				 0,  1,  0,  y,
 				 1,  0,  0,  z,
 				 0,  0,  0,  1);
-			draw_door(r, material->texture, cell->east_door_angle, m, 0, -1);
+			draw_door(r, state, material->texture, cell->east_door_angle, m, 0, -1);
 		}
 	}
 	if (cell->west_door >= 0 && r->draw_obj_flags & (1 << DRAW_DOOR)) {
@@ -882,7 +965,7 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 				 0,  1,  0,  y,
 				-1,  0,  0,  z,
 				 0,  0,  0,  1);
-			draw_door(r, material->texture, cell->west_door_angle, m, 0, 1);
+			draw_door(r, state, material->texture, cell->west_door_angle, m, 0, 1);
 		}
 	}
 	if (cell->stairs_texture >= 0 && r->draw_obj_flags & (1 << DRAW_STAIRS)) {
@@ -891,7 +974,7 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 			mat4 m;
 			stairs_matrix(m, x, y, z, cell->stairs_orientation);
 			glDisable(GL_CULL_FACE);
-			draw(r, r->stairs_geometry, material->texture, m);
+			draw(r, state, r->stairs_geometry, material->texture, m);
 			glEnable(GL_CULL_FACE);
 		}
 	}
@@ -900,7 +983,7 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 		if (material && material->opaque == render_opaque) {
 			mat4 m;
 			stairs_matrix(m, x, y, z, cell->roof_orientation);
-			draw(r, r->roof_geometry, material->texture, m);
+			draw(r, state, r->roof_geometry, material->texture, m);
 		}
 	}
 	if (cell->roof_underside_texture >= 0) {
@@ -909,7 +992,7 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 			mat4 m;
 			stairs_matrix(m, x, y, z, cell->roof_orientation);
 			glCullFace(GL_FRONT);
-			draw(r, r->roof_geometry, material->texture, m);
+			draw(r, state, r->roof_geometry, material->texture, m);
 			glCullFace(GL_BACK);
 		}
 	}
@@ -919,33 +1002,39 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 			y + cell->polyobj_position_y - 1,
 			z - cell->polyobj_position_z
 		};
-		draw_object3d(r, &r->polyobjs[cell->polyobj_index], render_opaque, pos, cell->polyobj_scale, cell->polyobj_rotation_y);
+		draw_object3d(r, state, &r->polyobjs[cell->polyobj_index], render_opaque, pos, cell->polyobj_scale, cell->polyobj_rotation_y);
 	}
 	if (r->draw_event_markers && cell->floor_event && !render_opaque) {
 		const struct marker_info *info = get_marker_info(r, cell->floor_event);
 		if (info) {
 			uint32_t t = (uint32_t)vm_time();
-			draw_floor_marker(r, info, x, y, z, t);
-			draw_floating_marker(r, info, x, y, z, cell->event_blend_rate, t, view_transform);
+			draw_floor_marker(r, state, info, x, y, z, t);
+			draw_floating_marker(r, state, info, x, y, z, cell->event_blend_rate, t, view_transform);
 		}
 	}
 }
 
-static void draw_character(struct dungeon_renderer *r, struct drawfield_character *chara, mat4 view_mat)
+static void draw_character(struct dungeon_renderer *r, struct dungeon_render_state *state,
+		struct drawfield_character *chara, mat4 view_mat)
 {
 	if (!chara->show || chara->sprite <= 0)
 		return;
 	struct sact_sprite *sp = sact_try_get_sprite(chara->sprite);
 	if (!sp)
 		return;
+	bool had_handle = sp->texture.handle != 0;
 	Texture *tex = sprite_get_texture(sp);
 	if (!tex || !tex->handle)
 		return;
+	if (!had_handle) {
+		state->bound_color_tex = 0;
+		state->bound_light_tex = 0;
+		state->active_tex_unit = 0;
+	}
 
 	if (chara->cols <= 0) chara->cols = 1;
 	if (chara->rows <= 0) chara->rows = 1;
 	int cg_index = max(0, chara->cg_index);
-	glUseProgram(r->shader.program);
 	glUniform2f(r->uv_offset, (float)(cg_index % chara->cols) / chara->cols, (float)(cg_index / chara->cols) / chara->rows);
 	glUniform2f(r->uv_scale, 1.0f / chara->cols, 1.0f / chara->rows);
 
@@ -957,7 +1046,7 @@ static void draw_character(struct dungeon_renderer *r, struct drawfield_characte
 	glm_mat4_pick3t(view_mat, r_bill);
 	glm_mat4_ins3(r_bill, m);
 
-	draw(r, r->wall_geometry, tex->handle, m);
+	draw(r, state, r->wall_geometry, tex->handle, m);
 }
 
 struct character_z {
@@ -976,7 +1065,8 @@ static int compare_character_z(const void *a, const void *b)
 	return 0;
 }
 
-static void draw_characters(struct dungeon_renderer *r, struct drawfield_character *characters, mat4 view_transform)
+static void draw_characters(struct dungeon_renderer *r, struct dungeon_render_state *state,
+		struct drawfield_character *characters, mat4 view_transform)
 {
 	if (!characters)
 		return;
@@ -994,10 +1084,13 @@ static void draw_characters(struct dungeon_renderer *r, struct drawfield_charact
 		n++;
 	}
 
+	if (n == 0)
+		return;
+
 	qsort(sorted_characters, n, sizeof(struct character_z), compare_character_z);
 
 	for (int i = 0; i < n; i++)
-		draw_character(r, sorted_characters[i].chara, view_transform);
+		draw_character(r, state, sorted_characters[i].chara, view_transform);
 
 	glUniform2f(r->uv_offset, 0.0f, 0.0f);
 	glUniform2f(r->uv_scale, 1.0f, 1.0f);
@@ -1007,7 +1100,29 @@ void dungeon_renderer_render(struct dungeon_renderer *r, struct dgn_cell **cells
 {
 	GLboolean blend_enabled = glIsEnabled(GL_BLEND);
 
+	struct dungeon_render_state state = {
+		.bound_vao = 0,
+		.bound_color_tex = 0,
+		.bound_light_tex = 0,
+		.active_tex_unit = GL_TEXTURE0 + COLOR_TEXTURE_UNIT,
+		.use_lightmap = 0,
+	};
+
+	uint8_t stack_vis[1024];
+	uint8_t *vis = NULL;
+	if (nr_cells > 0 && cells) {
+		mat4 vp;
+		glm_mat4_mul(proj_transform, view_transform, vp);
+		struct frustum_plane frustum[6];
+		extract_frustum_planes(vp, frustum);
+		float cell_radius = (r->version == DRAW_FIELD) ? 3.2f : 2.6f;
+		vis = (nr_cells <= (int)sizeof(stack_vis)) ? stack_vis : xmalloc((size_t)nr_cells);
+		for (int i = 0; i < nr_cells; i++)
+			vis[i] = cell_in_frustum(frustum, cells[i], cell_radius) ? 1 : 0;
+	}
+
 	glUseProgram(r->shader.program);
+	glActiveTexture(GL_TEXTURE0 + COLOR_TEXTURE_UNIT);
 	glUniformMatrix4fv(r->shader.view_transform, 1, GL_FALSE, view_transform[0]);
 	glUniformMatrix4fv(r->proj_transform, 1, GL_FALSE, proj_transform[0]);
 	glUniform1f(r->alpha_mod, 1.0);
@@ -1015,23 +1130,52 @@ void dungeon_renderer_render(struct dungeon_renderer *r, struct dgn_cell **cells
 
 	// Render opaque objects, from near to far.
 	glDisable(GL_BLEND);
-	for (int i = 0; i < nr_cells; i++)
-		draw_cell(r, cells[i], true, view_transform);
+	for (int i = 0; i < nr_cells; i++) {
+		if (!vis || vis[i])
+			draw_cell(r, &state, cells[i], true, view_transform);
+	}
 
 	// Render the skybox.
-	skybox_render(r->skybox, view_transform, proj_transform);
-	glUseProgram(r->shader.program);
+	if (r->skybox) {
+		if (state.bound_vao) {
+			glBindVertexArray(0);
+			state.bound_vao = 0;
+		}
+		skybox_render(r->skybox, view_transform, proj_transform);
+		glUseProgram(r->shader.program);
+		state.active_tex_unit = GL_TEXTURE0;
+		state.bound_color_tex = 0;
+	}
 
 	glEnable(GL_BLEND);
 	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
 
 	// DrawField: draw characters.
-	draw_characters(r, characters, view_transform);
+	draw_characters(r, &state, characters, view_transform);
 
 	// Render transparent objects, from far to near.
-	for (int i = nr_cells - 1; i >= 0; i--)
-		draw_cell(r, cells[i], false, view_transform);
+	for (int i = nr_cells - 1; i >= 0; i--) {
+		if (!vis || vis[i])
+			draw_cell(r, &state, cells[i], false, view_transform);
+	}
 
+	if (vis && vis != stack_vis)
+		free(vis);
+
+	if (state.bound_vao)
+		glBindVertexArray(0);
+	if (state.bound_color_tex) {
+		if (state.active_tex_unit != GL_TEXTURE0 + COLOR_TEXTURE_UNIT) {
+			glActiveTexture(GL_TEXTURE0 + COLOR_TEXTURE_UNIT);
+			state.active_tex_unit = GL_TEXTURE0 + COLOR_TEXTURE_UNIT;
+		}
+		glBindTexture(GL_TEXTURE_2D, 0);
+	}
+	if (state.bound_light_tex) {
+		glActiveTexture(GL_TEXTURE0 + LIGHT_TEXTURE_UNIT);
+		glBindTexture(GL_TEXTURE_2D, 0);
+		state.active_tex_unit = GL_TEXTURE0 + LIGHT_TEXTURE_UNIT;
+	}
 	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
 	if (!blend_enabled)
 		glDisable(GL_BLEND);

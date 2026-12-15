@@ -375,9 +375,12 @@ static bool PastelChime2_DungeonDataLoad(int id, struct page **dungeon)
 		free(path);
 		return false;
 	}
+	struct page *m_dsd = NULL;
+	struct dgn *dgn = NULL;
 	struct buffer r;
 	buffer_init(&r, buf, size);
-	if (buffer_read_int32(&r) != 0 ||
+	if (size < 0x20 ||
+	    buffer_read_int32(&r) != 0 ||
 	    buffer_read_int32(&r) != 0 ||
 	    buffer_read_int32(&r) != 0 ||
 	    buffer_read_int32(&r) != 0 ||
@@ -386,34 +389,48 @@ static bool PastelChime2_DungeonDataLoad(int id, struct page **dungeon)
 	    buffer_read_int32(&r) != 0 ||
 	    buffer_read_int32(&r) != 0) {
 		WARNING("%s: invalid DSD header", display_utf0(path));
-		free(buf);
-		free(path);
-		return false;
+		goto fail;
 	}
 	int slot_m_dsd = find_struct_slot(&ain->structures[(*dungeon)->index], "m_dsd");
-	struct page *m_dsd = read_struct(&r, true);
-	variable_set(*dungeon, slot_m_dsd, AIN_STRUCT, vm_int(heap_alloc_page(m_dsd)));
+	m_dsd = read_struct(&r, true);
 	struct page *map_size = heap_get_page(struct_get_var(m_dsd, "xyzMapSize")->i);
+	if (!map_size) {
+		WARNING("%s: missing xyzMapSize", display_utf0(path));
+		goto fail;
+	}
 	int size_x = struct_get_var(map_size, "x")->i;
 	int size_y = struct_get_var(map_size, "y")->i;
 	int size_z = struct_get_var(map_size, "z")->i;
+	if (size_x <= 0 || size_y <= 0 || size_z <= 0 ||
+	    size_x > 4096 || size_y > 4096 || size_z > 4096 ||
+	    (uint64_t)size_x * (uint64_t)size_y * (uint64_t)size_z > 4ULL * 1024 * 1024) {
+		WARNING("%s: invalid dungeon dimensions (%d, %d, %d)", display_utf0(path), size_x, size_y, size_z);
+		goto fail;
+	}
 
 	// Read dungeon cells
 	int index = 0;
-	if (ctx->dgn)
-		dgn_free(ctx->dgn);
-	ctx->dgn = dgn_new(size_x, size_y, size_z);
+	dgn = dgn_new(size_x, size_y, size_z);
+	int expected_cells = dgn_nr_cells(dgn);
 
 	while (buffer_remaining(&r) > 0) {
+		if (buffer_remaining(&r) < 1 + 128) {
+			WARNING("%s: truncated DSD cell data", display_utf0(path));
+			goto fail;
+		}
 		int count = buffer_read_u8(&r) + 1;
 		uint8_t cell_buf[128];
 		buffer_read_bytes(&r, cell_buf, sizeof(cell_buf));
 		while (--count >= 0) {
+			if (index >= expected_cells) {
+				WARNING("%s: expected %d cells, got more", display_utf0(path), expected_cells);
+				goto fail;
+			}
 			int y = index / (size_x * size_z);
 			int z = (index / size_x) % size_z;
 			int x = index % size_x;
 			index++;
-			struct dgn_cell *cell = dgn_cell_at(ctx->dgn, x, y, z);
+			struct dgn_cell *cell = dgn_cell_at(dgn, x, y, z);
 			struct buffer cr;
 			buffer_init(&cr, cell_buf, sizeof(cell_buf));
 			cell->x = x;
@@ -449,19 +466,32 @@ static bool PastelChime2_DungeonDataLoad(int id, struct page **dungeon)
 			cell->walked = buffer_read_int32(&cr);
 		}
 	}
-	if (index != dgn_nr_cells(ctx->dgn)) {
-		VM_ERROR("expected %d cells, got %d", dgn_nr_cells(ctx->dgn), index);
+	if (index != expected_cells) {
+		WARNING("%s: expected %d cells, got %d", display_utf0(path), expected_cells, index);
+		goto fail;
 	}
 	free(buf);
 	free(path);
 
-	dungeon_map_init(ctx);
-	struct dgn_cell *cells_end = ctx->dgn->cells + dgn_nr_cells(ctx->dgn);
+	variable_set(*dungeon, slot_m_dsd, AIN_STRUCT, vm_int(heap_alloc_page(m_dsd)));
+	dungeon_set_dgn(ctx, dgn);
+	struct dgn_cell *cells_end = ctx->dgn->cells + expected_cells;
 	for (struct dgn_cell *c = ctx->dgn->cells; c < cells_end; c++) {
 		if (c->walked)
 			dungeon_map_reveal(ctx, c->x, c->y, c->z, true);
 	}
 	return true;
+
+fail:
+	if (dgn)
+		dgn_free(dgn);
+	if (m_dsd) {
+		delete_page_vars(m_dsd);
+		free_page(m_dsd);
+	}
+	free(buf);
+	free(path);
+	return false;
 }
 
 static bool PastelChime2_DungeonDataExist(int id)
@@ -1847,10 +1877,7 @@ static void PastelChime2_AutoDungeonE_Create(
 	struct dgn *dgn = dgn_generate_drawfield(
 		floor, complex, wall_arrange_method, floor_arrange_method,
 		field_size_x, field_size_y, door_lock_percent, seed, cell_flags);
-	if (ctx->dgn)
-		dgn_free(ctx->dgn);
-	ctx->dgn = dgn;
-	dungeon_map_init(ctx);
+	dungeon_set_dgn(ctx, dgn);
 
 	replace_object_slot(*dci, "aposItem", make_pos_t_array(dgn, cell_flags, DF_FLAG_ITEM));
 	replace_object_slot(*dci, "aposEnemy", make_pos_t_array(dgn, cell_flags, DF_FLAG_ENEMY));

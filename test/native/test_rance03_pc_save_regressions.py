@@ -723,6 +723,7 @@ static int captured_motion_end_t = -1;
 static int captured_motion_restore_calls = 0;
 
 void parts_render_init(void) {}
+void parts_render_fini(void) {}
 void parts_render_update(void) {}
 bool parts_is_dirty(void) { return false; }
 void parts_engine_dirty(void) {}
@@ -748,12 +749,15 @@ void parts_input_reset(void) {}
 void parts_input_save_state(struct iarray_writer *w) { (void)w; }
 void parts_input_load_state(struct iarray_reader *r, int v) { (void)r;(void)v; }
 void parts_input_load_legacy_state(void) { PE_SetEnableInput(true); }
+bool parts_has_activities(void) { return false; }
 void parts_activities_save(struct iarray_writer *w) { (void)w; }
 void parts_activities_load(struct iarray_reader *r) { (void)r; }
 void parts_activities_reconcile_legacy(void) {}
+void parts_activity_recover_legacy_named(struct string *name) { (void)name; }
 int PE_GetSpecialComponentType(int no) { struct parts *p = parts_try_get(no); return p && (p->widget || p->component_type) ? p->component_type : -1; }
 void PE_SetSpecialComponentType(int no, int t) { (void)no;(void)t; }
 void parts_activity_end_session(void) {}
+void parts_activity_on_part_released(int no) { (void)no; }
 void parts_scrollbar_end_session(void) {}
 void parts_motion_end_session(void) {}
 void parts_motion_restore_state(bool active, int t, int end_t) {
@@ -1465,6 +1469,709 @@ int main(void) {
             extra_flags=[f"-I{ROOT / 'src'}", f"-I{LIBSYS4_INC}"],
         )
         self.assertIn("DG_LAZY_OK", out)
+
+    def test_save_and_load_rsave_call_stack_never_emits_negative_struct_ptr(self) -> None:
+        """Production save_call_stack_to_rsave + load_rsave_call_stack must:
+        1. Never emit RSAVE_METHOD_CALL with struct_ptr < 0 on RSM < v14 (which crashes
+           Windows Sys42/Sys43 with '構造体ページ【 -1 】の取得に失敗しました').
+        2. Preserve genuine null-this method/lambda barriers (has_struct_page = true,
+           struct_page = -1) beneath valid-object callers on BOTH RSM v14 and RSM < v14
+           so resumed code does not inherit and corrupt the caller's object.
+        3. Strip legacy xsystem4 misclassifications (RSAVE_METHOD_CALL(-1) on free
+           functions) while preserving CALLFUNC `this` inheritance.
+        """
+        fn_save = extract_function("src/resume.c", "save_call_stack_to_rsave")
+        fn_inspect = extract_function("src/resume.c", "inspect_rsave_call_site")
+        fn_load = extract_function("src/resume.c", "load_rsave_call_stack")
+        fn_slot = extract_function("src/vm.c", "struct_page_slot")
+
+        dg_call_src = extract_function("src/vm.c", "delegate_call")
+        self.assertIn("if (obj >= 0)", dg_call_src)
+        self.assertIn("set_struct_page(obj);", dg_call_src)
+
+        harness = (
+            """
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "system4.h"
+#include "system4/ain.h"
+#include "system4/instructions.h"
+#include "system4/little_endian.h"
+#include "system4/savefile.h"
+
+enum page_type { GLOBAL_PAGE, LOCAL_PAGE, STRUCT_PAGE, ARRAY_PAGE, DELEGATE_PAGE };
+enum vm_pointer_type { VM_PAGE, VM_STRING };
+struct page { enum page_type type; int index; };
+struct vm_pointer { enum vm_pointer_type type; struct page *page; };
+struct function_call {
+    int32_t fno;
+    uint32_t call_address;
+    uint32_t return_address;
+    int32_t page_slot;
+    int32_t struct_page;
+    bool has_struct_page;
+};
+
+static struct ain *ain = NULL;
+static struct function_call call_stack[64];
+static int32_t call_stack_ptr = 0;
+static size_t instr_ptr = 0;
+static struct vm_pointer heap[32];
+static size_t heap_size = 32;
+
+#define invalid_save_data(...) do { fprintf(stderr, "invalid_save_data\\n"); abort(); } while (0)
+#define VM_ERROR(...) do { fprintf(stderr, "VM_ERROR\\n"); abort(); } while (0)
+#define display_sjis0(s) (s)
+
+static int16_t get_opcode(size_t addr) {
+    return (int16_t)((uint16_t)ain->code[addr] | ((uint16_t)ain->code[addr + 1] << 8));
+}
+static char *format_rsave_function_name(int fno) {
+    return xstrdup(ain->functions[fno].name);
+}
+static int resolve_rsave_function_ex(const char *name, int id, int crc, bool check_crc, int nr_slots, bool exact) {
+    (void)id; (void)nr_slots; (void)exact;
+    for (int i = 0; i < ain->nr_functions; i++) {
+        if (!strcmp(ain->functions[i].name, name) && (!check_crc || ain->functions[i].crc == crc))
+            return i;
+    }
+    return -1;
+}
+static int resolve_rsave_function(const char *name, int crc, bool check_crc, int nr_slots) {
+    return resolve_rsave_function_ex(name, -1, crc, check_crc, nr_slots, false);
+}
+static void emit_op1(uint8_t *code, size_t addr, uint16_t op, int32_t a0) {
+    LittleEndian_putW(code, addr, op);
+    LittleEndian_putDW(code, addr + 2, (uint32_t)a0);
+}
+static void emit_op2(uint8_t *code, size_t addr, uint16_t op, int32_t a0, int32_t a1) {
+    LittleEndian_putW(code, addr, op);
+    LittleEndian_putDW(code, addr + 2, (uint32_t)a0);
+    LittleEndian_putDW(code, addr + 6, (uint32_t)a1);
+}
+"""
+            + fn_slot
+            + "\n"
+            + fn_save
+            + "\n"
+            + fn_inspect
+            + "\n"
+            + fn_load
+            + r"""
+
+static int32_t struct_page_slot_at_depth(int depth) {
+    int32_t saved = call_stack_ptr;
+    call_stack_ptr = depth;
+    int32_t slot = struct_page_slot();
+    call_stack_ptr = saved;
+    return slot;
+}
+
+int main(void) {
+    initialize_instructions(6);
+    uint8_t code[128];
+    memset(code, 0, sizeof(code));
+    /* Build realistic AIN v6 call-site bytecode:
+     *  0x00 (main):           CALLMETHOD 1 (CADV@Call)                     -> ret 0x06
+     *  0x08 (CADV@Call):      DG_CALL 0, 0x12 (EV_Scene)                   -> ret 0x12
+     *  0x14 (EV_Scene):       CALLMETHOD 3 (SaveMgr@save)                  -> ret 0x1a
+     *  0x1c (SaveMgr@save):   CALLFUNC 7 (SaveMgr@helper - struct helper!) -> ret 0x22
+     *  0x24 (SaveMgr@helper): CALLFUNC 4 (FreeHelper)                      -> ret 0x2a
+     *  0x2c (FreeHelper):     CALLMETHOD 5 (NullTarget@op - null this!)    -> ret 0x32
+     *  0x34 (NullTarget@op):  SH_STRUCTREF_CALLMETHOD_NO_PARAM 0, 9        -> ret 0x3e
+     *  0x40 (NullTarget@sub): CALLFUNC 6 (SYS_ResumeSave)                  -> ret 0x46
+     *  0x48 (SYS_ResumeSave): CALLSYS 0                                    -> ip  0x48
+     */
+    emit_op1(code, 0x00, CALLMETHOD, 1);
+    emit_op2(code, 0x08, DG_CALL, 0, 0x12);
+    emit_op1(code, 0x14, CALLMETHOD, 3);
+    emit_op1(code, 0x1c, CALLFUNC, 7);
+    emit_op1(code, 0x24, CALLFUNC, 4);
+    emit_op1(code, 0x2c, CALLMETHOD, 5);
+    emit_op2(code, 0x34, SH_STRUCTREF_CALLMETHOD_NO_PARAM, 0, 9);
+    emit_op1(code, 0x40, CALLFUNC, 6);
+    emit_op1(code, 0x48, CALLSYS, 0);
+
+    struct ain_function funcs[10];
+    memset(funcs, 0, sizeof(funcs));
+    /* Deliberately keep struct_type = 0 on main to verify entry-point handling is
+     * immune even if a caller constructs a synthetic ain without struct_type = -1. */
+    funcs[0].name = "main";            funcs[0].address = 0x00; funcs[0].crc = 100; funcs[0].struct_type = 0;
+    funcs[1].name = "CADV@Call";       funcs[1].address = 0x08; funcs[1].crc = 101; funcs[1].struct_type = 0;
+    funcs[2].name = "EV_Scene";        funcs[2].address = 0x14; funcs[2].crc = 102; funcs[2].struct_type = -1;
+    funcs[3].name = "SaveMgr@save";    funcs[3].address = 0x1c; funcs[3].crc = 103; funcs[3].struct_type = 1;
+    funcs[4].name = "FreeHelper";      funcs[4].address = 0x2c; funcs[4].crc = 104; funcs[4].struct_type = -1;
+    funcs[5].name = "NullTarget@op";   funcs[5].address = 0x34; funcs[5].crc = 105; funcs[5].struct_type = 2;
+    funcs[6].name = "SYS_ResumeSave";  funcs[6].address = 0x48; funcs[6].crc = 106; funcs[6].struct_type = -1;
+    funcs[7].name = "SaveMgr@helper";  funcs[7].address = 0x24; funcs[7].crc = 107; funcs[7].struct_type = 1;
+    funcs[8].name = "<lambda>";        funcs[8].address = 0x54; funcs[8].crc = 108; funcs[8].struct_type = -1; funcs[8].is_lambda = 1;
+    funcs[9].name = "NullTarget@sub";  funcs[9].address = 0x40; funcs[9].crc = 109; funcs[9].struct_type = 2;
+
+    struct ain a;
+    memset(&a, 0, sizeof(a));
+    a.version = 6; a.minor_version = 1;
+    a.code = code; a.code_size = sizeof(code);
+    a.nr_functions = 10; a.functions = funcs;
+    a.main = 0; a.alloc = -1;
+    ain = &a;
+
+    /* === Part 1: RSM v9 (< v14) ===
+     * Covers BOTH paths in the same v9 round-trip:
+     *  [0] main (has_struct_page=true, struct_page=-1)
+     *  [1] CADV@Call (valid method, struct_page=10)
+     *  [2] EV_Scene via DG_CALL(obj=-1) (free fn, has_struct_page=false, struct_page=-1)
+     *  [3] SaveMgr@save (valid method, struct_page=11)
+     *  [4] SaveMgr@helper (struct helper called via CALLFUNC: inherits caller's 11!)
+     *  [5] FreeHelper via CALLFUNC from SaveMgr@helper (still inherits 11!)
+     *  [6] NullTarget@op via CALLMETHOD(-1) beneath SaveMgr@save (EXPLICIT null-this barrier!)
+     *  [7] NullTarget@sub via SH_STRUCTREF_CALLMETHOD_NO_PARAM(-1) (EXPLICIT null-this barrier!)
+     *  [8] SYS_ResumeSave via CALLFUNC from NullTarget@sub (even if runtime had has_struct_page=true, -1)
+     */
+    call_stack_ptr = 9;
+    call_stack[0] = (struct function_call){ .fno = 0, .return_address = 0xffffffffu, .page_slot = 1, .struct_page = -1, .has_struct_page = true };
+    call_stack[1] = (struct function_call){ .fno = 1, .return_address = 0x06, .page_slot = 2, .struct_page = 10, .has_struct_page = true };
+    call_stack[2] = (struct function_call){ .fno = 2, .return_address = 0x12, .page_slot = 3, .struct_page = -1, .has_struct_page = false };
+    call_stack[3] = (struct function_call){ .fno = 3, .return_address = 0x1a, .page_slot = 4, .struct_page = 11, .has_struct_page = true };
+    call_stack[4] = (struct function_call){ .fno = 7, .return_address = 0x22, .page_slot = 5, .struct_page = -1, .has_struct_page = false };
+    call_stack[5] = (struct function_call){ .fno = 4, .return_address = 0x2a, .page_slot = 6, .struct_page = -1, .has_struct_page = false };
+    call_stack[6] = (struct function_call){ .fno = 5, .return_address = 0x32, .page_slot = 7, .struct_page = -1, .has_struct_page = true };
+    call_stack[7] = (struct function_call){ .fno = 9, .return_address = 0x3e, .page_slot = 8, .struct_page = -1, .has_struct_page = true };
+    call_stack[8] = (struct function_call){ .fno = 6, .return_address = 0x46, .page_slot = 9, .struct_page = -1, .has_struct_page = true };
+    instr_ptr = 0x48;
+
+    struct rsave rs;
+    memset(&rs, 0, sizeof(rs));
+    rs.version = 9;
+    save_call_stack_to_rsave(&rs);
+
+    /* On RSM < v14, ZERO RSAVE_METHOD_CALL frames may have struct_ptr < 0! */
+    assert(rs.nr_call_frames == 10);
+    assert(rs.call_frames[0].type == RSAVE_CALL_STACK_BOTTOM);
+    assert(rs.call_frames[1].type == RSAVE_ENTRY_POINT   && rs.call_frames[1].struct_ptr == -1);
+    assert(rs.call_frames[2].type == RSAVE_METHOD_CALL   && rs.call_frames[2].struct_ptr == 10);
+    assert(rs.call_frames[3].type == RSAVE_FUNCTION_CALL && rs.call_frames[3].struct_ptr == -1);
+    assert(rs.call_frames[4].type == RSAVE_METHOD_CALL   && rs.call_frames[4].struct_ptr == 11);
+    assert(rs.call_frames[5].type == RSAVE_FUNCTION_CALL && rs.call_frames[5].struct_ptr == -1);
+    assert(rs.call_frames[6].type == RSAVE_FUNCTION_CALL && rs.call_frames[6].struct_ptr == -1);
+    assert(rs.call_frames[7].type == RSAVE_FUNCTION_CALL && rs.call_frames[7].struct_ptr == -1);
+    assert(rs.call_frames[8].type == RSAVE_FUNCTION_CALL && rs.call_frames[8].struct_ptr == -1);
+    assert(rs.call_frames[9].type == RSAVE_FUNCTION_CALL && rs.call_frames[9].struct_ptr == -1);
+
+    /* Reload on v9:
+     * - SaveMgr@helper (CALLFUNC) & FreeHelper inherit SaveMgr@save's receiver (11)!
+     * - NullTarget@op (CALLMETHOD) & NullTarget@sub (SH_STRUCTREF_CALLMETHOD_NO_PARAM) retain null-this barriers (-1)! */
+    load_rsave_call_stack(&rs);
+    assert(call_stack_ptr == 9);
+    assert(call_stack[0].has_struct_page == true  && call_stack[0].struct_page == -1);
+    assert(call_stack[1].has_struct_page == true  && call_stack[1].struct_page == 10);
+    assert(call_stack[2].has_struct_page == false && call_stack[2].struct_page == -1);
+    assert(call_stack[3].has_struct_page == true  && call_stack[3].struct_page == 11);
+    assert(call_stack[4].has_struct_page == false && call_stack[4].struct_page == -1);
+    assert(call_stack[5].has_struct_page == false && call_stack[5].struct_page == -1);
+    assert(call_stack[6].has_struct_page == true  && call_stack[6].struct_page == -1);
+    assert(call_stack[7].has_struct_page == true  && call_stack[7].struct_page == -1);
+    assert(call_stack[8].has_struct_page == false && call_stack[8].struct_page == -1);
+    assert(struct_page_slot_at_depth(5) == 11); /* SaveMgr@helper via CALLFUNC inherits SaveMgr@save's 11! */
+    assert(struct_page_slot_at_depth(6) == 11); /* FreeHelper inherits SaveMgr@save's 11! */
+    assert(struct_page_slot_at_depth(7) == -1); /* NullTarget@op via CALLMETHOD retains null-this barrier! */
+    assert(struct_page_slot_at_depth(8) == -1); /* NullTarget@sub via SH_STRUCTREF_CALLMETHOD retains barrier! */
+    assert(struct_page_slot_at_depth(9) == -1); /* SYS_ResumeSave stops at barrier (-1), does NOT steal 11! */
+
+    /* Simulate loading a CORRUPTED pre-fix v9 RSM save where main, EV_Scene, SaveMgr@helper,
+     * FreeHelper, NullTarget@op, NullTarget@sub, and SYS_ResumeSave were all tagged RSAVE_METHOD_CALL(-1): */
+    rs.call_frames[1].type = RSAVE_METHOD_CALL; rs.call_frames[1].struct_ptr = -1;
+    rs.call_frames[3].type = RSAVE_METHOD_CALL; rs.call_frames[3].struct_ptr = -1;
+    rs.call_frames[5].type = RSAVE_METHOD_CALL; rs.call_frames[5].struct_ptr = -1;
+    rs.call_frames[6].type = RSAVE_METHOD_CALL; rs.call_frames[6].struct_ptr = -1;
+    rs.call_frames[7].type = RSAVE_METHOD_CALL; rs.call_frames[7].struct_ptr = -1;
+    rs.call_frames[8].type = RSAVE_METHOD_CALL; rs.call_frames[8].struct_ptr = -1;
+    rs.call_frames[9].type = RSAVE_METHOD_CALL; rs.call_frames[9].struct_ptr = -1;
+
+    load_rsave_call_stack(&rs);
+    assert(call_stack_ptr == 9);
+    assert(call_stack[0].has_struct_page == true  && call_stack[0].struct_page == -1);
+    assert(call_stack[1].has_struct_page == true  && call_stack[1].struct_page == 10);
+    assert(call_stack[2].has_struct_page == false && call_stack[2].struct_page == -1);
+    assert(call_stack[3].has_struct_page == true  && call_stack[3].struct_page == 11);
+    assert(call_stack[4].has_struct_page == false && call_stack[4].struct_page == -1);
+    assert(call_stack[5].has_struct_page == false && call_stack[5].struct_page == -1);
+    assert(call_stack[6].has_struct_page == true  && call_stack[6].struct_page == -1);
+    assert(call_stack[7].has_struct_page == true  && call_stack[7].struct_page == -1);
+    assert(call_stack[8].has_struct_page == false && call_stack[8].struct_page == -1);
+    assert(struct_page_slot_at_depth(5) == 11);
+    assert(struct_page_slot_at_depth(7) == -1);
+
+    /* Re-saving to v9 after loading a corrupted pre-fix save produces zero RSAVE_METHOD_CALL(-1) */
+    struct rsave rs2;
+    memset(&rs2, 0, sizeof(rs2));
+    rs2.version = 9;
+    instr_ptr = 0x48;
+    save_call_stack_to_rsave(&rs2);
+    assert(rs2.call_frames[1].type == RSAVE_ENTRY_POINT   && rs2.call_frames[1].struct_ptr == -1);
+    assert(rs2.call_frames[2].type == RSAVE_METHOD_CALL   && rs2.call_frames[2].struct_ptr == 10);
+    assert(rs2.call_frames[3].type == RSAVE_FUNCTION_CALL && rs2.call_frames[3].struct_ptr == -1);
+    assert(rs2.call_frames[4].type == RSAVE_METHOD_CALL   && rs2.call_frames[4].struct_ptr == 11);
+    assert(rs2.call_frames[5].type == RSAVE_FUNCTION_CALL && rs2.call_frames[5].struct_ptr == -1);
+    assert(rs2.call_frames[6].type == RSAVE_FUNCTION_CALL && rs2.call_frames[6].struct_ptr == -1);
+    assert(rs2.call_frames[7].type == RSAVE_FUNCTION_CALL && rs2.call_frames[7].struct_ptr == -1);
+    assert(rs2.call_frames[8].type == RSAVE_FUNCTION_CALL && rs2.call_frames[8].struct_ptr == -1);
+    assert(rs2.call_frames[9].type == RSAVE_FUNCTION_CALL && rs2.call_frames[9].struct_ptr == -1);
+
+    /* === Part 2: RSM v14 (AIN v14) ===
+     * Save-side retains RSAVE_METHOD_CALL(-1) for genuine null-this methods/lambdas while
+     * emitting RSAVE_FUNCTION_CALL for inheriting frames, and load-side preserves both! */
+    a.version = 14; a.minor_version = 0;
+    call_stack_ptr = 6;
+    call_stack[0] = (struct function_call){ .fno = 0, .return_address = 0xffffffffu, .page_slot = 1, .struct_page = -1, .has_struct_page = true };
+    call_stack[1] = (struct function_call){ .fno = 3, .return_address = 0x06, .page_slot = 2, .struct_page = 11, .has_struct_page = true };
+    /* [2] SaveMgr@helper called via CALLFUNC (inherits this=11: has_struct_page=false) */
+    call_stack[2] = (struct function_call){ .fno = 7, .return_address = 0x22, .page_slot = 3, .struct_page = -1, .has_struct_page = false };
+    /* [3] NullTarget@op called via CALLMETHOD(-1) (genuine null-this barrier!) */
+    call_stack[3] = (struct function_call){ .fno = 5, .return_address = 0x2a, .page_slot = 4, .struct_page = -1, .has_struct_page = true };
+    /* [4] <lambda> called via vm_call(fn, -1) (genuine null-this lambda barrier!) */
+    call_stack[4] = (struct function_call){ .fno = 8, .return_address = 0x3a, .page_slot = 5, .struct_page = -1, .has_struct_page = true };
+    /* [5] SYS_ResumeSave (free fn via CALLFUNC) */
+    call_stack[5] = (struct function_call){ .fno = 6, .return_address = 0x56, .page_slot = 6, .struct_page = -1, .has_struct_page = false };
+    instr_ptr = 0x48;
+
+    struct rsave rs14;
+    memset(&rs14, 0, sizeof(rs14));
+    rs14.version = 14;
+    save_call_stack_to_rsave(&rs14);
+    assert(rs14.nr_call_frames == 7);
+    assert(rs14.call_frames[1].type == RSAVE_ENTRY_POINT   && rs14.call_frames[1].struct_ptr == -1);
+    assert(rs14.call_frames[2].type == RSAVE_METHOD_CALL   && rs14.call_frames[2].struct_ptr == 11);
+    assert(rs14.call_frames[3].type == RSAVE_FUNCTION_CALL && rs14.call_frames[3].struct_ptr == -1);
+    assert(rs14.call_frames[4].type == RSAVE_METHOD_CALL   && rs14.call_frames[4].struct_ptr == -1);
+    assert(rs14.call_frames[5].type == RSAVE_METHOD_CALL   && rs14.call_frames[5].struct_ptr == -1);
+    assert(rs14.call_frames[6].type == RSAVE_FUNCTION_CALL && rs14.call_frames[6].struct_ptr == -1);
+
+    load_rsave_call_stack(&rs14);
+    assert(call_stack_ptr == 6);
+    assert(call_stack[0].has_struct_page == true  && call_stack[0].struct_page == -1);
+    assert(call_stack[1].has_struct_page == true  && call_stack[1].struct_page == 11);
+    assert(call_stack[2].has_struct_page == false && call_stack[2].struct_page == -1);
+    assert(call_stack[3].has_struct_page == true  && call_stack[3].struct_page == -1);
+    assert(call_stack[4].has_struct_page == true  && call_stack[4].struct_page == -1);
+    assert(call_stack[5].has_struct_page == false && call_stack[5].struct_page == -1);
+    assert(struct_page_slot_at_depth(3) == 11); /* SaveMgr@helper inherits 11 */
+    assert(struct_page_slot_at_depth(4) == -1); /* NullTarget@op barrier blocks 11 */
+    assert(struct_page_slot_at_depth(5) == -1); /* <lambda> barrier blocks 11 */
+    assert(struct_page_slot_at_depth(6) == -1); /* SYS_ResumeSave stops at barrier */
+
+    /* Legacy corrupted v14 save: free fn SYS_ResumeSave tagged RSAVE_METHOD_CALL(-1) is stripped,
+     * while genuine null-this method & lambda RSAVE_METHOD_CALL(-1) barriers are preserved! */
+    rs14.call_frames[1].type = RSAVE_METHOD_CALL; rs14.call_frames[1].struct_ptr = -1;
+    rs14.call_frames[6].type = RSAVE_METHOD_CALL; rs14.call_frames[6].struct_ptr = -1;
+    load_rsave_call_stack(&rs14);
+    assert(call_stack[0].has_struct_page == true  && call_stack[0].struct_page == -1);
+    assert(call_stack[3].has_struct_page == true  && call_stack[3].struct_page == -1);
+    assert(call_stack[4].has_struct_page == true  && call_stack[4].struct_page == -1);
+    assert(call_stack[5].has_struct_page == false && call_stack[5].struct_page == -1);
+
+    puts("RSAVE_CALL_STACK_STRUCT_PTR_OK");
+    return 0;
+}
+"""
+        )
+
+        out = compile_and_run(
+            harness,
+            extra_sources=[
+                LIBSYS4_SRC / "instructions.c",
+                LIBSYS4_SRC / "system.c",
+            ],
+            extra_flags=[f"-I{ROOT / 'src'}", f"-I{LIBSYS4_INC}"],
+        )
+        self.assertIn("RSAVE_CALL_STACK_STRUCT_PTR_OK", out)
+
+    def test_rsm_empty_array_and_delegate_repair(self):
+        """rsm_repair_empty_arrays_and_delegates() populates empty array types/structs,
+        re-tags empty AIN_DELEGATE as tag-5 RSAVE_DELEGATE, canonicalizes AIN_REF_ARRAY_*,
+        propagates through multi-dim arrays and array@delegate, handles RSM v4 int IDs,
+        and stays conflict-safe."""
+        harness = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "system4.h"
+#include "system4/ain.h"
+#include "system4/savefile.h"
+#include "rsm_heap_repair.inc"
+
+static struct rsave_heap_array *make_empty_arr(int32_t ref, int32_t seq, int32_t ver) {
+    struct rsave_heap_array *a = xcalloc(1, sizeof(*a));
+    a->tag = RSAVE_ARRAY;
+    a->ref = ref;
+    a->seq = seq;
+    a->rank_minus_1 = -1;
+    a->data_type = AIN_VOID;
+    a->struct_type.name = (ver <= 4) ? NULL : xstrdup("");
+    a->struct_type.id = -1;
+    a->root_rank = -1;
+    a->is_not_empty = 0;
+    a->nr_slots = 0;
+    return a;
+}
+
+static void test_v9_full_graph(void) {
+    /* Build AIN v6 schema with 2 structs, globals, and 1 function */
+    struct ain a;
+    memset(&a, 0, sizeof(a));
+    a.version = 6;
+
+    struct ain_variable foo_mems[3];
+    memset(foo_mems, 0, sizeof(foo_mems));
+    foo_mems[0].name = "m_strs";  foo_mems[0].type = (struct ain_type){ .data = AIN_ARRAY_STRING, .struc = -1, .rank = 1 };
+    foo_mems[1].name = "m_bars";  foo_mems[1].type = (struct ain_type){ .data = AIN_ARRAY_STRUCT, .struc = 1,  .rank = 1 };
+    foo_mems[2].name = "m_cb";    foo_mems[2].type = (struct ain_type){ .data = AIN_DELEGATE,     .struc = 0,  .rank = 0 };
+
+    struct ain_variable bar_mems[1];
+    memset(bar_mems, 0, sizeof(bar_mems));
+    bar_mems[0].name = "x";       bar_mems[0].type = (struct ain_type){ .data = AIN_INT, .struc = -1, .rank = 0 };
+
+    struct ain_struct structs[2];
+    memset(structs, 0, sizeof(structs));
+    structs[0].name = "Foo"; structs[0].constructor = -1; structs[0].destructor = -1;
+    structs[0].nr_members = 3; structs[0].members = foo_mems;
+    structs[1].name = "Bar"; structs[1].constructor = -1; structs[1].destructor = -1;
+    structs[1].nr_members = 1; structs[1].members = bar_mems;
+    a.nr_structures = 2; a.structures = structs;
+
+    struct ain_variable globs[9];
+    memset(globs, 0, sizeof(globs));
+    globs[0].name = "g_ints";     globs[0].type = (struct ain_type){ .data = AIN_ARRAY_INT,      .struc = -1, .rank = 1 };
+    globs[1].name = "g_foos";     globs[1].type = (struct ain_type){ .data = AIN_ARRAY_STRUCT,   .struc = 0,  .rank = 1 };
+    globs[2].name = "g_dg";       globs[2].type = (struct ain_type){ .data = AIN_DELEGATE,       .struc = 0,  .rank = 0 };
+    globs[3].name = "g_2d_bar";   globs[3].type = (struct ain_type){ .data = AIN_ARRAY_STRUCT,   .struc = 1,  .rank = 2 };
+    globs[4].name = "g_dgs";      globs[4].type = (struct ain_type){ .data = AIN_ARRAY_DELEGATE, .struc = 0,  .rank = 1 };
+    globs[5].name = "g_foo_obj";  globs[5].type = (struct ain_type){ .data = AIN_STRUCT,         .struc = 0,  .rank = 0 };
+    globs[6].name = "g_ref_arr";  globs[6].type = (struct ain_type){ .data = AIN_ARRAY_INT,      .struc = -1, .rank = 1 };
+    globs[7].name = "g_conf_a";   globs[7].type = (struct ain_type){ .data = AIN_ARRAY_INT,      .struc = -1, .rank = 1 };
+    globs[8].name = "g_conf_b";   globs[8].type = (struct ain_type){ .data = AIN_ARRAY_STRING,   .struc = -1, .rank = 1 };
+    a.nr_globals = 9; a.globals = globs;
+
+    struct ain_variable lvars[3];
+    memset(lvars, 0, sizeof(lvars));
+    lvars[0].name = "l_ref_bars"; lvars[0].type = (struct ain_type){ .data = AIN_REF_ARRAY_STRUCT, .struc = 1, .rank = 1 };
+    lvars[1].name = "l_ref_dg";   lvars[1].type = (struct ain_type){ .data = AIN_REF_DELEGATE,     .struc = 0, .rank = 0 };
+    lvars[2].name = "l_bools";    lvars[2].type = (struct ain_type){ .data = AIN_ARRAY_BOOL,       .struc = -1,.rank = 1 };
+
+    struct ain_function funcs[1];
+    memset(funcs, 0, sizeof(funcs));
+    funcs[0].name = "SceneSave@onClick";
+    funcs[0].nr_vars = 3; funcs[0].vars = lvars;
+    a.nr_functions = 1; a.functions = funcs;
+
+    /* Heap layout (18 slots):
+     *  0: RSAVE_GLOBALS
+     *  1: empty g_ints        -> AIN_ARRAY_INT
+     *  2: empty g_foos        -> AIN_ARRAY_STRUCT ("Foo")
+     *  3: empty g_dg          -> RSAVE_DELEGATE (tag 5, ref=7, seq=77)
+     *  4: 2D outer g_2d_bar   (rank_minus_1=1, data_type=AIN_ARRAY_STRUCT, empty struct_type -> "Bar") -> [5]
+     *  5: empty 2D inner row  -> AIN_ARRAY_STRUCT ("Bar")
+     *  6: 1D g_dgs            (rank_minus_1=0, data_type=AIN_ARRAY_DELEGATE) -> [7]
+     *  7: empty dg elem       -> RSAVE_DELEGATE (tag 5, ref=2, seq=88)
+     *  8: RSAVE_STRUCT "Foo"  -> members [9, 10, 11]
+     *  9: empty Foo.m_strs    -> AIN_ARRAY_STRING
+     * 10: empty Foo.m_bars    -> AIN_ARRAY_STRUCT ("Bar")
+     * 11: empty Foo.m_cb      -> RSAVE_DELEGATE (tag 5)
+     * 12: non-empty arr with AIN_REF_ARRAY_INT (22) -> canonicalized to AIN_ARRAY_INT (14)
+     * 13: conflicting empty arr (pointed to by g_conf_a=int[] AND g_conf_b=string[]) -> stays AIN_VOID
+     * 14: RSAVE_LOCALS "SceneSave@onClick" -> [15, 16, 17]
+     * 15: empty l_ref_bars    -> AIN_ARRAY_STRUCT ("Bar")
+     * 16: empty l_ref_dg      -> RSAVE_DELEGATE (tag 5)
+     * 17: empty l_bools       -> AIN_ARRAY_BOOL
+     */
+    struct rsave *rs = xcalloc(1, sizeof(*rs));
+    rs->version = 9;
+    rs->key = xstrdup("R03");
+    rs->nr_heap_objs = 18;
+    rs->heap = xcalloc(18, sizeof(void *));
+
+    struct rsave_heap_frame *g0 = xcalloc(1, sizeof(*g0) + 9 * sizeof(int32_t));
+    g0->tag = RSAVE_GLOBALS; g0->ref = 1; g0->seq = 1; g0->func.id = -1;
+    g0->nr_types = 9; g0->types = xcalloc(9, sizeof(int32_t));
+    for (int k = 0; k < 9; k++) g0->types[k] = globs[k].type.data;
+    g0->nr_slots = 9;
+    g0->slots[0] = 1; g0->slots[1] = 2; g0->slots[2] = 3; g0->slots[3] = 4;
+    g0->slots[4] = 6; g0->slots[5] = 8; g0->slots[6] = 12; g0->slots[7] = 13; g0->slots[8] = 13;
+    rs->heap[0] = g0;
+
+    rs->heap[1] = make_empty_arr(1, 11, 9);
+    rs->heap[2] = make_empty_arr(1, 12, 9);
+    rs->heap[3] = make_empty_arr(7, 77, 9);
+
+    struct rsave_heap_array *a2d = xcalloc(1, sizeof(*a2d) + 1 * sizeof(int32_t));
+    a2d->tag = RSAVE_ARRAY; a2d->ref = 1; a2d->seq = 14;
+    a2d->rank_minus_1 = 1; a2d->data_type = AIN_ARRAY_STRUCT;
+    a2d->struct_type.name = xstrdup(""); /* missing struct name on non-empty 2D outer! */
+    a2d->root_rank = 2; a2d->is_not_empty = 1; a2d->nr_slots = 1; a2d->slots[0] = 5;
+    rs->heap[4] = a2d;
+    rs->heap[5] = make_empty_arr(1, 15, 9);
+
+    struct rsave_heap_array *adgs = xcalloc(1, sizeof(*adgs) + 1 * sizeof(int32_t));
+    adgs->tag = RSAVE_ARRAY; adgs->ref = 1; adgs->seq = 16;
+    adgs->rank_minus_1 = 0; adgs->data_type = AIN_ARRAY_DELEGATE;
+    adgs->struct_type.name = xstrdup("");
+    adgs->root_rank = 1; adgs->is_not_empty = 1; adgs->nr_slots = 1; adgs->slots[0] = 7;
+    rs->heap[6] = adgs;
+    rs->heap[7] = make_empty_arr(2, 88, 9);
+
+    struct rsave_heap_struct *sfoo = xcalloc(1, sizeof(*sfoo) + 3 * sizeof(int32_t));
+    sfoo->tag = RSAVE_STRUCT; sfoo->ref = 1; sfoo->seq = 18;
+    sfoo->ctor.name = xstrdup(""); sfoo->dtor.name = xstrdup("");
+    sfoo->struct_type.name = xstrdup("Foo");
+    sfoo->nr_types = 3; sfoo->types = xcalloc(3, sizeof(int32_t));
+    for (int k = 0; k < 3; k++) sfoo->types[k] = foo_mems[k].type.data;
+    sfoo->nr_slots = 3; sfoo->slots[0] = 9; sfoo->slots[1] = 10; sfoo->slots[2] = 11;
+    rs->heap[8] = sfoo;
+    rs->heap[9] = make_empty_arr(1, 19, 9);
+    rs->heap[10] = make_empty_arr(1, 20, 9);
+    rs->heap[11] = make_empty_arr(3, 21, 9);
+
+    struct rsave_heap_array *aref = xcalloc(1, sizeof(*aref) + 2 * sizeof(int32_t));
+    aref->tag = RSAVE_ARRAY; aref->ref = 1; aref->seq = 22;
+    aref->rank_minus_1 = 0; aref->data_type = AIN_REF_ARRAY_INT;
+    aref->struct_type.name = xstrdup("");
+    aref->root_rank = 1; aref->is_not_empty = 1; aref->nr_slots = 2;
+    aref->slots[0] = 100; aref->slots[1] = 200;
+    rs->heap[12] = aref;
+
+    rs->heap[13] = make_empty_arr(2, 23, 9);
+
+    struct rsave_heap_frame *loc = xcalloc(1, sizeof(*loc) + 3 * sizeof(int32_t));
+    loc->tag = RSAVE_LOCALS; loc->ref = 1; loc->seq = 24;
+    loc->func.name = xstrdup("SceneSave@onClick"); loc->struct_ptr = -1;
+    loc->nr_types = 3; loc->types = xcalloc(3, sizeof(int32_t));
+    for (int k = 0; k < 3; k++) loc->types[k] = lvars[k].type.data;
+    loc->nr_slots = 3; loc->slots[0] = 15; loc->slots[1] = 16; loc->slots[2] = 17;
+    rs->heap[14] = loc;
+    rs->heap[15] = make_empty_arr(1, 25, 9);
+    rs->heap[16] = make_empty_arr(4, 26, 9);
+    rs->heap[17] = make_empty_arr(1, 27, 9);
+
+    assert(rsm_repair_empty_arrays_and_delegates(rs, &a, false) == true);
+
+    /* Verify every single repaired slot */
+    struct rsave_heap_array *r1 = rs->heap[1];
+    assert(r1->tag == RSAVE_ARRAY && r1->data_type == AIN_ARRAY_INT && strcmp(r1->struct_type.name, "") == 0);
+    struct rsave_heap_array *r2 = rs->heap[2];
+    assert(r2->tag == RSAVE_ARRAY && r2->data_type == AIN_ARRAY_STRUCT && strcmp(r2->struct_type.name, "Foo") == 0);
+    struct rsave_heap_delegate *r3 = rs->heap[3];
+    assert(r3->tag == RSAVE_DELEGATE && r3->ref == 7 && r3->seq == 77 && r3->nr_slots == 0);
+    struct rsave_heap_array *r4 = rs->heap[4];
+    assert(r4->tag == RSAVE_ARRAY && r4->data_type == AIN_ARRAY_STRUCT && strcmp(r4->struct_type.name, "Bar") == 0);
+    struct rsave_heap_array *r5 = rs->heap[5];
+    assert(r5->tag == RSAVE_ARRAY && r5->data_type == AIN_ARRAY_STRUCT && strcmp(r5->struct_type.name, "Bar") == 0);
+    struct rsave_heap_delegate *r7 = rs->heap[7];
+    assert(r7->tag == RSAVE_DELEGATE && r7->ref == 2 && r7->seq == 88 && r7->nr_slots == 0);
+    struct rsave_heap_array *r9 = rs->heap[9];
+    assert(r9->tag == RSAVE_ARRAY && r9->data_type == AIN_ARRAY_STRING);
+    struct rsave_heap_array *r10 = rs->heap[10];
+    assert(r10->tag == RSAVE_ARRAY && r10->data_type == AIN_ARRAY_STRUCT && strcmp(r10->struct_type.name, "Bar") == 0);
+    struct rsave_heap_delegate *r11 = rs->heap[11];
+    assert(r11->tag == RSAVE_DELEGATE && r11->ref == 3 && r11->seq == 21 && r11->nr_slots == 0);
+    struct rsave_heap_array *r12 = rs->heap[12];
+    assert(r12->tag == RSAVE_ARRAY && r12->data_type == AIN_ARRAY_INT && r12->nr_slots == 2);
+    /* Conflict slot 13 must NOT be guessed */
+    struct rsave_heap_array *r13 = rs->heap[13];
+    assert(r13->tag == RSAVE_ARRAY && r13->data_type == AIN_VOID);
+    struct rsave_heap_array *r15 = rs->heap[15];
+    assert(r15->tag == RSAVE_ARRAY && r15->data_type == AIN_ARRAY_STRUCT && strcmp(r15->struct_type.name, "Bar") == 0);
+    struct rsave_heap_delegate *r16 = rs->heap[16];
+    assert(r16->tag == RSAVE_DELEGATE && r16->ref == 4 && r16->seq == 26 && r16->nr_slots == 0);
+    struct rsave_heap_array *r17 = rs->heap[17];
+    assert(r17->tag == RSAVE_ARRAY && r17->data_type == AIN_ARRAY_BOOL);
+
+    /* Idempotency: second pass makes zero further changes */
+    assert(rsm_repair_empty_arrays_and_delegates(rs, &a, false) == false);
+    rsave_free(rs);
+}
+
+static void test_v4_symbol_ids(void) {
+    struct ain a;
+    memset(&a, 0, sizeof(a));
+    a.version = 4;
+
+    struct ain_struct structs[2];
+    memset(structs, 0, sizeof(structs));
+    structs[0].name = "S0"; structs[0].constructor = -1; structs[0].destructor = -1;
+    structs[1].name = "S1"; structs[1].constructor = -1; structs[1].destructor = -1;
+    a.nr_structures = 2; a.structures = structs;
+
+    struct ain_variable globs[2];
+    memset(globs, 0, sizeof(globs));
+    globs[0].name = "g_s1"; globs[0].type = (struct ain_type){ .data = AIN_ARRAY_STRUCT, .struc = 1, .rank = 1 };
+    globs[1].name = "g_i";  globs[1].type = (struct ain_type){ .data = AIN_ARRAY_INT,    .struc = -1,.rank = 1 };
+    a.nr_globals = 2; a.globals = globs;
+
+    struct rsave *rs = xcalloc(1, sizeof(*rs));
+    rs->version = 4;
+    rs->key = xstrdup("R04");
+    rs->nr_heap_objs = 3;
+    rs->heap = xcalloc(3, sizeof(void *));
+
+    struct rsave_heap_frame *g0 = xcalloc(1, sizeof(*g0) + 2 * sizeof(int32_t));
+    g0->tag = RSAVE_GLOBALS; g0->ref = 1; g0->func.id = -1;
+    g0->nr_types = 2; g0->types = xcalloc(2, sizeof(int32_t));
+    g0->types[0] = AIN_ARRAY_STRUCT; g0->types[1] = AIN_ARRAY_INT;
+    g0->nr_slots = 2; g0->slots[0] = 1; g0->slots[1] = 2;
+    rs->heap[0] = g0;
+    rs->heap[1] = make_empty_arr(1, 0, 4);
+    rs->heap[2] = make_empty_arr(1, 0, 4);
+
+    assert(rsm_repair_empty_arrays_and_delegates(rs, &a, false) == true);
+    struct rsave_heap_array *r1 = rs->heap[1];
+    assert(r1->data_type == AIN_ARRAY_STRUCT && r1->struct_type.name == NULL && r1->struct_type.id == 1);
+    struct rsave_heap_array *r2 = rs->heap[2];
+    assert(r2->data_type == AIN_ARRAY_INT && r2->struct_type.name == NULL && r2->struct_type.id == -1);
+    assert(rsm_repair_empty_arrays_and_delegates(rs, &a, false) == false);
+    rsave_free(rs);
+}
+
+static struct rsave *make_align_test_rsave(const char *ip_func, int32_t ip_crc,
+        const char **func_names, int32_t nr_func_names) {
+    struct rsave *rs = xcalloc(1, sizeof(*rs));
+    rs->version = 9;
+    rs->key = xstrdup("R03");
+    rs->nr_heap_objs = 3;
+    rs->heap = xcalloc(3, sizeof(void *));
+
+    struct rsave_heap_frame *g0 = xcalloc(1, sizeof(*g0) + 2 * sizeof(int32_t));
+    g0->tag = RSAVE_GLOBALS; g0->ref = 1; g0->seq = 1; g0->func.id = -1;
+    g0->nr_types = 2; g0->types = xcalloc(2, sizeof(int32_t));
+    g0->types[0] = AIN_ARRAY_STRUCT; g0->types[1] = AIN_DELEGATE;
+    g0->nr_slots = 2; g0->slots[0] = 1; g0->slots[1] = 2;
+    rs->heap[0] = g0;
+    rs->heap[1] = make_empty_arr(1, 10, 9);
+    rs->heap[2] = make_empty_arr(2, 11, 9);
+
+    rs->ip.caller_func = xstrdup(ip_func);
+    rs->ip.crc = ip_crc;
+    rs->ip.return_addr = 6;
+    rs->ip.local_addr = 0;
+
+    rs->nr_func_names = nr_func_names;
+    rs->func_names = xcalloc((size_t)nr_func_names, sizeof(char *));
+    for (int32_t i = 0; i < nr_func_names; i++)
+        rs->func_names[i] = xstrdup(func_names[i]);
+    return rs;
+}
+
+static void test_v9_alignment_with_dup_func_names(void) {
+    /* Verify rsm_hr_ain_matches_save() (verify_alignment = true) accepts trailing
+     * runtime-duplicated func_names (e.g. apply_rance03_message_layout / set_msgskip_delay)
+     * on either side while still rejecting unknown or empty trailing names. */
+    struct ain_struct structs[1];
+    memset(structs, 0, sizeof(structs));
+    structs[0].name = "Unit"; structs[0].constructor = -1; structs[0].destructor = -1;
+
+    struct ain_variable globs[2];
+    memset(globs, 0, sizeof(globs));
+    globs[0].name = "g_units"; globs[0].type = (struct ain_type){ .data = AIN_ARRAY_STRUCT, .struc = 0, .rank = 1 };
+    globs[1].name = "g_cb";    globs[1].type = (struct ain_type){ .data = AIN_DELEGATE,     .struc = 0, .rank = 0 };
+
+    struct ain_function funcs[3];
+    memset(funcs, 0, sizeof(funcs));
+    funcs[0].name = "A";                                      funcs[0].address = 6; funcs[0].crc = 101;
+    funcs[1].name = "CMessageTextView@MoveTextPosForLayout";  funcs[1].address = 6; funcs[1].crc = 202;
+    funcs[2].name = "CMessageTextView@MoveTextPosForLayout";  funcs[2].address = 6; funcs[2].crc = 202;
+
+    struct ain a;
+    memset(&a, 0, sizeof(a));
+    a.version = 6;
+    a.code_size = 16;
+    a.nr_structures = 1; a.structures = structs;
+    a.nr_globals = 2;    a.globals = globs;
+    a.nr_functions = 2;  a.functions = funcs;
+
+    /* (a) Save has 2 trailing runtime-duplicated functions -> alignment passes and repairs */
+    const char *f_dup2[] = {
+        "A", "CMessageTextView@MoveTextPosForLayout",
+        "CMessageTextView@MoveTextPosForLayout", "A"
+    };
+    struct rsave *rs = make_align_test_rsave("A", 101, f_dup2, 4);
+    assert(rsm_repair_empty_arrays_and_delegates(rs, &a, true) == true);
+    assert(((struct rsave_heap_array *)rs->heap[1])->data_type == AIN_ARRAY_STRUCT);
+    assert(strcmp(((struct rsave_heap_array *)rs->heap[1])->struct_type.name, "Unit") == 0);
+    assert(((struct rsave_heap_delegate *)rs->heap[2])->tag == RSAVE_DELEGATE);
+    rsave_free(rs);
+
+    /* (b) Save has trailing unknown function -> alignment MUST reject */
+    const char *f_unk[] = { "A", "CMessageTextView@MoveTextPosForLayout", "UnknownModFunc" };
+    rs = make_align_test_rsave("A", 101, f_unk, 3);
+    assert(rsm_repair_empty_arrays_and_delegates(rs, &a, true) == false);
+    assert(((struct rsave_heap_array *)rs->heap[1])->data_type == AIN_VOID);
+    assert(((struct rsave_heap_array *)rs->heap[2])->tag == RSAVE_ARRAY);
+    rsave_free(rs);
+
+    /* (c) Save has trailing empty function name -> alignment MUST reject */
+    const char *f_empty[] = { "A", "CMessageTextView@MoveTextPosForLayout", "" };
+    rs = make_align_test_rsave("A", 101, f_empty, 3);
+    assert(rsm_repair_empty_arrays_and_delegates(rs, &a, true) == false);
+    assert(((struct rsave_heap_array *)rs->heap[1])->data_type == AIN_VOID);
+    rsave_free(rs);
+
+    /* (d) Symmetric: `ain` has trailing duplicate function -> alignment passes */
+    a.nr_functions = 3;
+    const char *f_base[] = { "A", "CMessageTextView@MoveTextPosForLayout" };
+    rs = make_align_test_rsave("A", 101, f_base, 2);
+    assert(rsm_repair_empty_arrays_and_delegates(rs, &a, true) == true);
+    assert(((struct rsave_heap_array *)rs->heap[1])->data_type == AIN_ARRAY_STRUCT);
+    assert(((struct rsave_heap_delegate *)rs->heap[2])->tag == RSAVE_DELEGATE);
+    rsave_free(rs);
+
+    /* (e) Symmetric rejection: `ain` has trailing brand-new function -> MUST reject */
+    funcs[2].name = "AddedInNewPatch";
+    rs = make_align_test_rsave("A", 101, f_base, 2);
+    assert(rsm_repair_empty_arrays_and_delegates(rs, &a, true) == false);
+    assert(((struct rsave_heap_array *)rs->heap[1])->data_type == AIN_VOID);
+    rsave_free(rs);
+
+    /* (f) Non-ASCII encoding-aware trailing duplicate (UTF-8 .ain vs GBK saved names) */
+    const char *fn_utf8 = "\xe9\x98\x9f\xe4\xbc\x8d@\xe4\xbf\x9d\xe5\xad\x98";
+    const char *fn_gbk  = "\xb6\xd3\xce\xe9@\xb1\xa3\xb4\xe6";
+    funcs[0].name = (char *)fn_utf8; funcs[0].crc = 303;
+    a.nr_functions = 1;
+    const char *f_gbk_dup[] = { fn_gbk, fn_gbk };
+    rs = make_align_test_rsave(fn_gbk, 303, f_gbk_dup, 2);
+    assert(rsm_repair_empty_arrays_and_delegates(rs, &a, true) == true);
+    assert(((struct rsave_heap_array *)rs->heap[1])->data_type == AIN_ARRAY_STRUCT);
+    assert(((struct rsave_heap_delegate *)rs->heap[2])->tag == RSAVE_DELEGATE);
+    rsave_free(rs);
+}
+
+int main(void) {
+    test_v9_full_graph();
+    test_v4_symbol_ids();
+    test_v9_alignment_with_dup_func_names();
+    puts("RSM_EMPTY_ARRAY_DELEGATE_REPAIR_OK");
+    return 0;
+}
+"""
+        out = compile_and_run(
+            harness,
+            extra_sources=[
+                LIBSYS4_SRC / "buffer.c",
+                LIBSYS4_SRC / "file.c",
+                LIBSYS4_SRC / "mt19937int.c",
+                LIBSYS4_SRC / "savefile.c",
+                LIBSYS4_SRC / "string.c",
+                LIBSYS4_SRC / "system.c",
+                LIBSYS4_SRC / "utfsjis.c",
+                LIBSYS4_SRC / "zlib.c",
+            ],
+            extra_flags=[f"-I{ROOT / 'src'}", f"-I{LIBSYS4_INC}"],
+        )
+        self.assertIn("RSM_EMPTY_ARRAY_DELEGATE_REPAIR_OK", out)
 
 
 if __name__ == "__main__":

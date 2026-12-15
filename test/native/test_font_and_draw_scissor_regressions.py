@@ -2,11 +2,16 @@
 """Native C regression tests for FNL substitute font scaling and draw.c viewport scissor clipping."""
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 
 from test_evenicle2_regressions import LIBSYS4_CORE, ROOT, compile_and_run
 from test_vm_reign_regressions import extract_function
+
+LINK_FLAGS = ["-lz", "-lm"]
+if sys.platform == "darwin":
+    LINK_FLAGS.extend(["-framework", "CoreFoundation"])
 
 
 def _fnl_char_to_index(code: int) -> int:
@@ -102,6 +107,8 @@ class FontAndDrawScissorTests(unittest.TestCase):
 
 #define MAX_FNL_FONTS 32
 struct config config;
+#define FONT_GOTHIC 0
+static bool user_font_loaded[2];
 bool game_night_remaster = false;
 bool game_evenicle2 = false;
 bool game_evenicle2_rance = false;
@@ -316,7 +323,7 @@ int main(int argc, char **argv) {{
             out = compile_and_run(
                 harness,
                 [*LIBSYS4_CORE, ROOT / "subprojects/libsys4/src/fnl.c"],
-                ["-lz", "-lm"],
+                LINK_FLAGS,
                 [str(p_multi), str(p_short), str(p_trunc)],
             )
             self.assertEqual(out.strip(), "OK")
@@ -514,14 +521,18 @@ int main(int argc, char **argv) {{
             (d2 / "._GameFont.fnl").write_bytes(b"\x00\x05\x16\x07AppleDouble")
             (d2 / "broken.fnl").write_bytes(b"BAD!")
 
-            out = compile_and_run(harness, LIBSYS4_CORE, ["-lz", "-lm"], [str(d1), str(d2)])
+            out = compile_and_run(harness, LIBSYS4_CORE, LINK_FLAGS, [str(d1), str(d2)])
             self.assertEqual(out.strip(), "OK")
 
         # Verify asset_manager.c validates fallback *.fnl candidates and ignores dotfiles.
         src = (ROOT / "src/asset_manager.c").read_text(encoding="utf-8")
         self.assertIn('!strcasecmp(ext, "fnl") && d_name[0] != \'.\'', src)
         self.assertIn("is_valid_fnl_file(cand_path)", src)
-        self.assertIn("if (!config.fnl_path && fallback_fnl_name)", src)
+        # Configured and game-specific fonts take priority over directory fallback.
+        selection = src.index("if (!config.fnl_path) {")
+        matched = src.index("config.fnl_path = discovered_fnl_path;", selection)
+        fallback = src.index("else if (fallback_fnl_name)", matched)
+        self.assertIn("config.fnl_path = path_join(config.game_dir, fallback_fnl_name);", src[fallback:])
 
         # Verify text.c enables gfx_text_advance_edges for both on-disk and fallback FNL scales.
         text_src = (ROOT / "src/text.c").read_text(encoding="utf-8")
@@ -695,7 +706,7 @@ int main(void) {{
         out = compile_and_run(
             harness,
             [*LIBSYS4_CORE, ROOT / "src/hacks.c", ROOT / "src/escalayer_reboot_cn_ui.c"],
-            ["-lz", "-lm"],
+            LINK_FLAGS,
         )
         self.assertEqual(out.strip(), "OK")
 
@@ -715,6 +726,8 @@ static int dummy_win = 1;
 static struct {{ SDL_Window *window; int w, h; SDL_Rect viewport; }} sdl = {{
     .window = &dummy_win, .w = 800, .h = 600, .viewport = {{0, 0, 0, 0}}
 }};
+static int viewport_last_display_w, viewport_last_display_h;
+static int viewport_last_logical_w, viewport_last_logical_h;
 static int cur_w = 1080, cur_h = 2340;
 static void SDL_GetWindowSize(SDL_Window *w, int *ow, int *oh) {{ (void)w; *ow = cur_w; *oh = cur_h; }}
 static void SDL_GL_GetDrawableSize(SDL_Window *w, int *ow, int *oh) {{ (void)w; *ow = cur_w; *oh = cur_h; }}
@@ -758,16 +771,24 @@ int main(void) {{
             out = compile_and_run(harness, [], [])
             self.assertEqual(out.strip(), "OK")
 
-        # Verify mobile fullscreen guards in xsystem4, xsystem35, and Android cutout config.
+        # The viewport fixture and System 4 checks also run in standalone checkouts.
         video_src = (ROOT / "src/video.c").read_text(encoding="utf-8")
         self.assertIn("#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS)", video_src)
         self.assertIn("gfx_refresh_viewport_if_needed();", video_src)
 
-        repo_root = ROOT.parent
-        x35_video_src = (repo_root / "xsystem35/src/gfx_video.c").read_text(encoding="utf-8")
+    def test_system35_mobile_fullscreen_guards(self):
+        source = ROOT.parent / "xsystem35/src/gfx_video.c"
+        if not source.is_file():
+            source = ROOT.parent / "AetherSystem35/src/gfx_video.c"
+        if not source.is_file():
+            self.skipTest("Requires the companion System 3.5 checkout")
+        x35_video_src = source.read_text(encoding="utf-8")
         self.assertIn("#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__) && !defined(ALICEHUB_IOS)", x35_video_src)
         self.assertIn("#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS)", x35_video_src)
 
+    @unittest.skipUnless((ROOT.parent / "project/app").is_dir(), "Requires the AliceHub Android project")
+    def test_android_cutout_configuration(self):
+        repo_root = ROOT.parent
         cutout_style = (repo_root / "project/app/src/main/res/values-v28/styles.xml").read_text(encoding="utf-8")
         self.assertIn("shortEdges", cutout_style)
         activity_src = (repo_root / "project/app/src/main/java/io/github/kichikuou/xsystem4/XSystem4Activity.kt").read_text(encoding="utf-8")

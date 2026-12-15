@@ -32,7 +32,11 @@
 #elif defined(__APPLE__)
 #include <OpenGL/gl3.h>
 #else
+#ifdef ALICEHUB_MACOS
+#include <OpenGL/gl3.h>
+#else
 #include <GL/glew.h>
+#endif
 #endif
 
 #endif /* SYSTEM4_GFX_GL_H */

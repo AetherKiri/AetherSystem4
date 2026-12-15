@@ -1264,6 +1264,9 @@ int gfx_render_text(Texture *t, float x, int y, char *s, struct text_style *ts, 
 float gfx_size_text(struct text_style *ts, const char *s) { (void)ts;(void)s; return 16.0f; }
 float gfx_size_char(struct text_style *ts, const char *ch) { (void)ts;(void)ch; return 8.0f; }
 float gfx_size_char_extent(struct text_style *ts, const char *ch) { return gfx_size_char(ts, ch); }
+bool save_is_strict_utf8(const char *s, size_t len) { (void)s;(void)len; return false; }
+bool save_text_looks_like_utf8_cjk(const char *s, size_t len) { (void)s;(void)len; return false; }
+char *save_transcode_utf8_to_cstr(const char *s, size_t len, bool dst_is_gbk, size_t *out_len) { (void)s;(void)len;(void)dst_is_gbk;(void)out_len; return NULL; }
 
 #include "hll/iarray.c"
 #include "hll/MsgLogManager.c"
@@ -1776,7 +1779,7 @@ FILE *atomic_save_open(const char *path, const char *mode, char **tmp_out) { *tm
 void atomic_save_abort(FILE *f, char *tmp) { if (f) fclose(f); free(tmp); }
 bool atomic_save_commit(FILE *f, const char *path, char *tmp, bool backup) { (void)path;(void)backup; if (f) fclose(f); free(tmp); return true; }
 
-struct gsave_str_ctx { bool src_is_gbk; bool dst_is_gbk; bool raw_lookup_keys; };
+struct gsave_str_ctx { bool src_is_gbk; bool src_is_utf8; bool dst_is_gbk; bool raw_lookup_keys; };
 static struct string *save_decode_gsave_string(const char *s, size_t n, const struct gsave_str_ctx *c) { (void)c; return make_string(s, n); }
 static bool gsave_struct_matches(struct ain_struct *st, const char *n, struct gsave_record *r, struct gsave *s, struct gsave_struct_def *sd) {
     (void)r;(void)s;(void)sd; return st && st->name && n && strcmp(st->name, n) == 0;
@@ -1793,7 +1796,7 @@ static union vm_value gsave_to_vm_value_typed(struct gsave *save, const struct a
 static bool save_names_equal(const char *a, const char *b) { return a && b && strcmp(a, b) == 0; }
 static bool should_preserve_static_global(int idx) { (void)idx; return false; }
 static bool gsave_target_is_gbk(const char *k, const char *g) { (void)k;(void)g; return false; }
-static bool gsave_detect_is_gbk(const struct gsave *s, const int *r, const char *k, const char *g, bool d) { (void)s;(void)r;(void)k;(void)g; return d; }
+static bool gsave_detect_encoding(const struct gsave *s, const int *r, const char *k, const char *g, bool d, bool *u) { (void)s;(void)r;(void)k;(void)g; if (u) *u = false; return d; }
 static bool gsave_is_raw_lookup_extra_group(const char *k, const char *g) { (void)k;(void)g; return false; }
 static int *resolve_gsave_globals(struct gsave *save, const char *group_name) {
     (void)group_name;

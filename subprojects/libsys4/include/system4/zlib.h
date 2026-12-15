@@ -19,6 +19,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #define ZLIB_BEST_SPEED 1
 #define ZLIB_DEFAULT_COMPRESSION 6
@@ -35,6 +36,11 @@ bool zlib_decompress_exact(void *dst, size_t dst_len, const void *src, size_t sr
 // Compresses a block of data using the zlib format (RFC 1950).
 // Returns the size of the compressed data if successful, 0 otherwise.
 size_t zlib_compress(void *dst, size_t dst_len, const void *src, size_t src_len, int compression_level);
+
+// Streams zlib-compressed (RFC 1950) chunks to sink using fixed small working memory.
+typedef bool (*zlib_stream_sink)(const uint8_t *chunk, size_t len, void *userdata);
+bool zlib_compress_stream(const void *src, size_t src_len, int compression_level,
+		zlib_stream_sink sink, void *userdata);
 
 // Calculates the maximum length of data after compression.
 size_t zlib_compress_bound(size_t src_len);

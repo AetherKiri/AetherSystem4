@@ -198,7 +198,7 @@ void parts_message_window_rebuild_text(struct parts *parts)
 		if (*src == '\r') { src++; continue; }
 		if (*src == '\n') { src = parts_text_append_char(t, src); continue; }
 		// A zero area dimension means unbounded, as in the game's PACTs.
-		if (w->text_area.w > 0 && t->nr_lines && t->lines[t->nr_lines - 1].nr_chars) {
+		if (!w->disable_wrapping && w->text_area.w > 0 && t->nr_lines && t->lines[t->nr_lines - 1].nr_chars) {
 			char ch[3] = {src[0], 0, 0};
 			if (SJIS_2BYTE(src[0]) && src[1]) ch[1] = src[1];
 			struct text_style eff_ts = parts_get_effective_text_style(&t->ts);
@@ -440,6 +440,20 @@ void PE_FixMessageWindowText(int no)
 	parts_dirty(parts_get(no));
 }
 bool PE_IsFixedMessageWindowText(int no) { return window(no)->fixed; }
+void PE_SetEnableMessageWindowTextWrapping(int no, bool enable)
+{
+	struct parts_message_window *w = window(no);
+	if (w->disable_wrapping == !enable)
+		return;
+	w->disable_wrapping = !enable;
+	parts_message_window_rebuild_text(parts_get(no));
+}
+
+bool PE_IsEnableMessageWindowTextWrapping(int no)
+{
+	return !window(no)->disable_wrapping;
+}
+
 void PE_SetMessageWindowTextArea(int no, int x, int y, int width, int height)
 {
 	window(no)->text_area = (Rectangle){x, y, width, height};

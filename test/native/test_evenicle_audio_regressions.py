@@ -79,6 +79,7 @@ const char *display_sjis0(const char *s) { return s; }
 char *gamedir_path_icase(const char *name) {
     return strcmp(name, "missing") ? strdup(wave_path) : NULL;
 }
+char *gamedir_path(const char *name) { return gamedir_path_icase(name); }
 void static_library_replace(struct static_library *l, const char *name, void *f) {}
 
 #include "audio_mixer.c"

@@ -16,6 +16,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <string.h>
 #include <SDL.h>
 #include "gfx/gl.h"
 #include <cglm/cglm.h>
@@ -106,15 +107,66 @@ static void prepare_copy_shader(struct gfx_render_job *job, void *data)
 	glUniform1f(s->threshold2, d->threshold2);
 }
 
-static void load_copy_shader(struct copy_shader *s, const char *v_path, const char *f_path)
+static GLuint shared_render_vs = 0;
+
+static GLuint get_shared_render_vs(void)
 {
-	gfx_load_shader(&s->s, v_path, f_path);
+	if (!shared_render_vs)
+		shared_render_vs = gfx_load_shader_file("shaders/render.v.glsl", GL_VERTEX_SHADER, NULL);
+	return shared_render_vs;
+}
+
+static void link_shader_with_shared_vs(Shader *dst, const char *f_path)
+{
+	GLuint program = glCreateProgram();
+	GLuint vertex_shader = get_shared_render_vs();
+	GLuint fragment_shader = gfx_load_shader_file(f_path, GL_FRAGMENT_SHADER, NULL);
+
+	glAttachShader(program, vertex_shader);
+	glAttachShader(program, fragment_shader);
+	glLinkProgram(program);
+	glDetachShader(program, vertex_shader);
+	glDetachShader(program, fragment_shader);
+	glDeleteShader(fragment_shader);
+
+	GLint link_success = GL_FALSE;
+	glGetProgramiv(program, GL_LINK_STATUS, &link_success);
+	if (!link_success) {
+		GLint len = 0;
+		glGetProgramiv(program, GL_INFO_LOG_LENGTH, &len);
+		char *infolog = xcalloc((size_t)len + 1, 1);
+		glGetProgramInfoLog(program, len, NULL, infolog);
+		ERROR("Failed to link shader shaders/render.v.glsl, %s: %s", f_path, infolog);
+	}
+
+	dst->program = program;
+	dst->world_transform = glGetUniformLocation(program, "world_transform");
+	dst->view_transform = glGetUniformLocation(program, "view_transform");
+	dst->texture = glGetUniformLocation(program, "tex");
+	dst->vertex_pos = glGetAttribLocation(program, "vertex_pos");
+	dst->vertex_uv = glGetAttribLocation(program, "vertex_uv");
+	dst->prepare = NULL;
+}
+
+static void load_copy_shader(struct copy_shader *s, const char *f_path)
+{
+	link_shader_with_shared_vs(&s->s, f_path);
 	s->bot_left = glGetUniformLocation(s->s.program, "bot_left");
 	s->top_right = glGetUniformLocation(s->s.program, "top_right");
 	s->color = glGetUniformLocation(s->s.program, "color");
 	s->threshold = glGetUniformLocation(s->s.program, "threshold");
 	s->threshold2 = glGetUniformLocation(s->s.program, "threshold2");
 	s->s.prepare = prepare_copy_shader;
+}
+
+static void prepare_copy_straight_alpha_shader(possibly_unused struct gfx_render_job *job, void *data);
+
+static void load_copy_straight_alpha_shader(void)
+{
+	link_shader_with_shared_vs(&copy_straight_alpha_shader, "shaders/copy_straight_alpha.f.glsl");
+	copy_straight_alpha_shader.prepare = prepare_copy_straight_alpha_shader;
+	copy_straight_alpha_dst = glGetUniformLocation(copy_straight_alpha_shader.program, "dst_tex");
+	copy_straight_alpha_origin = glGetUniformLocation(copy_straight_alpha_shader.program, "dst_origin");
 }
 
 static void prepare_copy_straight_alpha_shader(possibly_unused struct gfx_render_job *job, void *data)
@@ -134,19 +186,12 @@ static const GLchar draw_glsl_preamble[] =
 	"precision highp int;\n"
 	"precision highp sampler2D;\n";
 #else
+#ifdef ALICEHUB_MACOS
+	"#version 150\n";
+#else
 	"#version 140\n";
 #endif
-
-static const GLchar box_blur_vert_src[] =
-	"uniform mat4 world_transform;\n"
-	"uniform mat4 view_transform;\n"
-	"in vec4 vertex_pos;\n"
-	"in vec2 vertex_uv;\n"
-	"out vec2 tex_coord;\n"
-	"void main() {\n"
-	"\tgl_Position = view_transform * world_transform * vertex_pos;\n"
-	"\ttex_coord = vertex_uv;\n"
-	"}\n";
+#endif
 
 static const GLchar box_blur_frag_src[] =
 	"uniform sampler2D tex;\n"
@@ -225,14 +270,13 @@ static void prepare_box_blur_shader(possibly_unused struct gfx_render_job *job, 
 static void load_box_blur_shader(void)
 {
 	GLuint program = glCreateProgram();
-	GLuint vs = compile_inline_shader("box_blur.v", GL_VERTEX_SHADER, box_blur_vert_src);
+	GLuint vs = get_shared_render_vs();
 	GLuint fs = compile_inline_shader("box_blur.f", GL_FRAGMENT_SHADER, box_blur_frag_src);
 	glAttachShader(program, vs);
 	glAttachShader(program, fs);
 	glLinkProgram(program);
 	glDetachShader(program, vs);
 	glDetachShader(program, fs);
-	glDeleteShader(vs);
 	glDeleteShader(fs);
 	GLint ok = GL_FALSE;
 	glGetProgramiv(program, GL_LINK_STATUS, &ok);
@@ -255,72 +299,88 @@ static void load_box_blur_shader(void)
 	box_blur_shader.blur_mode = glGetUniformLocation(program, "blur_mode");
 }
 
-// load shaders
+struct copy_shader_desc {
+	struct copy_shader *shader;
+	const char *f_path;
+};
+
+static const struct copy_shader_desc copy_shader_table[] = {
+	// generic copy shader; discards fragments outside of a given rectangle
+	{ &copy_shader,                    "shaders/copy.f.glsl" },
+	// copy shader which inverts colors
+	{ &copy_color_reverse_shader,      "shaders/copy_color_reverse.f.glsl" },
+	// copy shader which also discards fragments matching a color key
+	{ &copy_key_shader,                "shaders/copy_key.f.glsl" },
+	// copy shader which also discards fragments matching an alpha key
+	{ &copy_alpha_key_shader,          "shaders/copy_alpha_key.f.glsl" },
+	// copy shader that only keeps fragments below a certain alpha threshold
+	{ &copy_use_amap_under_shader,     "shaders/copy_use_amap_under.f.glsl" },
+	// copy shader that only keeps fragments above a certain alpha threshold
+	{ &copy_use_amap_border_shader,    "shaders/copy_use_amap_border.f.glsl" },
+	// copy shader with grayscale conversion
+	{ &copy_grayscale_shader,          "shaders/copy_grayscale.f.glsl" },
+	// copy shader that sets source RGB to a constant
+	{ &blend_amap_color_shader,        "shaders/blend_amap_color.f.glsl" },
+	// copy shader that multiples the source color and alpha by a constant
+	{ &blend_amap_alpha_bright_shader, "shaders/blend_amap_alpha_bright.f.glsl" },
+	{ &blend_use_amap_color_shader,    "shaders/blend_use_amap_color.f.glsl" },
+	// basic fill shader
+	{ &fill_shader,                    "shaders/fill.f.glsl" },
+	// fill shader that only fills fragments above a certain alpha threshold
+	{ &fill_amap_over_border_shader,   "shaders/fill_amap_over_border.f.glsl" },
+	// fill shader that only fills fragments below a certain alpha threshold
+	{ &fill_amap_under_border_shader,  "shaders/fill_amap_under_border.f.glsl" },
+	// fill shader that fills the alpha map with a gradient
+	{ &fill_amap_gradation_ud_shader,  "shaders/fill_amap_gradation_ud.f.glsl" },
+	// shader that discards texels that fail a hitbox test
+	{ &hitbox_shader,                  "shaders/hitbox.f.glsl" },
+	// hitbox shader which ignores alpha component of texture (a=1)
+	{ &hitbox_noblend_shader,          "shaders/hitbox_noblend.f.glsl" },
+	// shader that sets the color to black or white depending on alpha value
+	{ &amap_saturate_shader,           "shaders/amap_saturate.f.glsl" },
+	// shader that sets source RGB to a constant, using source red channel as alpha
+	{ &blend_rmap_color_shader,        "shaders/blend_rmap_color.f.glsl" },
+	// shader that dilates every pixel (for bold/outline text rendering)
+	{ &dilate_shader,                  "shaders/dilate.f.glsl" },
+};
+
+static void ensure_draw_shader(Shader *s)
+{
+	if (!s || s->program)
+		return;
+	if (s == &copy_straight_alpha_shader) {
+		load_copy_straight_alpha_shader();
+		return;
+	}
+	if (s == &box_blur_shader.s) {
+		load_box_blur_shader();
+		return;
+	}
+	for (size_t i = 0; i < sizeof(copy_shader_table) / sizeof(copy_shader_table[0]); i++) {
+		if (&copy_shader_table[i].shader->s == s) {
+			load_copy_shader(copy_shader_table[i].shader, copy_shader_table[i].f_path);
+			return;
+		}
+	}
+}
+
+static void draw_reset_shaders(void)
+{
+	shared_render_vs = 0;
+	memset(&copy_straight_alpha_shader, 0, sizeof(copy_straight_alpha_shader));
+	copy_straight_alpha_dst = -1;
+	copy_straight_alpha_origin = -1;
+	memset(&box_blur_shader, 0, sizeof(box_blur_shader));
+	for (size_t i = 0; i < sizeof(copy_shader_table) / sizeof(copy_shader_table[0]); i++) {
+		memset(copy_shader_table[i].shader, 0, sizeof(struct copy_shader));
+	}
+}
+
+// load core shaders eagerly; compile specialized draw shaders lazily on first use
 static void draw_load_shaders(void)
 {
-	// generic copy shader; discards fragments outside of a given rectangle
-	load_copy_shader(&copy_shader, "shaders/render.v.glsl", "shaders/copy.f.glsl");
-
-	gfx_load_shader(&copy_straight_alpha_shader, "shaders/render.v.glsl", "shaders/copy_straight_alpha.f.glsl");
-	copy_straight_alpha_shader.prepare = prepare_copy_straight_alpha_shader;
-	copy_straight_alpha_dst = glGetUniformLocation(copy_straight_alpha_shader.program, "dst_tex");
-	copy_straight_alpha_origin = glGetUniformLocation(copy_straight_alpha_shader.program, "dst_origin");
-
-	// copy shader which inverts colors
-	load_copy_shader(&copy_color_reverse_shader, "shaders/render.v.glsl", "shaders/copy_color_reverse.f.glsl");
-
-	// copy shader which also discards fragments matching a color key
-	load_copy_shader(&copy_key_shader, "shaders/render.v.glsl", "shaders/copy_key.f.glsl");
-
-	// copy shader which also discards fragments matching an alpha key
-	load_copy_shader(&copy_alpha_key_shader, "shaders/render.v.glsl", "shaders/copy_alpha_key.f.glsl");
-
-	// copy shader that only keeps fragments below a certain alpha threshold
-	load_copy_shader(&copy_use_amap_under_shader, "shaders/render.v.glsl", "shaders/copy_use_amap_under.f.glsl");
-
-	// copy shader that only keeps fragments above a certain alpha threshold
-	load_copy_shader(&copy_use_amap_border_shader, "shaders/render.v.glsl", "shaders/copy_use_amap_border.f.glsl");
-
-	// copy shader with grayscale conversion
-	load_copy_shader(&copy_grayscale_shader, "shaders/render.v.glsl", "shaders/copy_grayscale.f.glsl");
-
-	// copy shader that sets source RGB to a constant
-	load_copy_shader(&blend_amap_color_shader, "shaders/render.v.glsl", "shaders/blend_amap_color.f.glsl");
-
-	// copy shader that multiples the source color and alpha by a constant
-	load_copy_shader(&blend_amap_alpha_bright_shader, "shaders/render.v.glsl", "shaders/blend_amap_alpha_bright.f.glsl");
-
-	load_copy_shader(&blend_use_amap_color_shader, "shaders/render.v.glsl", "shaders/blend_use_amap_color.f.glsl");
-
-	// basic fill shader
-	load_copy_shader(&fill_shader, "shaders/render.v.glsl", "shaders/fill.f.glsl");
-
-	// fill shader that only fills fragments above a certain alpha threshold
-	load_copy_shader(&fill_amap_over_border_shader, "shaders/render.v.glsl", "shaders/fill_amap_over_border.f.glsl");
-
-	// fill shader that only fills fragments below a certain alpha threshold
-	load_copy_shader(&fill_amap_under_border_shader, "shaders/render.v.glsl", "shaders/fill_amap_under_border.f.glsl");
-
-	// fill shader that fills the alpha map with a gradient
-	load_copy_shader(&fill_amap_gradation_ud_shader, "shaders/render.v.glsl", "shaders/fill_amap_gradation_ud.f.glsl");
-
-	// shader that discards texels that fail a hitbox test
-	load_copy_shader(&hitbox_shader, "shaders/render.v.glsl", "shaders/hitbox.f.glsl");
-
-	// hitbox shader which ignores alpha component of texture (a=1)
-	load_copy_shader(&hitbox_noblend_shader, "shaders/render.v.glsl", "shaders/hitbox_noblend.f.glsl");
-
-	// shader that sets the color to black or white depending on alpha value
-	load_copy_shader(&amap_saturate_shader, "shaders/render.v.glsl", "shaders/amap_saturate.f.glsl");
-
-	// shader that sets source RGB to a constant, using source red channel as alpha
-	load_copy_shader(&blend_rmap_color_shader, "shaders/render.v.glsl", "shaders/blend_rmap_color.f.glsl");
-
-	// shader that dilates every pixel (for bold/outline text rendering)
-	load_copy_shader(&dilate_shader, "shaders/render.v.glsl", "shaders/dilate.f.glsl");
-
-	// single-pass separable box blur shader
-	load_box_blur_shader();
+	draw_reset_shaders();
+	load_copy_shader(&copy_shader, "shaders/copy.f.glsl");
 }
 
 static void draw_on_gl_reset(possibly_unused void *user)
@@ -392,6 +452,7 @@ static void _run_copy_shader(Shader *s, Texture *dst, Texture *src, GLfloat src_
 
 static void run_copy_shader(Shader *s, Texture *dst, Texture *src, struct copy_data *data)
 {
+	ensure_draw_shader(s);
 	GLfloat src_w = src ? src->w : data->w;
 	GLfloat src_h = src ? src->h : data->h;
 	_run_copy_shader(s, dst, src, src_w, src_h, data);
@@ -401,6 +462,8 @@ static void run_fill_shader(Shader *s, Texture *dst, struct copy_data *data)
 {
 	if (!dst || !dst->handle || data->w <= 0 || data->h <= 0)
 		return;
+	ensure_draw_shader(&copy_shader.s);
+	ensure_draw_shader(s);
 	// Copy the target sub-region of `dst` into a temporary texture first so `dst`
 	// is never simultaneously bound as the draw FBO attachment and GL_TEXTURE0
 	// (avoiding GLES 3.0 feedback loops) and UVs map directly to `(dx, dy, w, h)`.
@@ -997,6 +1060,7 @@ static void copy_rot_zoom(Texture *dst, Texture *src, int sx, int sy, int w, int
 	mat4 wv_transform = WV_TRANSFORM(dst->w, dst->h);
 
 	struct copy_data data = ROTATE_DATA(dst, sx, sy, w, h);
+	ensure_draw_shader(shader);
 	run_draw_shader(shader, dst, src, mw_transform, wv_transform, &data);
 }
 
@@ -1047,6 +1111,7 @@ void gfx_copy_rot_zoom2(Texture *dst, float cx, float cy, Texture *src, float sc
 	mat4 wv_transform = WV_TRANSFORM(dst->w, dst->h);
 
 	struct copy_data data = ROTATE_DATA(dst, 0, 0, src->w, src->h);
+	ensure_draw_shader(&hitbox_shader.s);
 	run_draw_shader(&hitbox_shader.s, dst, src, mw_transform, wv_transform, &data);
 	restore_blend_mode();
 }
@@ -1077,6 +1142,7 @@ static void copy_rotate_y(Texture *dst, Texture *front, Texture *back, int sx, i
 	glm_translate(proj_transform, (vec3){ 0, 0, -cam_off });
 
 	struct copy_data data = ROTATE_DATA(dst, sx, sy, w, h);
+	ensure_draw_shader(shader);
 	run_draw_shader(shader, dst, src, mw_transform, proj_transform, &data);
 }
 
@@ -1118,6 +1184,7 @@ static void copy_rotate_x(Texture *dst, Texture *front, Texture *back, int sx, i
 	glm_translate(proj_transform, (vec3){ 0, 0, -cam_off });
 
 	struct copy_data data = ROTATE_DATA(dst, sx, sy, w, h);
+	ensure_draw_shader(shader);
 	run_draw_shader(shader, dst, src, mw_transform, proj_transform, &data);
 }
 
@@ -1396,6 +1463,7 @@ void gfx_copy_grayscale_reverse_LR_with_alpha_map(Texture *dst, int dx, int dy, 
 	glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
 
 	struct copy_data data = COPY_DATA(dx, dy, sx, sy, w, h);
+	ensure_draw_shader(&copy_grayscale_shader.s);
 	run_draw_shader(&copy_grayscale_shader.s, dst, src, mw_transform, wv_transform, &data);
 
 	restore_blend_mode();
@@ -1417,6 +1485,7 @@ static void draw_line(Texture *dst, int x0, int y0, int x1, int y1, struct copy_
 
 	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, dst, 0, 0, w, h);
 
+	ensure_draw_shader(&fill_shader.s);
 	struct gfx_render_job job = {
 		.shader = &fill_shader.s,
 		.shape = GFX_LINE,
@@ -1496,6 +1565,7 @@ void gfx_blend_amap_alpha_quadrilateral(Texture *dst, Texture *src, struct gfx_v
 	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 	struct copy_data data = { .r = 1.0f, .g = 1.0f, .b = 1.0f, .a = a / 255.0f };
 	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, dst, 0, 0, dst->w, dst->h);
+	ensure_draw_shader(&blend_amap_alpha_bright_shader.s);
 	_gfx_render_quadrilateral(&blend_amap_alpha_bright_shader.s, src, vertices, &data);
 	gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
 	restore_blend_mode();

@@ -21,6 +21,9 @@
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include "little_endian.h"
 #include "system4.h"
 #include "system4/afa.h"
@@ -176,6 +179,37 @@ static bool afa_load_file(struct archive_data *data)
 		return true;
 	}
 
+#if !defined(_WIN32) && !defined(__SWITCH__)
+	if (!ar->f) {
+		WARNING("Failed to read '%s': archive file is closed", ar->filename ? ar->filename : "<afa>");
+		return false;
+	}
+	int fd = fileno(ar->f);
+	if (fd < 0) {
+		WARNING("Failed to read '%s': %s", ar->filename ? ar->filename : "<afa>", strerror(errno));
+		return false;
+	}
+	data->data = xmalloc(e->size);
+	size_t done = 0;
+	while (done < e->size) {
+		ssize_t n = pread(fd, data->data + done, e->size - done, (off_t)(start + off + done));
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			WARNING("Failed to read '%s': %s", ar->filename ? ar->filename : "<afa>", strerror(errno));
+			free(data->data);
+			data->data = NULL;
+			return false;
+		}
+		if (n == 0) {
+			WARNING("Failed to read '%s': unexpected EOF", ar->filename ? ar->filename : "<afa>");
+			free(data->data);
+			data->data = NULL;
+			return false;
+		}
+		done += (size_t)n;
+	}
+#else
 #ifdef _WIN32
 	if (!ar->f || _fseeki64(ar->f, (__int64)(start + off), SEEK_SET) != 0) {
 #else
@@ -192,6 +226,7 @@ static bool afa_load_file(struct archive_data *data)
 		data->data = NULL;
 		return false;
 	}
+#endif
 
 	return true;
 }
@@ -528,7 +563,7 @@ static bool afa_read_metadata(FILE *f, struct afa_archive *ar, int *error, strin
 struct afa_archive *afa_open_conv(const char *file, int flags, int *error,
 				  struct string *(*conv)(const char*,size_t))
 {
-#if defined(_WIN32) || defined(__SWITCH__)
+#if defined(_WIN32) || defined(__SWITCH__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 	flags &= ~ARCHIVE_MMAP;
 #endif
 	FILE *fp;

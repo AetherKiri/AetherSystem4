@@ -24,6 +24,7 @@
 #include "system4/buffer.h"
 #include "system4/little_endian.h"
 #include "system4/string.h"
+#include "system4/utfsjis.h"
 #include "system4/file.h"
 #include "system4/zlib.h"
 
@@ -312,6 +313,40 @@ static void read_register(unsigned handle, const char *filename)
 		read_register_json(reg, data);
 	}
 	free(data);
+
+	// Normalize UTF-8 PassRegister files (e.g. Official CHS PC saves) to active VM encoding
+	// before sorting so binary search matches in O(log N) and save-back stays consistent.
+	if (reg->nr_strings > 0) {
+		size_t utf8_ok = 0, utf8_fail = 0;
+		for (size_t i = 0; i < reg->nr_strings && (utf8_ok + utf8_fail) < 64; i++) {
+			const char *s = reg->strings[i];
+			if (!s || !s[0])
+				continue;
+			bool has_non_ascii = false;
+			for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+				if (*p >= 0x80) { has_non_ascii = true; break; }
+			}
+			if (!has_non_ascii)
+				continue;
+			if (save_text_looks_like_utf8_cjk(s, strlen(s)))
+				utf8_ok++;
+			else
+				utf8_fail++;
+		}
+		if (utf8_ok > 0 && utf8_fail == 0) {
+			for (size_t i = 0; i < reg->nr_strings; i++) {
+				const char *s = reg->strings[i];
+				if (!s || !s[0])
+					continue;
+				size_t slen = strlen(s);
+				if (save_is_strict_utf8(s, slen)) {
+					char *conv = save_transcode_utf8_to_cstr(s, slen, sys4_text_is_gbk, NULL);
+					free(reg->strings[i]);
+					reg->strings[i] = conv;
+				}
+			}
+		}
+	}
 
 	// Make sure the arrays are sorted.
 	if (reg->nr_integers > 1)

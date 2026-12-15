@@ -66,6 +66,7 @@ bool game_evenicle2_rance = false;
 bool game_haharanman = false;
 bool game_okusama = false;
 bool game_okusama_ntr = false;
+bool game_okusama_healing_touch = false;
 bool game_night_remaster = false;
 bool game_oyakorankan = false;
 bool game_toushin3 = false;
@@ -85,6 +86,11 @@ bool game_dorapeko = false;
 bool game_pascha3 = false;
 bool game_sanbiki = false;
 bool game_haniwapetit = false;
+bool game_pastelchime2 = false;
+bool game_paschacpp = false;
+bool game_dalkgaiden = false;
+bool game_shamanssanctuary = false;
+bool game_harukaninja = false;
 
 static void write_instruction0(struct buffer *out, enum opcode op)
 {
@@ -1732,6 +1738,7 @@ void apply_game_specific_hacks(struct ain *ain)
 	game_haharanman = false;
 	game_okusama = false;
 	game_okusama_ntr = false;
+	game_okusama_healing_touch = false;
 	game_night_remaster = false;
 	game_oyakorankan = false;
 	game_toushin3 = false;
@@ -1751,6 +1758,11 @@ void apply_game_specific_hacks(struct ain *ain)
 	game_pascha3 = false;
 	game_sanbiki = false;
 	game_haniwapetit = false;
+	game_pastelchime2 = false;
+	game_paschacpp = false;
+	game_dalkgaiden = false;
+	game_shamanssanctuary = false;
+	game_harukaninja = false;
 
 	game_rance10 = ain->version == 12
 		&& ain_get_function(ain, "CardConstructProcessCacheFront@CreateOrganizationProcess") >= 0;
@@ -1785,6 +1797,9 @@ void apply_game_specific_hacks(struct ain *ain)
 		&& (ain_has_gbk_string(ain, "4fnd6e97tn9")
 			|| (ain_get_struct(ain, "CharaStatusList") >= 0
 				&& ain_get_global(ain, "g_resources") >= 0));
+	// The English release shares the original engine layout but expects a
+	// different version identifier. Translations may rename the AIN file.
+	game_okusama_healing_touch = game_okusama && ain_has_gbk_string(ain, "b544iofea");
 	game_okusama_ntr = game_okusama && (
 		ain_get_function(ain, "\xa3\xc5\xa3\xd6\xa3\xaf\xa3\xce\xa3\xd4\xa3\xd2\xa3\xaf\xcd\xd1\xb4\xa6\xa3\xaf\xa3\xb1") >= 0
 		|| ain_get_function(ain, "\x82\x64\x82\x75\x81\x5e\x82\x6d\x82\x73\x82\x71\x81\x5e\x92\x45\x8f\x88\x81\x5e\x82\x50") >= 0
@@ -1895,6 +1910,24 @@ void apply_game_specific_hacks(struct ain *ain)
 		&& ain_get_global(ain, "g_cScenarioDebug") >= 0
 		&& ain_get_global(ain, "g_nMSG_Mode") >= 0
 		&& ain_get_global(ain, "g_nMSG_W") >= 0;
+	game_pastelchime2 = ain->version == 4
+		&& ain_get_library(ain, "PastelChime2") >= 0
+		&& ain_get_global(ain, "CHR") >= 0
+		&& ain_get_struct(ain, "CQuizPrepare") < 0;
+	game_paschacpp = ain->version == 5
+		&& ain_get_library(ain, "PastelChime2") >= 0
+		&& ain_get_struct(ain, "CQuizPrepare") >= 0
+		&& ain_get_global(ain, "CHR") >= 0;
+	game_dalkgaiden = ain->version == 0
+		&& ain_get_library(ain, "vmDalkGaiden") >= 0
+		&& ain_get_struct(ain, "StructBank") >= 0;
+	game_shamanssanctuary = ain->version == 6
+		&& ain_get_struct(ain, "SMankuchuBGMMode") >= 0
+		&& ain_get_global(ain, "g_MankuchuBGMMode") >= 0;
+	game_harukaninja = ain->version == 6
+		&& ain_get_struct(ain, "C_BATTLE_UNIT_PARAMATER") >= 0
+		&& ain_get_global(ain, "g_cBattleUnitParam") >= 0
+		&& ain_get_global(ain, "g_cSkillParam") >= 0;
 	// The Chinese release uses CP936 for script text and archive entry names.
 	// Detect actual AIN text encoding first so Shift-JIS releases/repacks with a Chinese
 	// GameName in AliceStart.ini (e.g. Shift-JIS Rance IX with GameName="兰斯9") are not

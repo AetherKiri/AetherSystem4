@@ -76,6 +76,7 @@ void audio_reset(void)
 
 void audio_update(void)
 {
+	mixer_flush_state(false);
 	for (int i = 0; i < NR_ANONYMOUS_CHANNELS; i++) {
 		if (anonymous_channels[i]) {
 			if (!channel_is_playing(anonymous_channels[i])) {
@@ -92,6 +93,7 @@ void audio_end_session(void)
 {
 	if (!audio_initialized)
 		return;
+	mixer_flush_state(true);
 	audio_reset();
 	id_pool_delete(&wav);
 	id_pool_delete(&bgm);

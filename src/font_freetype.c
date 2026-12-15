@@ -180,13 +180,24 @@ static struct font_ft *ft_font_for_char(struct font_ft *font, uint32_t code)
 	return font;
 }
 
+static uint32_t ft_display_code(struct font_ft *primary, uint32_t code)
+{
+	// Some CJK fonts have the heart suit but lack the heavy heart used in
+	// UTF-8 dialogue. Prefer an exact glyph on either face before substituting.
+	if (code == 0x2764 && !FT_Get_Char_Index(ft_font_for_char(primary, code)->font, code)
+			&& FT_Get_Char_Index(ft_font_for_char(primary, 0x2665)->font, 0x2665))
+		return 0x2665;
+	return code;
+}
+
 static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint32_t code, enum font_weight weight)
 {
 	Texture *t = &glyph->t[weight];
 
 	// render bitmap
-	bool half_width = is_half_width(code);
 	struct font_ft *primary = (struct font_ft*)size->font;
+	code = ft_display_code(primary, code);
+	bool half_width = is_half_width(code);
 	struct font_ft *font = ft_font_for_char(primary, code);
 	ft_font_set_size(font, size->size);
 	FT_Error err = FT_Load_Char(font->font, code, FT_LOAD_RENDER);
@@ -275,6 +286,8 @@ static float ft_font_size_char_kerning(struct font_size *size, uint32_t code,
 		uint32_t code_next)
 {
 	struct font_ft *primary = (struct font_ft*)size->font;
+	code = ft_display_code(primary, code);
+	code_next = ft_display_code(primary, code_next);
 	struct font_ft *font = ft_font_for_char(primary, code);
 	ft_font_set_size(font, size->size);
 
