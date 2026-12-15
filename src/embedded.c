@@ -102,6 +102,19 @@ static void embedded_error(const char *message)
 		embedded_host->log(embedded_host->user, message);
 }
 
+static void apply_host_encoding(const char *encoding, bool fixed)
+{
+	if (!encoding || !*encoding)
+		return;
+	if (fixed) {
+		set_encoding(encoding);
+	} else if (config.text_encoding == TEXT_ENCODING_AUTO) {
+		// The host only sampled the INI. A preloaded UTF-8 AIN must be
+		// converted to the same GBK bytes as the EX and archive keys.
+		sys4_set_text_gbk(sys4_source_is_utf8 || !strcasecmp(encoding, "GBK"));
+	}
+}
+
 int xsystem4_host_run(const struct xsystem4_host *host, const char *game,
 		const char *save_directory, const char *font, const char *encoding)
 {
@@ -124,10 +137,7 @@ int xsystem4_host_run(const struct xsystem4_host *host, const char *game,
 		free(config.home_dir);
 		config.home_dir = xstrdup(save_directory);
 		read_user_config();
-		if (host->fixed_encoding && encoding)
-			set_encoding(encoding);
-		else if (config.text_encoding == TEXT_ENCODING_AUTO && encoding && *encoding)
-			sys4_set_text_gbk(!strcasecmp(encoding, "GBK"));
+		apply_host_encoding(encoding, host->fixed_encoding != 0);
 		free(config.save_dir);
 		config.save_dir = xstrdup(save_directory);
 		bool host_default_font = !config.font_paths[0];
